@@ -163,6 +163,25 @@ Values containing `{{ ... }}` are templates: their references can only be resolv
 
 Where each reference and CEL field lives is one table apiece: `SITES` in `src/checks/references.ts` and `FIELDS` in `src/checks/cel.ts`.
 
+## `factory doctor`
+
+```sh
+factory doctor                # this repository, before `factory up`
+factory doctor --verify-only  # only what `factory gate run` needs
+factory doctor --json         # { ok, verifyOnly, checks[], summary }
+```
+
+A preflight check for what otherwise fails in the middle of a run. Each check is `pass`, `warn` or `fail`, with a hint on what to do. It changes nothing and makes no network request.
+
+| Check | Fails when | Warns when |
+| --- | --- | --- |
+| `git`, `git-remote` | the directory isn't a Git repository | the tree has uncommitted changes; no remote is configured |
+| `config` | `.factory/` is missing or doesn't pass `factory validate` | it validates with warnings |
+| `docker`, `runner-image` | `docker info` fails | an image a `.factory/runners/` file names isn't present locally |
+| `forge-credentials`, `model-credentials` | never | `GITHUB_TOKEN` or a model API key isn't in the environment |
+
+The credential checks look at the environment only (a stored GitHub App or an agent CLI's own login isn't seen), never print a value, and are left out with `--verify-only`. Exit code: 0 when no check failed, 1 when one did, 2 for a wrong command line.
+
 ## `factory simulate`
 
 ```sh

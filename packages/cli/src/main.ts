@@ -6,6 +6,7 @@ import { parseArgs, USAGE } from "./args.ts";
 import { baselineCommand } from "./baseline.ts";
 import { CHANGE_GROUP_USAGE } from "./change-group.ts";
 import { defaultSeams } from "./defaults.ts";
+import { type DoctorProbes, doctor, formatDoctor } from "./doctor.ts";
 import { findingsCommand } from "./findings.ts";
 import { formatHuman, formatJson } from "./format.ts";
 import { init, initAsync } from "./init.ts";
@@ -34,6 +35,8 @@ export interface Io {
   seams?: Seams;
   /** For `init`: the origin remote's URL for a directory. Default: asks git. */
   remoteUrl?: (dir: string) => string | undefined;
+  /** For `doctor`: how it asks git and Docker, and the environment. Default: the real ones. */
+  doctorProbes?: Partial<DoctorProbes>;
 }
 
 export interface Outcome {
@@ -131,6 +134,18 @@ export function run(argv: readonly string[], io: Io): Outcome {
         stdout: "",
         stderr: `factory: \`${parsed.command}\` runs only from the factory binary\n`,
       };
+    case "doctor": {
+      const report = doctor(parsed.args, {
+        cwd: io.cwd,
+        ...(io.seams ? { seams: io.seams } : {}),
+        ...(io.doctorProbes ? { probes: io.doctorProbes } : {}),
+      });
+      return {
+        code: report.ok ? 0 : 1,
+        stdout: parsed.args.json ? `${JSON.stringify(report, null, 2)}\n` : formatDoctor(report),
+        stderr: "",
+      };
+    }
     case "validate": {
       // The floors need the engine's compile, which is asynchronous (runAsync).
       if (parsed.teamPolicy !== undefined)

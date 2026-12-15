@@ -11,6 +11,12 @@ import { parseChangeGroupArgs } from "./change-group.ts";
 import { CONNECT_USAGE, type ConnectArgs, parseConnect } from "./connect.ts";
 import { COORDINATOR_USAGE, type CoordinatorArgs, parseCoordinatorArgs } from "./coordinator.ts";
 import {
+  DOCTOR_USAGE,
+  DOCTOR_USAGE_LINE,
+  type DoctorArgs,
+  parseDoctorArgs,
+} from "./doctor-args.ts";
+import {
   EXPLAIN_USAGE,
   EXPLAIN_USAGE_LINE,
   type ExplainArgs,
@@ -133,6 +139,7 @@ export type Parsed =
       /** Wave 4 (ADR-0019 §5): `--team-policy <file|->`, the policy to check the floors of. */
       teamPolicy?: string;
     }
+  | { command: "doctor"; args: DoctorArgs }
   | { command: "init"; args: InitArgs }
   | { command: "baseline"; args: BaselineArgs }
   | { command: "schemas"; args: SchemasArgs }
@@ -319,6 +326,13 @@ export function parseArgs(argv: readonly string[]): Parsed {
       ? { command: "login", args: login.args }
       : { command: "error", message: login.message };
   }
+  if (command === "doctor") {
+    const doctor = parseDoctorArgs(args);
+    if (doctor === "help") return { command: "help" };
+    return doctor.ok
+      ? { command: "doctor", args: doctor.args }
+      : { command: "error", message: doctor.message };
+  }
   if (command === "init") {
     const init = parseInitArgs(args);
     if (init === "help") return { command: "help" };
@@ -419,6 +433,7 @@ Usage:
   factory apply <file-or-dir> [--dir <repo>] [--dry-run] [--json]
   factory validate [dir] [--json] [--team-policy <file|->]
   factory validate <file.yaml> [--kind <Kind>] [--json]
+  ${DOCTOR_USAGE_LINE}
   ${COORDINATOR_USAGE}
   factory change-group <create|list|show|approve|apply> [--help]
   ${IMPORT_USAGE}
@@ -488,6 +503,7 @@ Options:
 validate exit code: 0 when there are no errors (warnings never fail the run), 1 when there are
 errors, 2 when the command line is wrong.
 
+${DOCTOR_USAGE}
 ${INIT_USAGE}
 ${BASELINE_USAGE}
 ${PLAN_USAGE}
