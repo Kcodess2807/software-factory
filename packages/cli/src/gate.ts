@@ -13,7 +13,7 @@
  */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { EvidenceCard, LedgerProvenance } from "@agentrail/contracts";
@@ -275,28 +275,6 @@ async function runLocalGatePass(
     rt.err(`factory: unknown --head revision: ${headRef}\n`);
     return GATE_EXIT.usage;
   }
-  const factoryDir = join(root, ".factory");
-  if (!existsSync(factoryDir)) {
-    rt.err(`factory: ${root} has no .factory/ directory: run \`factory init\` first\n`);
-    return GATE_EXIT.usage;
-  }
-  const loaded = loadFactoryConfig(factoryDir, defaultSeams());
-  if (!loaded.ok || !loaded.config) {
-    rt.err(
-      `factory: .factory/ does not validate: ${loaded.ok ? "missing config" : loaded.error}\n`,
-    );
-    return GATE_EXIT.usage;
-  }
-  const config = loaded.config;
-  const workflowName = args.workflow ?? defaultWorkflow(config);
-  const resolved = await resolveVerifyPlan(config, workflowName);
-  if (!resolved.ok) {
-    rt.err(`factory: ${resolved.error}\n`);
-    return GATE_EXIT.usage;
-  }
-  const plan = resolved.plan;
-  const runnable = plan.gates.filter((g) => !FORGE_ONLY_GATES.has(g.spec.kind));
-  const skipped = plan.gates.filter((g) => FORGE_ONLY_GATES.has(g.spec.kind));
   const repoSlug =
     args.repo ??
     repoFromRemote((await gitOutput(root, ["remote", "get-url", "origin"])) ?? "") ??
@@ -317,6 +295,33 @@ async function runLocalGatePass(
     rt.err(`factory: could not read local diff ${baseRef}..${headRef}: ${read.error}\n`);
     return GATE_EXIT.error;
   }
+  // `.factory/` is read at the base commit, as in --pr mode: a change must not be able to weaken
+  // the gates it is checked against.
+  const loaded = await baseConfigLoader((dir) => loadFactoryConfig(dir, defaultSeams()), {
+    localRepo: root,
+  })(read.value.change, signal);
+  if (!loaded.ok || !loaded.config) {
+    rt.err(
+      `factory: ${loaded.ok ? `${baseRef} (${baseSha.slice(0, 7)}) has no .factory/ directory: commit .factory/ on the base branch first (\`factory init\` creates it)` : loaded.error}\n`,
+    );
+    return GATE_EXIT.usage;
+  }
+  if (
+    (await gitOutput(root, ["diff", "--quiet", baseSha, headSha, "--", ".factory"])) === undefined
+  )
+    rt.err(
+      `factory: note: .factory/ changes between ${baseRef} and ${headRef}; the gates are read at ${baseRef}, so those changes take effect once they are on the base branch\n`,
+    );
+  const config = loaded.config;
+  const workflowName = args.workflow ?? defaultWorkflow(config);
+  const resolved = await resolveVerifyPlan(config, workflowName);
+  if (!resolved.ok) {
+    rt.err(`factory: ${resolved.error}\n`);
+    return GATE_EXIT.usage;
+  }
+  const plan = resolved.plan;
+  const runnable = plan.gates.filter((g) => !FORGE_ONLY_GATES.has(g.spec.kind));
+  const skipped = plan.gates.filter((g) => FORGE_ONLY_GATES.has(g.spec.kind));
   const evidence = memoryEvidenceSink();
   const runners =
     args.isolation === "local" && plan.runner && config.runners[plan.runner]

@@ -122,6 +122,40 @@ describe("factory gate run", () => {
     }
   }, 15_000);
 
+  it("reads .factory/ at the base revision in --base mode, not from the head or the working tree", async () => {
+    const local = tempRepo({ "package.json": '{"name":"demo","scripts":{"test":"exit 0"}}' });
+    try {
+      local.init();
+      const bare = local.commit();
+      expect(run(["init", "--verify-only", "--no-editor"], { cwd: local.dir }).code).toBe(0);
+      const base = local.commit();
+      // The change weakens the gate that guards it.
+      const gate = ".factory/gates/protected_paths.yaml";
+      const strict = readFileSync(join(local.dir, gate), "utf8");
+      expect(strict).toContain("enforcement: hard_mandatory");
+      local.write({ [gate]: strict.replace("hard_mandatory", "advisory") });
+      local.commit();
+
+      const gateRunJson = async (from: string) => {
+        const io = runtime("", { cwd: local.dir, env: {} });
+        const parsed = parseGateArgs(["run", "--base", from, "--isolation", "local", "--json"]);
+        if (parsed === "help" || !parsed.ok) throw new Error("bad test args");
+        return { code: await gateRun(parsed.args, io.rt), io };
+      };
+
+      const weakened = await gateRunJson(base);
+      const gates: { gate: string; enforcement: string }[] = JSON.parse(weakened.io.text()).gates;
+      expect(gates.find((g) => g.gate === "protected_paths")?.enforcement).toBe("hard_mandatory");
+      expect(weakened.io.errors()).toContain("the gates are read at");
+
+      const none = await gateRunJson(bare);
+      expect(none.code).toBe(GATE_EXIT.usage);
+      expect(none.io.errors()).toContain("has no .factory/ directory");
+    } finally {
+      local.dispose();
+    }
+  }, 30_000);
+
   it("reports a remote HTTP judge proxy as a configuration error before any request", async () => {
     let requests = 0;
     const apiUrl = "https://forge.example.test";
