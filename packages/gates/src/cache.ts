@@ -3,9 +3,11 @@
  * base SHA), so an unchanged combination is never re-run. For an evaluator that can read the
  * change's mutable metadata (title, body, labels, author, the work item), the key also holds a
  * digest of that metadata: the artifact hash covers the commits, not a title a maintainer
- * corrects or a label someone adds (R1 finding GATE-01).
+ * corrects or a label someone adds (R1 finding GATE-01). For an execution-tier gate the key also
+ * holds the verifier's digest of the runner and isolation it ran in: the same commits can pass in
+ * one image and fail in another.
  */
-import type { Change, GateEvaluator, GateOutcome, GateTier } from "./contract.ts";
+import type { Change, GateEvaluator, GateOutcome, GateTier, VerifierProvider } from "./contract.ts";
 import { digestOfSync } from "./hash.ts";
 
 export type GateCacheKey = {
@@ -20,6 +22,11 @@ export type GateCacheKey = {
    * evaluators that read only the artifact.
    */
   inputsDigest?: string;
+  /**
+   * `environmentDigestOf(verifier, runner)`, for execution-tier gates: the runner and isolation
+   * the gate ran in. Absent when the verifier doesn't say.
+   */
+  environmentDigest?: string;
 };
 
 export type CachedGateResult = {
@@ -113,8 +120,33 @@ export function changeInputsDigest(change: Change): string {
   });
 }
 
+/**
+ * A verifier may say what an execution-tier gate's result depends on besides the gate and the
+ * change, by carrying an `environmentDigest` function: `sha256:<hex>` of the runner a gate
+ * resolves to and how it is isolated. The verifier contract doesn't have the field yet, so it is
+ * optional and read structurally.
+ */
+export type EnvironmentAwareVerifier = VerifierProvider & {
+  readonly environmentDigest?: (runner: string | undefined) => string | Promise<string>;
+};
+
+/**
+ * The verifier's digest of the environment a gate naming `runner` runs in, or undefined when it
+ * has none or can't resolve the runner (the gate then fails to start, and an error isn't cached).
+ */
+export async function environmentDigestOf(
+  verifier: VerifierProvider | undefined,
+  runner: string | undefined,
+): Promise<string | undefined> {
+  try {
+    return await (verifier as EnvironmentAwareVerifier | undefined)?.environmentDigest?.(runner);
+  } catch {
+    return undefined;
+  }
+}
+
 const keyText = (key: GateCacheKey) =>
-  `${key.definitionDigest}\n${key.artifactHash}\n${key.baseSha}\n${key.inputsDigest ?? ""}`;
+  `${key.definitionDigest}\n${key.artifactHash}\n${key.baseSha}\n${key.inputsDigest ?? ""}\n${key.environmentDigest ?? ""}`;
 
 /**
  * An in-memory cache for one process. Entries are copied in and out, so callers can't change a

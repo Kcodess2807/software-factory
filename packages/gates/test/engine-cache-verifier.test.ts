@@ -313,6 +313,68 @@ describe("createMemoryGateCache", () => {
   });
 });
 
+describe("the result cache and the verifier's environment", () => {
+  const tests = (runner?: string) =>
+    gate(
+      "tests",
+      {
+        kind: "command",
+        enforcement: "hard_mandatory",
+        run: "bun test",
+        ...(runner ? { runner } : {}),
+      },
+      // One digest whatever the runner, so only the environment tells two results apart.
+      { digest: sha("d") },
+    );
+  /** A verifier whose runners resolve to `images`, read at the time of each pass. */
+  const setup = (images: Record<string, string>) => {
+    const evaluator = fakeEvaluator("command", "execution", [pass("ok")]);
+    const verifier = Object.assign(fakeVerifier().provider, {
+      environmentDigest: (runner: string | undefined) => sha(images[runner ?? "default"] ?? "?"),
+    });
+    return { evaluator, h: harness([evaluator], { verifier }) };
+  };
+
+  it("runs an execution gate again when only its runner changes, and reuses it otherwise", async () => {
+    const images = { default: "a" };
+    const { evaluator, h } = setup(images);
+    await run(h, h.input([tests()]));
+    expect(done(await run(h, h.input([tests()])), "tests").cached).toBe(true);
+    expect(evaluator.calls.length).toBe(1);
+
+    images.default = "b";
+    expect(done(await run(h, h.input([tests()])), "tests").cached).toBe(false);
+    expect(evaluator.calls.length).toBe(2);
+
+    images.default = "a";
+    expect(done(await run(h, h.input([tests()])), "tests").cached).toBe(true);
+    expect(evaluator.calls.length).toBe(2);
+  });
+
+  it("keys on the runner the gate names", async () => {
+    const { evaluator, h } = setup({ default: "a", big: "b" });
+    await run(h, h.input([tests()]));
+    expect(done(await run(h, h.input([tests("big")])), "tests").cached).toBe(false);
+    expect(evaluator.calls.length).toBe(2);
+  });
+
+  it("still caches with a verifier that reports no environment, or one that can't resolve it", async () => {
+    for (const verifier of [
+      fakeVerifier().provider,
+      Object.assign(fakeVerifier().provider, {
+        environmentDigest: () => {
+          throw new Error("runner big is not in .factory/runners");
+        },
+      }),
+    ]) {
+      const evaluator = fakeEvaluator("command", "execution", [pass("ok")]);
+      const h = harness([evaluator], { verifier });
+      await run(h, h.input([tests()]));
+      expect(done(await run(h, h.input([tests()])), "tests").cached).toBe(true);
+    }
+  });
+});
+
 describe("the verifier sandbox (§5.5 'Where gates run')", () => {
   const command = (name: string, extra: Record<string, unknown> = {}) =>
     gate(name, {

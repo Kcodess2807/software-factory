@@ -17,6 +17,7 @@ import {
   cacheInputsOf,
   cachePolicyOf,
   changeInputsDigest,
+  environmentDigestOf,
   type GateCacheKey,
 } from "./cache.ts";
 import type {
@@ -517,12 +518,18 @@ export async function runGatePass(
   const runGate = async (planned: PlannedGate): Promise<GateRunDone | Aborted> => {
     const { gate, evaluator } = planned;
     const policy = evaluator && !gate.fresh ? cachePolicyOf(evaluator) : "never";
+    // A result from one runner image, setup or isolation says nothing about another.
+    const environmentDigest =
+      planned.tier === "execution" && policy !== "never"
+        ? await environmentDigestOf(deps.verifier, gate.spec.runner ?? input.benchLease?.runner)
+        : undefined;
     const key: GateCacheKey = {
       definitionDigest: planned.definitionDigest,
       artifactHash,
       baseSha: change.base.sha,
       // A policy that read the title must run again when the title changes (GATE-01).
       ...(evaluator && cacheInputsOf(evaluator) === "change" ? { inputsDigest } : {}),
+      ...(environmentDigest === undefined ? {} : { environmentDigest }),
     };
 
     let outcome: GateOutcome | undefined;

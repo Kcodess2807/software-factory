@@ -8,6 +8,8 @@ export {
   cachePolicyOf,
   changeInputsDigest,
   createMemoryGateCache,
+  type EnvironmentAwareVerifier,
+  environmentDigestOf,
   type GateCache,
   type GateCacheKey,
 } from "./cache.ts";
