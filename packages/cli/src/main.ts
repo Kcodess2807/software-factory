@@ -127,6 +127,7 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "team":
     case "team-policy":
     case "login":
+    case "doctor":
       // Asynchronous: bin.ts runs them with gateRun(), ledgerImport(), plan() and explain(), and
       // runAsync() runs simulate, replay, findings, team and login.
       return {
@@ -134,18 +135,6 @@ export function run(argv: readonly string[], io: Io): Outcome {
         stdout: "",
         stderr: `factory: \`${parsed.command}\` runs only from the factory binary\n`,
       };
-    case "doctor": {
-      const report = doctor(parsed.args, {
-        cwd: io.cwd,
-        ...(io.seams ? { seams: io.seams } : {}),
-        ...(io.doctorProbes ? { probes: io.doctorProbes } : {}),
-      });
-      return {
-        code: report.ok ? 0 : 1,
-        stdout: parsed.args.json ? `${JSON.stringify(report, null, 2)}\n` : formatDoctor(report),
-        stderr: "",
-      };
-    }
     case "validate": {
       // The floors need the engine's compile, which is asynchronous (runAsync).
       if (parsed.teamPolicy !== undefined)
@@ -261,6 +250,18 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
       return {
         code: report.ok ? 0 : 1,
         stdout: parsed.json ? formatJson(report) : formatHuman(report),
+        stderr: "",
+      };
+    }
+    case "doctor": {
+      const report = await doctor(parsed.args, {
+        cwd: io.cwd,
+        ...(io.seams ? { seams: io.seams } : {}),
+        ...(io.doctorProbes ? { probes: io.doctorProbes } : {}),
+      });
+      return {
+        code: report.ok ? 0 : 1,
+        stdout: parsed.args.json ? `${JSON.stringify(report, null, 2)}\n` : formatDoctor(report),
         stderr: "",
       };
     }

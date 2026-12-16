@@ -233,6 +233,7 @@ if (isPhase4Command(argv)) {
   parsed.command === "pack" ||
   parsed.command === "apply" ||
   parsed.command === "validate" ||
+  parsed.command === "doctor" ||
   parsed.command === "init" ||
   parsed.command === "simulate" ||
   parsed.command === "replay" ||

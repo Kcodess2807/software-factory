@@ -9,7 +9,7 @@ import { defaultSeams } from "./defaults.ts";
 import type { DoctorArgs } from "./doctor-args.ts";
 import type { Seams } from "./seams.ts";
 import { isRec } from "./util.ts";
-import { validateFactory } from "./validate.ts";
+import { validateAndCompile } from "./validate.ts";
 import { entriesOf, findFactoryDir, loadWorkspace } from "./workspace.ts";
 
 export interface ProbeResult {
@@ -38,9 +38,15 @@ export interface DoctorReport {
   summary: { pass: number; warn: number; fail: number };
 }
 
-function spawnProbe(command: string, args: string[], cwd?: string): ProbeResult {
+function spawnProbe(
+  command: string,
+  args: string[],
+  cwd?: string,
+  env?: NodeJS.ProcessEnv,
+): ProbeResult {
   const result = spawnSync(command, args, {
     ...(cwd === undefined ? {} : { cwd }),
+    ...(env === undefined ? {} : { env }),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "ignore"],
     timeout: 15_000,
@@ -49,9 +55,31 @@ function spawnProbe(command: string, args: string[], cwd?: string): ProbeResult 
   return { ok: result.status === 0, stdout: result.stdout ?? "" };
 }
 
+/** Variables that point git at a repository other than the one in `cwd`. */
+const GIT_LOCATION_VARS = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_NAMESPACE",
+];
+
+/**
+ * The environment for a git probe: the caller's, without what would aim git at another repository,
+ * and with the index refresh of `git status` and any credential prompt turned off, so doctor
+ * inspects the directory it was given and writes nothing.
+ */
+export function gitProbeEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
+  for (const name of GIT_LOCATION_VARS) delete out[name];
+  return out;
+}
+
 export function defaultDoctorProbes(): DoctorProbes {
   return {
-    git: (args, cwd) => spawnProbe("git", args, cwd),
+    git: (args, cwd) => spawnProbe("git", args, cwd, gitProbeEnv(process.env)),
     docker: (args) => spawnProbe("docker", args),
     env: process.env,
   };
@@ -72,10 +100,10 @@ function runnerImages(factoryDir: string): Map<string, string> {
   return images;
 }
 
-export function doctor(
+export async function doctor(
   args: DoctorArgs,
   rt: { cwd: string; seams?: Seams; probes?: Partial<DoctorProbes> },
-): DoctorReport {
+): Promise<DoctorReport> {
   const probes = { ...defaultDoctorProbes(), ...rt.probes };
   const checks: DoctorCheck[] = [];
   const add = (id: string, status: DoctorCheck["status"], message: string, hint?: string) =>
@@ -113,8 +141,8 @@ export function doctor(
     else add("git-remote", "pass", `Git remote: ${remotes.split(/\s+/).join(", ")}`);
   }
 
-  // 2. `.factory/`, as `factory validate` checks it.
-  const report = validateFactory({
+  // 2. `.factory/`, as `factory validate` checks it, the workflow compile included.
+  const report = await validateAndCompile({
     dir: args.dir,
     cwd: rt.cwd,
     seams: rt.seams ?? defaultSeams(),

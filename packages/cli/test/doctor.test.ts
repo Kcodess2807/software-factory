@@ -1,9 +1,11 @@
 /** `factory doctor`: every probe is a fake, so no git, Docker daemon or network is needed. */
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { USAGE } from "../src/args.ts";
-import type { DoctorProbes, DoctorReport } from "../src/doctor.ts";
-import { run } from "../src/main.ts";
+import { type DoctorProbes, type DoctorReport, gitProbeEnv } from "../src/doctor.ts";
+import { runAsync } from "../src/main.ts";
+import { BUN_REPO, type TempRepo, tempRepo } from "./repos.ts";
 
 const fixture = (name: string) => join(import.meta.dirname, "fixtures", name);
 const REPO = join(import.meta.dirname, "..", "..", "..");
@@ -19,21 +21,26 @@ const healthy: DoctorProbes = {
 };
 
 const doctor = (cwd: string, argv: string[] = [], probes: Partial<DoctorProbes> = {}) =>
-  run(["doctor", ...argv], { cwd, doctorProbes: { ...healthy, ...probes } });
+  runAsync(["doctor", ...argv], { cwd, doctorProbes: { ...healthy, ...probes } });
 
 const statusOf = (out: string) =>
   Object.fromEntries((JSON.parse(out) as DoctorReport).checks.map((c) => [c.id, c.status]));
 
+const repos: TempRepo[] = [];
+afterEach(() => {
+  for (const repo of repos.splice(0)) repo.dispose();
+});
+
 describe("factory doctor", () => {
-  it("passes on a healthy setup", () => {
-    const outcome = doctor(fixture("valid-minimal"));
+  it("passes on a healthy setup", async () => {
+    const outcome = await doctor(fixture("valid-minimal"));
     expect(outcome.code).toBe(0);
     expect(outcome.stdout).toContain("factory doctor: ok. 6 passed, 0 warnings, 0 failed.");
     expect(outcome.stdout).not.toContain("hint:");
   });
 
-  it("fails when the Docker daemon isn't reachable, and skips the image checks", () => {
-    const outcome = doctor(REPO, ["--json"], { docker: () => no });
+  it("fails when the Docker daemon isn't reachable, and skips the image checks", async () => {
+    const outcome = await doctor(REPO, ["--json"], { docker: () => no });
     expect(outcome.code).toBe(1);
     const report = JSON.parse(outcome.stdout) as DoctorReport;
     const docker = report.checks.find((c) => c.id === "docker");
@@ -42,8 +49,8 @@ describe("factory doctor", () => {
     expect(report.checks.some((c) => c.id === "runner-image")).toBe(false);
   });
 
-  it("warns about a runner image that isn't present locally", () => {
-    const outcome = doctor(REPO, [], {
+  it("warns about a runner image that isn't present locally", async () => {
+    const outcome = await doctor(REPO, [], {
       docker: (args) => (args[0] === "image" ? no : ok()),
     });
     expect(outcome.code).toBe(0);
@@ -51,23 +58,23 @@ describe("factory doctor", () => {
     expect(outcome.stdout).toContain("docker pull agentrail-agent-runner:");
   });
 
-  it("fails on an invalid configuration", () => {
-    const outcome = doctor(fixture("broken-schema"), ["--json"]);
+  it("fails on an invalid configuration", async () => {
+    const outcome = await doctor(fixture("broken-schema"), ["--json"]);
     expect(outcome.code).toBe(1);
     expect(statusOf(outcome.stdout).config).toBe("fail");
   });
 
-  it("points at factory init when there is no .factory directory", () => {
-    const outcome = doctor(fixture("valid-minimal"), [fixture("no-factory-dir")]);
+  it("points at factory init when there is no .factory directory", async () => {
+    const outcome = await doctor(fixture("valid-minimal"), [fixture("no-factory-dir")]);
     expect(outcome.code).toBe(1);
     expect(outcome.stdout).toContain("factory init");
   });
 
-  it("fails outside a Git repository and warns about a dirty tree or a missing remote", () => {
+  it("fails outside a Git repository and warns about a dirty tree or a missing remote", async () => {
     expect(
-      statusOf(doctor(fixture("valid-minimal"), ["--json"], { git: () => no }).stdout),
+      statusOf((await doctor(fixture("valid-minimal"), ["--json"], { git: () => no })).stdout),
     ).toEqual(expect.objectContaining({ git: "fail" }));
-    const dirty = doctor(fixture("valid-minimal"), ["--json"], {
+    const dirty = await doctor(fixture("valid-minimal"), ["--json"], {
       git: (args) => (args[0] === "status" ? ok(" M a.ts\n?? b.ts\n") : ok()),
     });
     expect(dirty.code).toBe(0);
@@ -76,8 +83,10 @@ describe("factory doctor", () => {
     );
   });
 
-  it("prints the report as JSON, without credential values", () => {
-    const outcome = doctor(fixture("valid-minimal"), ["--json"], { env: { GITHUB_TOKEN: TOKEN } });
+  it("prints the report as JSON, without credential values", async () => {
+    const outcome = await doctor(fixture("valid-minimal"), ["--json"], {
+      env: { GITHUB_TOKEN: TOKEN },
+    });
     expect(outcome.code).toBe(0);
     expect(outcome.stdout).not.toContain(TOKEN);
     const report = JSON.parse(outcome.stdout) as DoctorReport;
@@ -94,17 +103,56 @@ describe("factory doctor", () => {
     });
   });
 
-  it("leaves the credential checks out with --verify-only", () => {
-    const outcome = doctor(fixture("valid-minimal"), ["--json", "--verify-only"], { env: {} });
+  it("leaves the credential checks out with --verify-only", async () => {
+    const outcome = await doctor(fixture("valid-minimal"), ["--json", "--verify-only"], {
+      env: {},
+    });
     expect(outcome.code).toBe(0);
     const report = JSON.parse(outcome.stdout) as DoctorReport;
     expect(report.verifyOnly).toBe(true);
     expect(report.checks.map((c) => c.id)).toEqual(["git", "git-remote", "config", "docker"]);
   });
 
-  it("rejects a wrong command line and is listed in the usage", () => {
-    expect(doctor(fixture("valid-minimal"), ["--nope"]).code).toBe(2);
-    expect(doctor(fixture("valid-minimal"), ["a", "b"]).code).toBe(2);
+  it("rejects a wrong command line and is listed in the usage", async () => {
+    expect((await doctor(fixture("valid-minimal"), ["--nope"])).code).toBe(2);
+    expect((await doctor(fixture("valid-minimal"), ["a", "b"])).code).toBe(2);
     expect(USAGE).toContain("factory doctor [dir] [--json] [--verify-only]");
+  });
+
+  it("fails on what only the workflow compile refuses, as factory validate does", async () => {
+    const repo = tempRepo(BUN_REPO);
+    repos.push(repo);
+    const init = await runAsync(["init", "--no-editor"], {
+      cwd: repo.dir,
+      remoteUrl: () => undefined,
+    });
+    expect(init.code).toBe(0);
+    expect((await doctor(repo.dir)).code).toBe(0);
+    const workflow = join(repo.dir, ".factory", "workflows", "dev.issue-to-pr.yaml");
+    writeFileSync(
+      workflow,
+      readFileSync(workflow, "utf8").replace(
+        "extends: dev.issue-to-pr@1",
+        "extends: dev.issue-to-pr@9",
+      ),
+    );
+    const outcome = await doctor(repo.dir, ["--json"]);
+    expect(outcome.code).toBe(1);
+    const report = JSON.parse(outcome.stdout) as DoctorReport;
+    expect(report.checks.find((c) => c.id === "config")).toMatchObject({
+      status: "fail",
+      message: expect.stringContaining("dev.issue-to-pr@9 was not found"),
+    });
+    expect(report.checks.some((c) => c.id === "runner-image")).toBe(false);
+  });
+
+  it("aims git at the given directory and keeps it read-only", () => {
+    const env = gitProbeEnv({
+      PATH: "/usr/bin",
+      GIT_DIR: "/elsewhere/.git",
+      GIT_WORK_TREE: "/elsewhere",
+      GIT_INDEX_FILE: "/elsewhere/index",
+    });
+    expect(env).toEqual({ PATH: "/usr/bin", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" });
   });
 });
