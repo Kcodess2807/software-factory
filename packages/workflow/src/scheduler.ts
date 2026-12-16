@@ -1077,6 +1077,8 @@ export function createScheduler(options: SchedulerOptions) {
     },
     /** Loops until `signal` aborts, then stops every attempt and hands its lease back. */
     async run(signal: AbortSignal) {
+      // One listener for the whole run: one per idle poll would pile up on a long-lived signal.
+      signal.addEventListener("abort", () => wake?.(), { once: true });
       while (!signal.aborted) {
         try {
           const did = await tick();
@@ -1090,7 +1092,6 @@ export function createScheduler(options: SchedulerOptions) {
             clearTimeout(timer);
             resolve();
           };
-          signal.addEventListener("abort", () => wake?.(), { once: true });
         });
         wake = undefined;
       }

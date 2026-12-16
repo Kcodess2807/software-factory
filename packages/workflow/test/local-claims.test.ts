@@ -4,7 +4,7 @@
  * it nor the next one, so timers, effects and the lease sweep keep their pace. The claim is
  * in-flight work: `drain` waits for it, and only one runs at a time.
  */
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { setup } from "./fixture.ts";
 
 const within = <T>(work: Promise<T>, ms = 2000) =>
@@ -92,4 +92,15 @@ it("never starts an attempt whose run was canceled while its request was prepare
   // The final commit checks the run, so the agent never starts for the canceled run.
   expect(t.executor.requests).toHaveLength(0);
   expect((await t.view(runId)).status).toBe("canceled");
+});
+
+it("listens for the stop once, however long the scheduler idles", async () => {
+  const t = await setup({ scheduler: { pollMs: 1 } });
+  const stop = new AbortController();
+  const listen = vi.spyOn(stop.signal, "addEventListener");
+  const running = t.scheduler.run(stop.signal);
+  await new Promise((r) => setTimeout(r, 60));
+  stop.abort();
+  expect(await within(running)).toBe("done");
+  expect(listen.mock.calls.filter(([type]) => type === "abort")).toHaveLength(1);
 });
