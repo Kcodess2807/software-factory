@@ -8,6 +8,7 @@ import {
   type ExecResult,
   type GateContext,
   type GateOutcome,
+  MAX_TIMER_MS,
   type VerifierPass,
   type VerifierProvider,
   type VerifierWorkspace,
@@ -494,7 +495,8 @@ export async function inExecution(
   if (!ctx.workspace)
     return { result: "error", summary: "Execution gate needs a verifier workspace" };
   const evidence: EvidenceLink[] = [];
-  const deadline = AbortSignal.timeout(ctx.gate.timeoutMs);
+  // A timer longer than about 24.8 days overflows and fires after 1 ms.
+  const deadline = AbortSignal.timeout(Math.min(ctx.gate.timeoutMs, MAX_TIMER_MS));
   const signal = AbortSignal.any([deadline, ctx.signal]);
   const provided: VerifierPass = ctx.workspace;
   let owned: VerifierWorkspace | undefined;

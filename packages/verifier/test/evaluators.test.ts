@@ -73,6 +73,26 @@ describe("command gate", () => {
     expect(outcome.result).toBe("fail");
     expect(outcome.reproduce).toBe("sleep 42");
   });
+
+  it("doesn't cut a gate short when its timeout is longer than a timer can hold", async () => {
+    const workspace = fakeWorkspace();
+    let aborted: boolean | undefined;
+    workspace.exec.mockImplementationOnce(async (_rev, _command, signal) => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      aborted = signal?.aborted;
+      return exit();
+    });
+    const ctx = gateContext(
+      { kind: "command", enforcement: "hard_mandatory", run: "sleep 1" },
+      { workspace },
+    );
+    const outcome = await createCommandEvaluator().evaluate({
+      ...ctx,
+      gate: { ...ctx.gate, timeoutMs: 30 * 24 * 60 * 60 * 1000 },
+    });
+    expect(aborted).toBe(false);
+    expect(outcome.result).toBe("pass");
+  });
 });
 
 describe("fail-to-pass gate", () => {
