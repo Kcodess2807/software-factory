@@ -519,10 +519,15 @@ export async function runGatePass(
     const { gate, evaluator } = planned;
     const policy = evaluator && !gate.fresh ? cachePolicyOf(evaluator) : "never";
     // A result from one runner image, setup or isolation says nothing about another.
+    // The verifier may resolve the runner asynchronously, so an abort must not wait for it.
     const environmentDigest =
       planned.tier === "execution" && policy !== "never"
-        ? await environmentDigestOf(deps.verifier, gate.spec.runner ?? input.benchLease?.runner)
+        ? await Promise.race([
+            environmentDigestOf(deps.verifier, gate.spec.runner ?? input.benchLease?.runner),
+            whenAborted,
+          ])
         : undefined;
+    if (environmentDigest === ABORTED) return ABORTED;
     const key: GateCacheKey = {
       definitionDigest: planned.definitionDigest,
       artifactHash,

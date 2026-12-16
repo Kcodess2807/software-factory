@@ -373,6 +373,20 @@ describe("the result cache and the verifier's environment", () => {
       expect(done(await run(h, h.input([tests()])), "tests").cached).toBe(true);
     }
   });
+
+  it("an environment digest that never settles doesn't keep an aborted pass open", async () => {
+    const controller = new AbortController();
+    const evaluator = fakeEvaluator("command", "execution", [pass("ok")]);
+    const verifier = Object.assign(fakeVerifier().provider, {
+      environmentDigest: () => new Promise<string>(() => {}),
+    });
+    const h = harness([evaluator], { verifier, signal: controller.signal });
+    const pending = runGatePass(h.input([tests()]), h.deps);
+    await tick();
+    controller.abort();
+    expect(await pending).toMatchObject({ ok: false, error: { kind: "aborted" } });
+    expect(evaluator.calls.length).toBe(0);
+  });
 });
 
 describe("the verifier sandbox (§5.5 'Where gates run')", () => {
