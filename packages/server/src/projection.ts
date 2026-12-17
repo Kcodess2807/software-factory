@@ -1231,6 +1231,8 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
   }
 
   function inboxFor(run: RunState, viewer: Principal): InboxItem[] {
+    // A finished run has nothing to act on: skip it before its summary is copied.
+    if (FINAL.has(run.summary.status)) return [];
     const s = summaryOf(run);
     const owner = s.waiting?.owner ?? options.owner;
     const mine = samePrincipal(owner, viewer);

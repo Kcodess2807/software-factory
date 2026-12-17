@@ -1,5 +1,5 @@
 import { type FactoryEvent, validate } from "@agentrail/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   type CatalogFact,
   createProjection,
@@ -156,6 +156,28 @@ describe("projection", () => {
     ]);
     const inbox = await source.inbox();
     expect(inbox.some((i) => i.run.id === "r_demo921")).toBe(false);
+  });
+
+  it("skips a finished run in the inbox without copying its summary", async () => {
+    const source = memorySource(demoEvents(), { owner: OWNER });
+    const finished = (await source.listRuns()).filter((r) => r.completedAt !== undefined);
+    expect(finished.length).toBeGreaterThan(0);
+    const copy = vi.spyOn(globalThis, "structuredClone");
+    try {
+      const inbox = await source.inbox();
+      const copied = copy.mock.calls
+        .map(([value]) => value as { id?: unknown; stages?: unknown })
+        .filter((value) => Array.isArray(value?.stages))
+        .map((value) => value.id);
+      // Open runs are still copied, so the spy does see summaries.
+      expect(copied.length).toBeGreaterThan(0);
+      for (const run of finished) {
+        expect(copied, run.id).not.toContain(run.id);
+        expect(inbox.some((i) => i.run.id === run.id)).toBe(false);
+      }
+    } finally {
+      copy.mockRestore();
+    }
   });
 
   for (const withSupersedes of [true, false]) {
