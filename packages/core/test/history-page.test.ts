@@ -61,7 +61,9 @@ it("pages the committed event after the writer dies inside its notification", as
       encoding: "utf8",
     });
     expect(stopped.error).toBeUndefined();
-    expect(stopped.signal, stopped.stderr).toBe("SIGKILL");
+    // Windows has no signals: a process that kills itself exits with status 1.
+    if (process.platform === "win32") expect(stopped.status, stopped.stderr).toBe(1);
+    else expect(stopped.signal, stopped.stderr).toBe("SIGKILL");
     const db = await openSqlite(sqliteOpen, path);
     try {
       const reader = engine(db, "local", toy);

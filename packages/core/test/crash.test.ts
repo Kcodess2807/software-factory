@@ -65,7 +65,7 @@ for (const kind of backends)
           expect(result?.payload).toEqual({ key: "send-test:1", result: "send-test:1" });
           expect(output.replay.matches).toBe(true);
           expect((await readdir(dir)).filter((file) => file.startsWith("send-"))).toEqual([
-            "send-test:1",
+            "send-test%3A1",
           ]);
           const calls = (await readFile(join(dir, "attempts"), "utf8")).trim().split("\n");
           expect(calls.length).toBe(stage === "receiver-committed" || stage === "claimed" ? 2 : 1);

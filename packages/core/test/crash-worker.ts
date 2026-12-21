@@ -44,7 +44,7 @@ try {
     // The receiver's observable side effect IS directory creation. mkdir
     // atomically performs it once; EEXIST recovers the same result on retry.
     try {
-      mkdirSync(join(dir, key));
+      mkdirSync(join(dir, encodeURIComponent(key)));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }

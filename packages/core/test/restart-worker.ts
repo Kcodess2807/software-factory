@@ -41,7 +41,7 @@ async function deliver(effect: Delivered) {
   if (kind === "idempotent") {
     // The receiver refuses a repeat by its key: creating the directory twice is one directory.
     try {
-      mkdirSync(join(dir, `done-${effect.key}`));
+      mkdirSync(join(dir, `done-${encodeURIComponent(effect.key)}`));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }

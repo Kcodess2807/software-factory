@@ -121,7 +121,7 @@ for (const backend of backends)
 
             // idempotent: the receiver keeps one result, however often it is asked.
             expect(readdirSync(dir).filter((f) => f.startsWith("done-"))).toEqual([
-              "done-post-writer:1",
+              "done-post-writer%3A1",
             ]);
             // lookup: one post. The redelivery waited for the interrupted call, then looked.
             expect(lines(join(dir, "posts"))).toBe(1);
