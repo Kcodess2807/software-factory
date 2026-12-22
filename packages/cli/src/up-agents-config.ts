@@ -4,7 +4,7 @@ import type { Admission, Integrations, WorkflowsResponse } from "@agentrail/cont
 import { createGitHubClient, type GitHubClient } from "@agentrail/github";
 import { repository, type WorkSourceConfig } from "@agentrail/intake";
 import { createLinearClient, LINEAR_EFFECTOR_SHAPES } from "@agentrail/linear";
-import type { PriceInput } from "@agentrail/model-proxy";
+import { DEFAULT_PRICE_TABLE, type PriceTable } from "@agentrail/model-proxy";
 import { outboundTransport } from "@agentrail/net/outbound-transport";
 import {
   type CompiledFactory,
@@ -36,7 +36,12 @@ import { loadIntegrations } from "./up-integrations.ts";
 import { LOCAL_BOT, localFactory } from "./up-local-agents.ts";
 import { LOCAL_REPO } from "./up-local-git.ts";
 import type { wireMcp } from "./up-mcp.ts";
-import { agentStagesOf, loadPricesFile, warnUnpricedModels } from "./up-model-proxy.ts";
+import {
+  agentStagesOf,
+  loadPricesFile,
+  resolvePriceTable,
+  warnUnpricedModels,
+} from "./up-model-proxy.ts";
 import { agentSandboxes, poolRefusal } from "./up-sandboxes.ts";
 import { platformSecretStore } from "./up-secrets.ts";
 import { planServeWorkers } from "./up-serve-workers.ts";
@@ -209,17 +214,24 @@ export async function loadAgentsConfig(
   for (const w of domains.warnings) warn(w);
   if (domains.refusal) fail(domains.refusal);
 
-  // Prices: `--prices <file>` lets the model proxy enforce each run's dollar cap. Without a
-  // price a model keeps only the token cap, and the warning says which workflows that affects.
-  let prices: PriceInput | undefined = rt.prices;
+  // Prices: the built-in table lets the model proxy enforce each run's dollar cap out of the box,
+  // and `--prices <file>` merges on top as overrides, entry by entry. `--no-default-prices` drops
+  // the table for an operator who prices models only in their own file. Without a price a model
+  // keeps only the token cap, and the warning says which workflows that affects.
+  let filePrices: PriceTable | undefined;
   if (args.prices) {
     const loaded = loadPricesFile(args.prices, input.cwd ?? process.cwd());
     if (!loaded.ok)
       return fail(
         `--prices ${args.prices}: ${loaded.error.message}${loaded.error.problems.map((p) => `\n  ${p}`).join("")}`,
       );
-    prices = loaded.value;
+    filePrices = loaded.value;
   }
+  const prices = resolvePriceTable(
+    args.noDefaultPrices ? undefined : DEFAULT_PRICE_TABLE,
+    rt.prices,
+    filePrices,
+  );
   warnUnpricedModels(factory, prices, warn);
   const intakeSources: WorkSourceConfig[] = [
     ...(factoryDoc?.spec?.intake?.sources ?? []),

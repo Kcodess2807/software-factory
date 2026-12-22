@@ -108,15 +108,16 @@ describe("team policy and budgets in a team's factory up", () => {
     const budgets = await owner(socket, "GET", TEAM_API_ROUTES.budgets);
     expect(budgets.status).toBe(200);
     const windows = (budgets.json as BudgetsResponse).windows;
-    expect(windows).toContainEqual(
-      expect.objectContaining({
-        scope: { kind: "team" },
-        window: "daily",
-        limitUsd: 100,
-        reservedUsd: 5,
-        holders: 1,
-      }),
-    );
+    const reserved = ofRun(events, runId, "budget.reserved")[0]?.payload as
+      | { usd?: number }
+      | undefined;
+    const daily = windows.find((w) => w.scope.kind === "team" && w.window === "daily");
+    expect(daily).toMatchObject({ limitUsd: 100, holders: 1 });
+    // The window shows the amount the run actually reserved: its estimate from the built-in
+    // price table, not the whole $5 cap.
+    expect(daily?.reservedUsd).toBeCloseTo(reserved?.usd ?? -1, 6);
+    expect(daily?.reservedUsd).toBeGreaterThan(0);
+    expect(daily?.reservedUsd).toBeLessThan(5);
   }, 90_000);
 });
 
@@ -155,7 +156,9 @@ describe("budget admission in solo factory up", () => {
 
   it("blocks a run over the daily budget, and the owner's over-budget retry starts it", async () => {
     const c = await checkout({
-      files: { "factory.yaml": yaml("  budgets: { daily: { max_cost_usd: 1 } }\n") },
+      // Tighter than one priced run's reservation from the built-in table, so the first run is
+      // over the daily budget.
+      files: { "factory.yaml": yaml("  budgets: { daily: { max_cost_usd: 0.1 } }\n") },
     });
     made.push(c);
     const started = await c.start();

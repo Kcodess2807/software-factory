@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createModelProxy,
+  DEFAULT_PRICE_TABLE,
   loadPriceTableFile,
   type PriceTable,
   parsePriceTable,
@@ -411,5 +412,50 @@ describe("dollar budgets through the proxy", () => {
     expect(text).toContain("budget_exceeded");
     expect(text).not.toContain("never seen");
     expect(records.at(-1)?.outcome).toBe("cut_budget");
+  });
+});
+
+describe("built-in default price table", () => {
+  it("prices the common Anthropic, OpenAI and Gemini models with their cache rates", () => {
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-sonnet-5-5")).toMatchObject({
+      inputPerMTok: 2,
+      outputPerMTok: 10,
+      cacheReadPerMTok: 0.1,
+      cacheWritePerMTok: 2.5,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-opus-5-5")).toMatchObject({
+      inputPerMTok: 4,
+      outputPerMTok: 20,
+      cacheReadPerMTok: 0.2,
+      cacheWritePerMTok: 5,
+    });
+    // A cache read costs a fraction of the input rate, so a priced run is not charged the input
+    // rate for every cached token it reuses.
+    const haiku = priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-haiku-5-5");
+    expect(haiku).toMatchObject({ inputPerMTok: 0.1, outputPerMTok: 0.5, cacheReadPerMTok: 0.01 });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "openai/gpt-6.2-sol")).toMatchObject({
+      inputPerMTok: 2,
+      outputPerMTok: 10,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "gemini/gemini-3-pro")).toMatchObject({
+      inputPerMTok: 2,
+      outputPerMTok: 12,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "gemini/gemini-3-flash")).toMatchObject({
+      inputPerMTok: 0.5,
+      outputPerMTok: 3,
+    });
+  });
+
+  it("leaves a model outside those families unpriced, and lets an entry override the table", () => {
+    expect(priceFor(DEFAULT_PRICE_TABLE, "acme/mystery-1")).toBeUndefined();
+    const overridden = {
+      ...DEFAULT_PRICE_TABLE,
+      "anthropic/claude-sonnet-5*": { inputPerMTok: 1, outputPerMTok: 5 },
+    };
+    expect(priceFor(overridden, "anthropic/claude-sonnet-5-5")).toMatchObject({
+      inputPerMTok: 1,
+      outputPerMTok: 5,
+    });
   });
 });

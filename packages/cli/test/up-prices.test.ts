@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { costEstimator } from "@agentrail/budgets";
+import { DEFAULT_PRICE_TABLE, normalizePriceTable, priceFor } from "@agentrail/model-proxy";
 import type { CompiledFactory, CompiledWorkflow } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE } from "../src/up-args.ts";
@@ -9,6 +10,7 @@ import {
   DEFAULT_RUN_MAX_TOKENS,
   findUnpricedModels,
   loadPricesFile,
+  resolvePriceTable,
   spendOf,
   startModelProxy,
   warnUnpricedModels,
@@ -109,6 +111,17 @@ describe("factory up --prices argument parsing", () => {
     });
     expect(UP_USAGE_LINE).toContain("--prices <file>");
     expect(UP_USAGE).toContain("--prices <file>");
+  });
+
+  it("parses --no-default-prices with --agents and rejects it anywhere else", () => {
+    expect(parseUpArgs(["--agents", "--no-default-prices"])).toMatchObject({
+      ok: true,
+      args: { agents: true, noDefaultPrices: true },
+    });
+    expect(parseUpArgs(["--no-default-prices"])).toMatchObject({ ok: false });
+    expect(parseUpArgs(["--demo", "--no-default-prices"])).toMatchObject({ ok: false });
+    expect(UP_USAGE_LINE).toContain("--no-default-prices");
+    expect(UP_USAGE).toContain("--no-default-prices");
   });
 
   it("rejects --prices without a value, without --agents, or with --demo", () => {
@@ -402,4 +415,70 @@ it("resolves stage, agent, workflow and factory selectors and the configured jud
   expect(workflowModels(workflow, [])).not.toContain("anthropic/judge-*");
   delete workflow.definition.spec.defaults;
   expect(workflowModels(workflow)).toContain("anthropic/factory-model");
+});
+
+describe("the built-in price table with --prices as overrides", () => {
+  it("prices a standard workflow out of the box, with no startup warning", () => {
+    const factory = fakeFactory([
+      {
+        name: "dev.issue-to-pr",
+        factoryMaxCostUsd: 10,
+        stages: [
+          { id: "triage", model: "anthropic/claude-haiku-5-5" },
+          { id: "implement", model: "openai/gpt-6.2-sol" },
+        ],
+      },
+    ]);
+    const prices = resolvePriceTable(DEFAULT_PRICE_TABLE, undefined, undefined);
+    const warnings: string[] = [];
+
+    expect(findUnpricedModels(factory, prices).missingModels).toEqual([]);
+    expect(warnUnpricedModels(factory, prices, (m) => warnings.push(m))).toBeUndefined();
+    expect(warnings).toEqual([]);
+  });
+
+  it("lets a --prices entry override the built-in one and keeps the rest of the table", () => {
+    const file = normalizePriceTable({
+      "anthropic/claude-sonnet-*": { inputPerMTok: 1, outputPerMTok: 5 },
+    });
+    const prices = resolvePriceTable(DEFAULT_PRICE_TABLE, undefined, file);
+
+    expect(priceFor(prices ?? {}, "anthropic/claude-sonnet-5-5")).toMatchObject({
+      inputPerMTok: 1,
+      outputPerMTok: 5,
+    });
+    expect(priceFor(prices ?? {}, "openai/gpt-6.2-sol")).toMatchObject({
+      inputPerMTok: 2,
+      outputPerMTok: 10,
+    });
+  });
+
+  it("lets a bare file key override the vendor-scoped built-in entry it names", () => {
+    const file = normalizePriceTable({ "claude-sonnet-5*": { inputPerMTok: 1, outputPerMTok: 5 } });
+    const prices = resolvePriceTable(DEFAULT_PRICE_TABLE, undefined, file);
+
+    expect(priceFor(prices ?? {}, "anthropic/claude-sonnet-5-5")).toMatchObject({
+      inputPerMTok: 1,
+      outputPerMTok: 5,
+    });
+    // The rest of the built-in table is still there.
+    expect(priceFor(prices ?? {}, "anthropic/claude-opus-5-5")).toMatchObject({
+      inputPerMTok: 4,
+      outputPerMTok: 20,
+    });
+  });
+
+  it("warns about a model only the built-in table priced once --no-default-prices drops it", () => {
+    const factory = fakeFactory([
+      {
+        name: "dev.issue-to-pr",
+        factoryMaxCostUsd: 10,
+        stages: [{ id: "implement", model: "openai/gpt-6.2-sol" }],
+      },
+    ]);
+    const prices = resolvePriceTable(undefined, undefined, undefined);
+
+    const msg = warnUnpricedModels(factory, prices, () => {});
+    expect(msg).toContain("openai/gpt-6.2-sol");
+  });
 });

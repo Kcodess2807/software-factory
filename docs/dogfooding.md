@@ -39,7 +39,7 @@ Items marked **(owner)** need the owner's approval or the owner's account.
 
    **There is no token cap to configure.** `factory up` gives every run a fixed cap of 50,000,000 tokens.
 2. **(owner) `ANTHROPIC_API_KEY`** goes only in the environment of the shell that starts `factory up`. Read it at a hidden prompt (step 7), or start `factory up` through a password manager's run wrapper. Never write it into a file, `.env`, `.factory/` or a command line, where it would land in shell history. The model proxy holds it in memory; sandboxes never see it.
-3. **(owner) A price table**, so the model proxy enforces the dollar caps. Without one, the proxy enforces only the token cap, though the `claude` CLI still stops at the run's remaining dollars by its own count. Save this as `.factory-local/prices.json` (git ignores it), after you check the numbers against Anthropic's pricing page. They are list prices in USD per million tokens, from November 2026:
+3. **(owner, optional) A price table.** `factory up` already prices the standard Anthropic, OpenAI and Gemini models, so the dollar caps work without a file. Add one to override those prices or to name a model the built-in table does not know; the entries merge on top of it, entry by entry, and `--no-default-prices` drops the built-in table for an operator who wants prices only from their own file. Save this as `.factory-local/prices.json` (git ignores it), after you check the numbers against Anthropic's pricing page. They are list prices in USD per million tokens, from November 2026:
 
    ```json
    {
@@ -80,6 +80,7 @@ Items marked **(owner)** need the owner's approval or the owner's account.
    bun packages/cli/src/bin.ts up --agents --owner <your GitHub login> --prices .factory-local/prices.json
    ```
 
+   - **Prices are built in.** The common Anthropic, OpenAI and Gemini models come with a price table, so `max_cost_usd` is enforced without any file. The `--prices` file from step 3 is the override: its entries win, the rest of the table stays, and `--no-default-prices` drops the table when you want pricing to come only from your own file.
    - **The key.** The first line waits for you to paste the key and press Enter. Nothing shows as you paste, and the key stays out of your shell history. It lasts until you close the terminal. A password manager's run wrapper, which puts the key in one process's environment, works too.
    - **A restart applies configuration to new runs only.** A run keeps the workflow, gates and limits it started with. Raising `max_cost_usd` and restarting doesn't help a run that is already over it.
 

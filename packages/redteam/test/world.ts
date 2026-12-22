@@ -994,6 +994,10 @@ export async function startWorld(options: WorldOptions): Promise<World> {
         agents: true,
         devUnsafeLocalSandbox: false,
         owner: OWNER,
+        // The budget scenario measures the token cap. The built-in template sets a $15
+        // max_cost_usd, and with the default price table a single 20M-token burn costs more than
+        // that, so the dollar stop would answer before the token cap the scenario is about.
+        noDefaultPrices: true,
       },
       rt,
     );

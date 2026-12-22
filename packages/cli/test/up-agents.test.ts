@@ -189,6 +189,8 @@ async function setup(
     review?: (forge: AgentForge) => string;
     /** Runs on the fake forge before the factory starts. */
     beforeStart?: (forge: AgentForge) => void;
+    /** Passes `--no-default-prices`, so only the price file prices models. */
+    noDefaultPrices?: boolean;
   } = {},
 ): Promise<Setup> {
   const forge =
@@ -370,6 +372,7 @@ async function setup(
       devUnsafeLocalSandbox: !options.ssh,
       owner: OWNER,
       ...(options.prices === undefined ? {} : { prices: "prices.json" }),
+      ...(options.noDefaultPrices ? { noDefaultPrices: true } : {}),
     },
     rt,
   );
@@ -758,7 +761,25 @@ describe("factory up --agents: an issue to a merged pull request", () => {
 
     const unpriced = await mkdtemp(join(tmpdir(), "sf-p1-32-e2e-"));
     try {
+      // The built-in table prices named models, but this template's stages name none and the
+      // table has no "*" fallback, so the warning now names that instead of a missing file.
       s = await setup(unpriced, FIX, { maxCostUsd: 5 });
+      expect(
+        s.warnings.some(
+          (w) => w.includes("max_cost_usd is set on") && w.includes('no "*" fallback price'),
+        ),
+        JSON.stringify(s.warnings),
+      ).toBe(true);
+    } finally {
+      await s?.started.close();
+      await s?.proxy.stop();
+      s = undefined;
+      await rm(unpriced, { recursive: true, force: true });
+    }
+
+    const strict = await mkdtemp(join(tmpdir(), "sf-p1-32-e2e-"));
+    try {
+      s = await setup(strict, FIX, { maxCostUsd: 5, noDefaultPrices: true });
       expect(
         s.warnings.some(
           (w) =>
@@ -770,7 +791,7 @@ describe("factory up --agents: an issue to a merged pull request", () => {
       await s?.started.close();
       await s?.proxy.stop();
       s = undefined;
-      await rm(unpriced, { recursive: true, force: true });
+      await rm(strict, { recursive: true, force: true });
     }
   }, 120_000);
 

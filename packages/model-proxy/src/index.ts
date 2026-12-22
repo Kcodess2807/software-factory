@@ -1,5 +1,6 @@
 export { DEFAULT_OLLAMA_BASE_URL, harnessEnv, upstreamsFromEnv } from "./env.ts";
 export {
+  DEFAULT_PRICE_TABLE,
   estimateReserveUsd,
   loadPriceTableFile,
   type ModelPrice,

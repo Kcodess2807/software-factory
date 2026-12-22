@@ -20,6 +20,48 @@ export type PriceTable = Readonly<Record<string, ModelPrice>>;
 /** Default $0 price applied to unpriced models on local / self-hosted providers. */
 export const ZERO_PRICE: ModelPrice = Object.freeze({ inputPerMTok: 0, outputPerMTok: 0 });
 
+/**
+ * Built-in prices for the common Anthropic, OpenAI and Gemini models, in USD per million tokens.
+ *
+ * The model proxy enforces a run's `max_cost_usd` only for models it has a price for, so this
+ * table is what makes dollar caps work out of the box. A `--prices <file>` entry merges on top
+ * and wins; `factory up --no-default-prices` drops the table for an operator who prices models
+ * only in their own file.
+ *
+ * The values are the vendors' list prices for the models `factory up` actually runs, with their
+ * cache rates: a cache read is charged well below the input rate and a cache write above it, so
+ * leaving them out would overcharge reads and undercount writes. Keys are version-scoped
+ * wildcards, because a family's price changes between versions (Opus 5.5 is $4/$20, Opus 5 is
+ * $5/$25); a model outside these patterns stays unpriced, so the startup warning still names it.
+ */
+const listPrice = (
+  inputPerMTok: number,
+  outputPerMTok: number,
+  cacheReadPerMTok?: number,
+  cacheWritePerMTok?: number,
+): ModelPrice => ({
+  inputPerMTok,
+  outputPerMTok,
+  ...(cacheReadPerMTok === undefined ? {} : { cacheReadPerMTok }),
+  ...(cacheWritePerMTok === undefined ? {} : { cacheWritePerMTok }),
+});
+
+export const DEFAULT_PRICE_TABLE: PriceTable = Object.freeze({
+  "anthropic/claude-opus-5-5*": listPrice(4, 20, 0.2, 5),
+  "anthropic/claude-opus-5-6*": listPrice(4, 20, 0.2, 5),
+  "anthropic/claude-opus-5": listPrice(5, 25, 0.5, 6.25),
+  "anthropic/claude-opus-4*": listPrice(5, 25, 0.5, 6.25),
+  "anthropic/claude-sonnet-5*": listPrice(2, 10, 0.1, 2.5),
+  "anthropic/claude-sonnet-4*": listPrice(3, 15, 0.3, 3.75),
+  "anthropic/claude-haiku-5-5*": listPrice(0.1, 0.5, 0.01, 0.125),
+  "anthropic/claude-haiku-4*": listPrice(1, 5, 0.1, 1.25),
+  "openai/gpt-6.2-sol": listPrice(2, 10, 0.1, 2.5),
+  "openai/gpt-6.1-terra": listPrice(1, 5, 0.05, 1.25),
+  "openai/gpt-6-luna": listPrice(0.1, 0.5, 0.01, 0.125),
+  "gemini/gemini-3-pro*": listPrice(2, 12),
+  "gemini/gemini-3-flash*": listPrice(0.5, 3),
+});
+
 /** Either a unified `PriceTable` or the legacy `Record<string, Price>` shape. */
 export type PriceInput = Readonly<Record<string, ModelPrice | Price>>;
 

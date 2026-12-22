@@ -57,7 +57,9 @@ import {
   createModelProxy,
   type LeaseTokenRecord,
   loadPriceTableFile,
+  type ModelPrice,
   normalizePriceTable,
+  type Price,
   type PriceInput,
   type PriceTable,
   type PriceTableResult,
@@ -348,6 +350,51 @@ export type UnpricedModelsReport = {
   /** True when at least one `max_cost_usd` workflow has an agent stage with no explicit model. */
   readonly hasUnspecifiedModels: boolean;
 };
+
+/**
+ * The price table `factory up` hands to the model proxy and the cost estimator: the built-in
+ * table, then the runtime's own entries, then the `--prices <file>` ones, each layer winning over
+ * the one before it key by key. Passing no built-in table (from `--no-default-prices`) leaves only
+ * the layers supplied.
+ */
+export function resolvePriceTable(
+  builtIn: PriceInput | undefined,
+  runtime: PriceInput | undefined,
+  file: PriceTable | undefined,
+): PriceInput | undefined {
+  let prices: PriceInput | undefined = runtime ? { ...(builtIn ?? {}), ...runtime } : builtIn;
+  if (file) prices = { ...(prices ?? {}), ...file };
+  if (!prices || !builtIn) return prices;
+  // An operator's key wins over every built-in key that covers the same models, whichever shape
+  // it takes: `claude-sonnet-*`, `anthropic/claude-sonnet-*` and `anthropic/claude-sonnet-5*` all
+  // price Sonnet, and the longest built-in wildcard would otherwise answer first.
+  const merged: Record<string, ModelPrice | Price> = { ...prices };
+  for (const key of [...Object.keys(runtime ?? {}), ...Object.keys(file ?? {})]) {
+    for (const builtInKey of Object.keys(builtIn)) {
+      if (builtInKey === key) continue;
+      if (patternCovers(key, builtInKey)) delete merged[builtInKey];
+    }
+  }
+  return merged;
+}
+
+/** The vendor and model prefix a price key covers: `anthropic/claude-sonnet-*` -> sonnet prefix. */
+function patternPrefix(key: string): { vendor?: string; model: string } {
+  const star = key.endsWith("*") ? key.slice(0, -1) : key;
+  const slash = star.indexOf("/");
+  return slash < 0
+    ? { model: star }
+    : { vendor: star.slice(0, slash), model: star.slice(slash + 1) };
+}
+
+/** Whether two price keys can answer for the same model, one prefix covering the other. */
+function patternCovers(a: string, b: string): boolean {
+  const left = patternPrefix(a);
+  const right = patternPrefix(b);
+  if (left.vendor !== undefined && right.vendor !== undefined && left.vendor !== right.vendor)
+    return false;
+  return left.model.startsWith(right.model) || right.model.startsWith(left.model);
+}
 
 /** Loads and validates a `--prices <file>` JSON price table relative to `cwd`. */
 export function loadPricesFile(filePath: string, cwd: string): PriceTableResult {
