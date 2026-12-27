@@ -158,10 +158,10 @@ describe("detectStack", () => {
     expect(stack.packageManager).toBe("cargo");
     expect(stack.commands).toEqual({
       install: "cargo fetch --locked",
-      build: "cargo build",
-      test: "cargo test",
-      lint: "cargo clippy --all-targets -- -D warnings",
-      typecheck: "cargo check",
+      build: "cargo build --workspace",
+      test: "cargo test --workspace",
+      lint: "cargo clippy --workspace --all-targets -- -D warnings",
+      typecheck: "cargo check --workspace",
     });
     expect(stack.failToPass).toBe(false);
     expect(stack.evidence).toContain("Cargo.toml and Cargo.lock (cargo)");
@@ -173,9 +173,25 @@ describe("detectStack", () => {
     });
     expect(unlocked.kind).toBe("rust");
     expect(unlocked.commands.install).toBeUndefined();
-    expect(unlocked.commands.test).toBe("cargo test");
+    expect(unlocked.commands.test).toBe("cargo test --workspace");
     expect(unlocked.evidence).toContain("Cargo.toml (cargo)");
     expect(unlocked.evidence.join("\n")).not.toContain("workspace members");
+
+    // A hybrid root ([package] + [workspace]): --workspace keeps member crates gated,
+    // where plain cargo commands would select only the root package.
+    const hybrid = detect({
+      "Cargo.toml":
+        '[package]\nname = "root"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\nmembers = ["crates/billing"]\n',
+      "Cargo.lock": "",
+    });
+    expect(hybrid.commands).toEqual({
+      install: "cargo fetch --locked",
+      build: "cargo build --workspace",
+      test: "cargo test --workspace",
+      lint: "cargo clippy --workspace --all-targets -- -D warnings",
+      typecheck: "cargo check --workspace",
+    });
+    expect(hybrid.evidence).toContain("Cargo workspace members: crates/billing");
   });
 
   it("reads a Maven project, preferring the wrapper", () => {
