@@ -291,10 +291,10 @@ function detectRust(dir: string, evidence: string[]): Omit<Stack, "devcontainer"
       // Fetching the locked dependency set is what the runner image bakes in; without a
       // Cargo.lock there is nothing reproducible to fetch.
       ...(locked ? { install: "cargo fetch --locked" } : {}),
-      build: "cargo build",
-      test: "cargo test",
-      lint: "cargo clippy --all-targets -- -D warnings",
-      typecheck: "cargo check",
+      build: "cargo build --workspace",
+      test: "cargo test --workspace",
+      lint: "cargo clippy --workspace --all-targets -- -D warnings",
+      typecheck: "cargo check --workspace",
     },
     failToPass: false,
     evidence,

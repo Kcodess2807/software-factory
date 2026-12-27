@@ -314,10 +314,10 @@ describe("factory init", () => {
     expect(runner).toContain("#   Cargo.toml and Cargo.lock (cargo)");
     expect(runner).toContain("#   Cargo workspace members: crates/api, crates/core");
     expect(runner).toContain("cargo fetch --locked");
-    expect(runner).toContain('build: "cargo build"');
-    expect(runner).toContain('test: "cargo test"');
-    expect(runner).toContain('lint: "cargo clippy --all-targets -- -D warnings"');
-    expect(runner).toContain('typecheck: "cargo check"');
+    expect(runner).toContain('build: "cargo build --workspace"');
+    expect(runner).toContain('test: "cargo test --workspace"');
+    expect(runner).toContain('lint: "cargo clippy --workspace --all-targets -- -D warnings"');
+    expect(runner).toContain('typecheck: "cargo check --workspace"');
     for (const gate of ["tests", "typecheck", "lint"])
       expect(existsSync(join(repo.dir, ".factory", "gates", `${gate}.yaml`))).toBe(true);
     // Cargo tests aren't a runner the fail_to_pass gate knows.
