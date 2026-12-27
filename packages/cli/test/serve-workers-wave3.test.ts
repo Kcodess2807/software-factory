@@ -13,7 +13,6 @@
 import { spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { createServer as createNetServer } from "node:net";
 import { join } from "node:path";
 import { exportPrivateJwk, generateSigningKey } from "@agentrail/broker";
 import { TEAM_API_ROUTES } from "@agentrail/contracts";
@@ -102,16 +101,6 @@ async function slackApi(socketUrl: () => string) {
   return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, server, calls };
 }
 
-const freePort = () =>
-  new Promise<number>((resolve, reject) => {
-    const server = createNetServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address();
-      server.close(() => resolve(typeof address === "object" && address ? address.port : 0));
-    });
-  });
-
 let h: Harness | undefined;
 const servers: Server[] = [];
 afterEach(async () => {
@@ -152,7 +141,8 @@ it.skipIf(!hasGit)(
     const storedKey = Buffer.from(JSON.stringify(await exportPrivateJwk(clientKey))).toString(
       "base64url",
     );
-    const hooksPort = await freePort();
+    // The hooks listener binds port 0: the ready line reports the port it got, so the test never
+    // picks and releases a port for the spawned process to rebind (#465).
     try {
       h = await crossProcessHarness({
         files: {
@@ -162,10 +152,10 @@ it.skipIf(!hasGit)(
         },
       });
       const harness = h;
-      await harness.coordinator({
+      const coordinator = await harness.coordinator({
         ttlMs: 30_000,
         heartbeatMs: 1000,
-        extra: { hooksPort },
+        extra: { hooksPort: 0 },
         wave3: {
           slackApi: slack.url,
           secrets: {
@@ -176,6 +166,11 @@ it.skipIf(!hasGit)(
           },
         },
       });
+      const ready = await coordinator.waitFor(
+        (l) => l.event === "ready" && typeof l.hooksPort === "number",
+        "the coordinator's ready line with its hooks port",
+      );
+      const hooksPort = Number(ready.hooksPort);
       harness.readAsOwner();
       // `factory team init`, and the approver, who is on Slack.
       const init = await postOwner(join(harness.stateDir, "owner.sock"), TEAM_API_ROUTES.users, {

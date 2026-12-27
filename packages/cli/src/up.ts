@@ -556,8 +556,19 @@ export function watchParent(
 }
 
 /** The line `--ready-json` prints: what a supervising program needs, and nothing else. */
-export function readyLine(s: { url: string; port: number }): string {
-  return `${JSON.stringify({ event: "ready", url: s.url, port: s.port, version: VERSION })}\n`;
+export function readyLine(s: {
+  url: string;
+  port: number;
+  agents?: { hooks?: { port: number } | undefined } | undefined;
+}): string {
+  const hooksPort = s.agents?.hooks?.port;
+  return `${JSON.stringify({
+    event: "ready",
+    url: s.url,
+    port: s.port,
+    version: VERSION,
+    ...(hooksPort !== undefined ? { hooksPort } : {}),
+  })}\n`;
 }
 
 /** Runs `factory up` until `rt.stop` resolves (or the `--parent-pid` exits). Returns the exit code. */
