@@ -264,17 +264,18 @@ describe("gates", () => {
   });
 
   describe("when two gates fail in one pass", () => {
-    /** Runs a change whose passes fail these gates, in turn; each gate fails the same way every time. */
-    async function failing(...passes: string[][]) {
+    /** Runs a change whose passes fail, in turn, with these fingerprints by gate. */
+    async function failing(...passes: Record<string, string>[]) {
       const run: GatePassRunner["run"] = async (req) => {
-        const failed = passes.shift() ?? [];
+        const failed = passes.shift() ?? {};
+        const [stoppedAt] = Object.keys(failed);
         const base = {
           runId: req.runId,
           stage: req.stage,
           passId: req.passId,
           artifactHash: req.change.hash,
         };
-        const outcome = failed.length > 0 ? "failed" : "satisfied";
+        const outcome = stoppedAt ? "failed" : "satisfied";
         const facts = [
           { type: "gate.pass_started", payload: { trigger: "submit", gates: req.gates } },
           ...req.gates.map((gate) => ({
@@ -287,14 +288,14 @@ describe("gates", () => {
               cached: false,
               execution: 1,
               evidence: [],
-              ...(failed.includes(gate)
-                ? { result: "fail", fingerprint: `${gate}:same` }
+              ...(failed[gate]
+                ? { result: "fail", fingerprint: failed[gate] }
                 : { result: "pass" }),
             },
           })),
           {
             type: "gate.pass_completed",
-            payload: { outcome, ...(failed[0] ? { stoppedAt: failed[0] } : {}) },
+            payload: { outcome, ...(stoppedAt ? { stoppedAt } : {}) },
           },
         ];
         await t.engine.recordGateEvents(
@@ -316,15 +317,20 @@ describe("gates", () => {
       };
     }
 
-    for (const left of ["protected_paths", "tests"])
+    const both = { protected_paths: "a", tests: "b" };
+
+    for (const left of ["protected_paths", "tests"] as const)
       it(`retries when the agent fixed one and ${left} still fails`, async () => {
-        const { view, attempts } = await failing(["protected_paths", "tests"], [left], []);
+        const { view, attempts } = await failing(both, { [left]: both[left] }, {});
         expect(attempts).toBe(3);
         expect(view.status).toBe("awaiting_approval");
       });
 
+    it("tells two failures from one whose fingerprint looks like both", async () => {
+      expect((await failing(both, { protected_paths: "a,b" }, {})).attempts).toBe(3);
+    });
+
     it("blocks when both fail the same way again", async () => {
-      const both = ["protected_paths", "tests"];
       const { view, attempts } = await failing(both, both);
       expect(attempts).toBe(2);
       expect(view.current).toMatchObject({

@@ -393,9 +393,12 @@ export function onPassFinished(
           mandatory(enforcementOf(m, pass, g)) &&
           ["fail", "error"].includes(pass.results[g]?.result ?? ""),
       );
-      const fingerprint = (blocking.length > 0 ? blocking : [gate])
-        .map((g) => pass.results[g]?.fingerprint ?? `${g}:${cmd.feedback?.hash ?? "fail"}`)
-        .join(",");
+      const fingerprintOf = (g: string) =>
+        pass.results[g]?.fingerprint ?? `${g}:${cmd.feedback?.hash ?? "fail"}`;
+      const fingerprint =
+        blocking.length > 1
+          ? JSON.stringify(blocking.map((g) => [g, fingerprintOf(g)]))
+          : fingerprintOf(gate);
       return passFailed(m, pass, gate, fingerprint, cmd.feedback?.hash);
     }
     case "error": {
