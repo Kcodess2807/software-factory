@@ -103,8 +103,11 @@ export function buildFeedback(
       kept.push(finding);
       remaining -= cost;
     }
+    // An `info` finding is a note about a test, such as one that failed on base and passes now.
     const failingTests = [
-      ...new Set(sorted.flatMap((f) => (f.test !== undefined ? [f.test] : []))),
+      ...new Set(
+        sorted.flatMap((f) => (f.test !== undefined && f.severity !== "info" ? [f.test] : [])),
+      ),
     ];
     built.set(result, {
       gate: result.gate,
