@@ -8,19 +8,19 @@
 
 [![Try the demo](docs/ui/try-demo.svg)](https://factory.agentrail.co/runs/r_v913?data=fixtures&tab=gates)
 
-Zero install: the button opens a live demo run in your browser. [Download for macOS](#desktop-macos--mobile-ios), [run the demo locally](#try-the-demo), or [install the CLI](#install).
+Zero install: the button opens a live demo run in your browser. [Quickstart in 3 steps](#quickstart-3-steps), [install the CLI](#install), or [download for macOS](#install).
 
-[**Download for macOS (.dmg)**](https://github.com/agentrail-co/software-factory/releases/download/v0.2.1/Agentrail-Factory-0.2.1-arm64.dmg) · [All releases](https://github.com/agentrail-co/software-factory/releases) · [**Join Discord**](https://discord.gg/8jQhK2pZE) · [**Good first issues**](https://github.com/agentrail-co/software-factory/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22) · [Contributor roadmap](docs/roadmap.md)
+[**Download for macOS (.dmg, app v0.2.1)**](https://github.com/agentrail-co/software-factory/releases/download/v0.2.1/Agentrail-Factory-0.2.1-arm64.dmg) · [All releases](https://github.com/agentrail-co/software-factory/releases) · [**Join Discord**](https://discord.gg/8jQhK2pZE) · [**Good first issues**](https://github.com/agentrail-co/software-factory/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22) · [Contributor roadmap](docs/roadmap.md)
 
 Built by [AgentRail](https://agentrail.co/?utm_source=github&utm_medium=readme&utm_campaign=software-factory) (macOS app, iOS app, `factory` CLI, web app, and self-hosted server). One open-source codebase runs locally with SQLite, across a team over Tailscale/Headscale, or self-hosted with Postgres RLS.
 
 [![CI](https://github.com/agentrail-co/software-factory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/agentrail-co/software-factory/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Status: pre-1.0](https://img.shields.io/badge/status-pre--1.0-orange.svg)](CHANGELOG.md)
-[![Runtime: Bun + Node 24](https://img.shields.io/badge/runtime-Bun%201.4.5%2B%20%7C%20Node%2024-black.svg)](#quickstart)
+[![Runtime: Bun + Node 24](https://img.shields.io/badge/runtime-Bun%201.4.5%2B%20%7C%20Node%2024-black.svg)](#quickstart-3-steps)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](#contributing)
 
-[Why Software Factory](#why-software-factory) · [Install](#install) · [Quickstart](#quickstart) · [Example Workflows](#example-workflows) · [Security Model](#security-model-the-rule-of-two) · [How It Compares](#how-it-compares) · [Docs](docs/README.md)
+[Why Software Factory](#why-software-factory) · [Quickstart](#quickstart-3-steps) · [Install](#install) · [Example Workflows](#example-workflows) · [Security Model](#security-model-the-rule-of-two) · [How It Compares](#how-it-compares) · [Docs](docs/README.md)
 
 <img src="docs/ui/screens/decision.png" alt="The Software Factory decision view: a reviewer approves one exact commit, with test, diff-limit, protected-path and secret-scan gate evidence from a fresh sandbox listed beside the agent's summary" width="880">
 
@@ -73,36 +73,93 @@ Covered by a dedicated Docker red-team suite (`packages/redteam/`) that pits a s
 
 ---
 
-## Try the demo
+## Quickstart (3 Steps)
 
-**In your browser, nothing to install:** open the [live demo run](https://factory.agentrail.co/runs/r_v913?data=fixtures&tab=gates). It shows a verify-only run of a pull request with its gate evidence, using sample data.
+Just want to explore the UI with sample data first? Open the [live browser demo](https://factory.agentrail.co/runs/r_v913?data=fixtures&tab=gates), or install the CLI below and run `factory up --demo` (then open [127.0.0.1:7347](http://127.0.0.1:7347)).
 
-**Locally**, with the same sample data. No API key, Docker, or GitHub account is required.
+To verify changes on your own repository locally:
+
+### 1. Install the CLI
 
 ```sh
-npx agentrail-factory@0.3.0 up --demo     # Node 18+; or, after installing below: factory up --demo
+# macOS & Linux (requires `gh` CLI for provenance verification; without `gh`, pipe to `sh -s -- --allow-unverified`)
+curl -fsSL https://get.agentrail.co | sh
 ```
 
-Or from a release archive:
+*(Other channels: Windows PowerShell `irm https://get.agentrail.co/install.ps1 | iex`, [release archives](https://github.com/agentrail-co/software-factory/releases), or [macOS Desktop App](#install).)*
 
-1. Download the archive for your platform and `SHA256SUMS` from [GitHub Releases](https://github.com/agentrail-co/software-factory/releases). [Verify the archive](docs/release.md#verify-downloaded-archives), then extract it. Keep the directory intact. You can also [build from source](#quickstart).
-2. From the extracted directory run `./bin/factory up --demo` on macOS or Linux, or `.\bin\factory.exe up --demo` in Windows PowerShell.
-3. Open [127.0.0.1:7347](http://127.0.0.1:7347). Pick a run in the Inbox, inspect its gate results and compare the commit under review with the evidence. Press `Ctrl+C` to discard the in-memory demo.
+### 2. Initialize your repository on `main`
+
+On a clean `main` branch with at least one commit:
+
+```sh
+cd /path/to/your-repo
+git switch main
+factory init --verify-only
+```
+
+Follow the image step printed by `factory init` before committing:
+- **For Docker isolation (recommended — works on macOS, Linux, and Windows; uses the pinned Gitleaks container image):** copy a [starter verifier Dockerfile](action/runner/) (`Dockerfile.node`, `Dockerfile.python`, `Dockerfile.go`, `Dockerfile.rust`, `Dockerfile.java`, or `Dockerfile.ruby`) to `.factory/runner.Dockerfile`, uncomment its dependency install lines, add `.dockerignore` (for Python, also set `environment.image` in `.factory/runners/default.yaml`), build the image, and run the baseline:
+  ```sh
+  docker build -f .factory/runner.Dockerfile -t <repo>-factory-runner:latest .
+  factory baseline --isolation docker
+  ```
+- **Or for local isolation (trusted code on Linux x64 / Apple Silicon macOS only; requires Python 3.12+ and your toolchain; on Windows use Docker or WSL):** run `factory baseline --isolation local`.
+
+Then commit the generated configuration on `main`:
+
+```sh
+git add .factory .vscode/settings.json 2>/dev/null || git add .factory
+git commit -m "Configure Factory verification"
+```
+
+### 3. Verify a branch
+
+Only **committed** changes are verified.
+
+- **With Docker (recommended):**
+  ```sh
+  git switch -c try-factory
+  # ...edit files and `git commit`...
+  factory gate run --base main --head HEAD --isolation docker
+  ```
+- **Or locally without Docker (trusted code on Linux x64 / Apple Silicon macOS):** set `FACTORY_GITLEAKS_PATH` to a pinned Gitleaks binary (for example, installed via `scripts/ci/install-gitleaks.sh` from a clone of this repo) without leaving your repository:
+  ```sh
+  export GITLEAKS_INSTALL_DIR="$HOME/.local/share/factory/tools"
+  (cd /path/to/software-factory && bash scripts/ci/install-gitleaks.sh)
+  export FACTORY_GITLEAKS_PATH="$GITLEAKS_INSTALL_DIR/gitleaks"
+
+  git switch -c try-factory
+  # ...edit files and `git commit`...
+  factory gate run --base main --head HEAD --isolation local
+  ```
+
+`factory gate run` always reads `.factory/` from the **base commit**, never the working tree or head commit, so a change cannot weaken its own checks.
+
+To browse the local web UI (Approval Inbox, Runs, Gate Evidence, Config Studio), run `factory up` (or `factory up --demo` for sample runs). *(Note: local `factory gate run` is stateless and prints results to your terminal without writing to the `factory up` store.)*
+
+**Next steps:**
+- **Run gates in CI on every PR:** add the [GitHub Action](action/README.md) or [GitLab CI job](docs/examples/gitlab-ci/.gitlab-ci.yml).
+- **Run full sandboxed coding agents (Issue → PR → Approval → Merge):** follow the [Solo Quickstart](docs/quickstart.md).
+- **Run across a team (Tailscale/Headscale, Slack, Linear, CODEOWNERS):** follow the [Team Quickstart](docs/team-quickstart.md).
+
+---
 
 ## Install
 
 | Channel | Command / Download |
 | --- | --- |
-| macOS Desktop App (Apple Silicon, macOS 14+) | [**Agentrail-Factory-0.2.1-arm64.dmg**](https://github.com/agentrail-co/software-factory/releases/download/v0.2.1/Agentrail-Factory-0.2.1-arm64.dmg) ([SHA-256](https://github.com/agentrail-co/software-factory/releases/download/v0.2.1/Agentrail-Factory-0.2.1-arm64.dmg.sha256)) |
-| iOS App (TestFlight) | Ping us in the [**AgentRail Discord**](https://discord.gg/8jQhK2pZE) for a TestFlight invite |
-| CLI — macOS and Linux | `curl -fsSL https://get.agentrail.co \| sh` |
+| CLI — macOS & Linux | `curl -fsSL https://get.agentrail.co \| sh` |
 | CLI — Windows (PowerShell) | `irm https://get.agentrail.co/install.ps1 \| iex` |
-| CLI — npm (Node 18+) | `npm i -g agentrail-factory`, or run once with `npx agentrail-factory@0.3.0 up --demo` |
+| CLI — npm (Node 18+, currently `0.2.1`) | `npm i -g agentrail-factory` (or `npx agentrail-factory@0.2.1 up --demo`) |
+| macOS Desktop App (Apple Silicon, macOS 14+, app `v0.2.1`) | [**Agentrail-Factory-0.2.1-arm64.dmg**](https://github.com/agentrail-co/software-factory/releases/download/v0.2.1/Agentrail-Factory-0.2.1-arm64.dmg) ([SHA-256](https://github.com/agentrail-co/software-factory/releases/download/v0.2.1/Agentrail-Factory-0.2.1-arm64.dmg.sha256)) |
+| iOS App (TestFlight) | Ping us in the [**AgentRail Discord**](https://discord.gg/8jQhK2pZE) for a TestFlight invite |
 | Release archives | [GitHub Releases](https://github.com/agentrail-co/software-factory/releases) with `SHA256SUMS` ([verify](docs/release.md#verify-downloaded-archives)) |
 
-The CLI installers verify the archive against `SHA256SUMS` before installing. Read [Release & install channels](docs/release.md) for options such as `--version`, enrollment and running as a service. Then run `factory doctor` in your repository to check its prerequisites.
+Run `factory doctor` in your repository to check prerequisites, and `factory completion <bash|zsh|fish>` for shell completions (`0.5.0+`). See [Release & install channels](docs/release.md) for `--version`, enrollment, and service options.
 
-### Desktop (macOS) & Mobile (iOS)
+<details>
+<summary>Desktop (macOS) & Mobile (iOS) details</summary>
 
 #### macOS (Apple Silicon, macOS 14+)
 
@@ -117,15 +174,14 @@ The desktop app bundles the `factory` engine, the `factoryd` workspace daemon (p
 
 #### iOS (TestFlight)
 
-The native iOS app (`apps/mobile`) brings the Approval Inbox, inline diff comments, runs and insights, Home Screen and Lock Screen widgets, and opt-in Dynamic Island Live Activities to iPhone and iPad (with QR desktop pairing and live terminal streaming in preview).
+The native iOS app (`apps/mobile`) brings the Approval Inbox, inline diff comments, runs and insights, Home Screen and Lock Screen widgets, and opt-in Dynamic Island Live Activities to iPhone and iPad (with QR desktop pairing and live terminal streaming in preview). Join the [**AgentRail Discord**](https://discord.gg/8jQhK2pZE) for a **TestFlight invite**.
 
-Want early access? Join the [**AgentRail Discord**](https://discord.gg/8jQhK2pZE) and ping us there for a **TestFlight invite**.
+</details>
 
-## Quickstart
+<details>
+<summary>Build & run from source (contributors)</summary>
 
 **Source prerequisites:** `git`, **[Bun](https://bun.sh) ≥ 1.4.5**, and **Node.js 24** (`.nvmrc` pins it; with nvm, run `nvm use`).
-
-### Option A: Explore the CLI simulator and web UI demo (2 minutes, no API key or Docker)
 
 ```sh
 git clone https://github.com/agentrail-co/software-factory.git
@@ -135,47 +191,16 @@ bun run web:build
 factory_root="$PWD"
 factory() { bun "$factory_root/packages/cli/src/bin.ts" "$@"; }
 
-# Validate .factory/ and simulate a workflow offline
 factory validate
 factory simulate --title "Fix typo in README"
-
-# Launch the web UI with in-memory demo runs
 factory up --demo
 ```
-
-Open **http://127.0.0.1:7347** to inspect the Approval Inbox, Gate Evidence Cards, Runs, and Insights. The demo also includes sample Context records, Team Policy, and Budgets, plus a read-only Config Studio. Press `Ctrl+C` to stop and discard the in-memory demo data. Pass `--port <n>` if `7347` is busy.
-
-### Option B: Run gates locally on your own repo (no GitHub App needed)
-
-> `--isolation local` runs gate commands directly on your machine with no sandbox — use it for trusted code only. It isn't available on Windows: use Docker isolation there, or run inside WSL. For untrusted PRs, use `--isolation docker`.
-
-```sh
-# In the same shell as Option A, from the Software Factory checkout
-export GITLEAKS_INSTALL_DIR="$HOME/.local/share/factory/tools"
-bash scripts/ci/install-gitleaks.sh
-export FACTORY_GITLEAKS_PATH="$GITLEAKS_INSTALL_DIR/gitleaks"
-
-# Use a trusted project with a clean main branch and at least one commit.
-# Install Python 3.12+ and your project toolchain first.
-cd /path/to/your-repo
-git switch main
-factory init --verify-only
-factory baseline --isolation local
-# Review the generated policy and land it on main (via PR if required)
-git add .factory
-git diff --cached
-git commit -m "Configure Factory verification"
-
-git switch -c try-factory
-# Make a change, stage the files you edited, and commit before running the gate.
-factory gate run --base main --head HEAD --isolation local
-```
-
-`factory gate run` reads `.factory/` from the trusted **base commit**, not the working tree or the head, so a change cannot weaken its own gates. Commit the policy on the base branch first (as above). Only committed changes are checked. The pinned scanner installer supports Linux x64 and Apple Silicon macOS. Keep `FACTORY_GITLEAKS_PATH` set for local runs.
 
 For offline Docker verification (`--isolation docker`), start from one of the verifier (gates-only) Dockerfiles and layer your project's dependencies:
 - [Node/TypeScript](action/runner/Dockerfile.node) · [Python](action/runner/Dockerfile.python) · [Go](action/runner/Dockerfile.go) · [Rust](action/runner/Dockerfile.rust) · [Java](action/runner/Dockerfile.java) · [Ruby](action/runner/Dockerfile.ruby)
 - For live agent runs (requires the agent CLI too), see [action/runner/Dockerfile.agent](action/runner/Dockerfile.agent) and [Solo Quickstart](docs/quickstart.md).
+
+</details>
 
 ---
 
@@ -227,10 +252,11 @@ Coming from Symphony, Attractor, or custom agent loops? Read [Moving from Sympho
 ## Supported Ecosystem
 
 - **Agent harnesses:** Claude Code, OpenAI Codex, Gemini CLI, Goose, Aider, OpenCode, Pi, and ACP-compatible agents.
-- **Forges:** GitHub in `factory up`. Opt-in adapters for GitLab, Bitbucket, Azure DevOps, and Forgejo exist as libraries (`@agentrail/forges`) and in `apps/hosted` ingress.
+- **Model upstreams:** Anthropic, OpenAI, Gemini, Ollama, and OpenAI-compatible endpoints via `@agentrail/model-proxy`.
+- **Forges:** GitHub, GitLab, and Forgejo in `factory up --agents`. Opt-in adapters for Bitbucket and Azure DevOps exist as libraries (`@agentrail/forges`) and in `apps/hosted` ingress.
 - **Intake & approval channels:** Web UI and GitHub Reviews in solo mode; plus Slack cards/commands, Linear, Sentry, PagerDuty, web push, and signed webhooks in team mode. Jira and Microsoft Teams adapters exist in `apps/hosted`.
 - **Sandboxes & compute:** Docker (local & remote) and SSH in `factory up`.
-- **Clients & deployment:** CLI (`factory`), Web UI (`apps/web`), self-hosted server (`apps/hosted` with SQLite or Postgres RLS), macOS desktop/menu-bar app (`apps/mac`), and mobile approval app (`apps/mobile`, targeting `apps/hosted`).
+- **Clients & deployment:** CLI (`factory`, `factory daemon`, `factory completion`, `factory import-symphony`), Web UI & `/workspace` desktop IDE (`apps/web`), self-hosted server (`apps/hosted` with SQLite or Postgres RLS), macOS desktop/menu-bar app (`apps/mac`), and mobile approval app (`apps/mobile`, targeting `apps/hosted`).
 - **Library-only modules in this repo (not yet wired into `factory up` or `apps/hosted`):** multi-repo change-group coordination (`packages/change-groups`), Kubernetes sandbox provider (`packages/sandbox-kubernetes`), Temporal orchestrator (`packages/orchestrator-temporal`), and NATS transport (`packages/transport-nats`).
 
 ---
@@ -248,7 +274,7 @@ Coming from Symphony, Attractor, or custom agent loops? Read [Moving from Sympho
 
 ## Project Status
 
-Software Factory is **pre-1.0** (version `0.3.0`). The `factory/v1beta1` configuration schemas may still evolve before freeze.
+Software Factory is **pre-1.0** (version `0.5.0`). The `factory/v1beta1` configuration schemas may still evolve before freeze.
 
 **Live verification status:** The full issue → agent → offline verifier → GitHub App Check Runs → human approval → merged PR loop has **not** yet been verified end-to-end with a real GitHub App (live agent execution through Draft PR creation has been exercised with a personal token, where separation of duties blocks self-approval). Slack, Linear, Sentry, PagerDuty, web push, MCP OAuth, OpenCode/Pi live runs, multi-attempt fanout, and multi-machine tailnet sync are covered by automated tests on recorded fixtures and fakes, not yet live services. See [`CHANGELOG.md`](CHANGELOG.md) for the complete status table.
 
@@ -260,7 +286,7 @@ Software Factory is **pre-1.0** (version `0.3.0`). The `factory/v1beta1` configu
 | --- | --- |
 | `bun run web:build` fails with `SyntaxError: ... 'node:util' does not provide an export named 'styleText'` | Node is older than 24. Run `nvm use` in the repo, or install Node 24, then rebuild. |
 | `bun install --frozen-lockfile` fails | Check `bun --version`. This repo requires Bun 1.4.5 or later (`bun upgrade`). |
-| `factory: command not found` | [Install the CLI](#install), or define the shell function from Option A in your Factory checkout. |
+| `factory: command not found` | [Install the CLI](#install), or define the `factory()` shell function from [Build & run from source](#install). |
 | `factory up` can't bind port 7347 | Another process is using it. Pass `--port <n>`. |
 | Live agent runs fail at startup with a Docker or gateway error | Live agent runs require Docker, the egress gateway image, and an agent runner image containing the agent CLI (see [`action/runner/Dockerfile.agent`](action/runner/Dockerfile.agent) and [Solo Quickstart](docs/quickstart.md)). |
 

@@ -44,13 +44,13 @@ The factory is local-first and sends nothing home to the project team. Your conf
 
 ## Current limits
 
-These are the limits of 0.3.0. [CHANGELOG.md](../CHANGELOG.md) has the current list.
+These are the baseline team-pilot limits (originally documented for 0.3.0; see [CHANGELOG.md](../CHANGELOG.md) for newer experimental additions).
 
 - One coordinator runs the team. If its machine goes away, the team waits for it to return with its store. Replicas serve stale copies. There is no standby or promotion, and restoring a coordinator from backup is unsupported.
 - A provider can still create a duplicate pull request or comment if it commits the original request more than two minutes after the factory lost track of it. An unresolved outcome waits for a person. Notifications may be repeated.
 - Full offline replicas are for maintainers and admins on their own machines. Other roles browse the coordinator while online. Slack and Linear requesters need directory accounts, and privileged GitHub and tailnet bindings need stable provider IDs. An unbound GitHub requester's approvals that exclude the requester must be decided on GitHub.
 - The relay can read what it carries. Self-host it or use a hosted relay under its terms. Deliveries evicted before the coordinator pulls them are lost.
-- Workers use factory-net or a Unix socket. HTTPS workers are unsupported. Preview access requires tailnet policy that permits the worker's preview ports, and lasts only while the attempt's lease lives. Joining lets you watch and guide an attempt. Taking control of the sandbox, and previews during review, aren't part of 0.3.0.
+- Workers use factory-net or a Unix socket (HTTPS worker relays remain experimental). Preview access requires tailnet policy that permits the worker's preview ports, and lasts only while the attempt's lease lives. Joining lets you watch and guide an attempt. Taking control of the sandbox, and previews during review, aren't supported yet.
 
 ## Stop the pilot
 

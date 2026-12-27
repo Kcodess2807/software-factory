@@ -140,6 +140,10 @@ jobs:
         shell: bash
         run: bun run workspace-imports:check
 
+      - name: Check release version sync across docs and manifests
+        shell: bash
+        run: bun run version:check
+
   typecheck:
     name: Typecheck
     needs: detect

@@ -59,7 +59,7 @@ describe("static landing in index.html", () => {
     const { shell } = landing();
     expect(shell).toContain("<code>curl -fsSL https://get.agentrail.co | sh</code>");
     expect(shell).toContain("<code>npx agentrail-factory up --demo</code>");
-    expect(shell).toContain("<code>uses: agentrail-co/software-factory/action@v0.3.0</code>");
+    expect(shell).toContain("<code>uses: agentrail-co/software-factory/action@v0.5.0</code>");
   });
 
   it("drops the shell before first paint through a CSP-clean external guard", () => {

@@ -31,7 +31,7 @@ export const landingInstalls: readonly { label: string; command: string }[] = [
   { label: "Start the local demo", command: "npx agentrail-factory up --demo" },
   {
     label: "Verify pull requests with the GitHub Action",
-    command: "uses: agentrail-co/software-factory/action@v0.3.0",
+    command: "uses: agentrail-co/software-factory/action@v0.5.0",
   },
 ];
 

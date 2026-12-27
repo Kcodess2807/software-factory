@@ -11,8 +11,8 @@ factory-gates:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
   variables:
     GIT_DEPTH: "0"
-    FACTORY_VERSION: "0.2.1"
-    FACTORY_SHA256: "07b644b05a04bbd8e8f58147e7097b478eaad889b42d1a29e2cff7735c1dabc2"
+    FACTORY_VERSION: "0.5.0"
+    FACTORY_SHA256: "6a7566c38bc397dffc7eeb125850e8ff763ece67932ea8f7998a82a9471a5180"
     # DinD writes its TLS certificates here. The job reaches the daemon through a docker context
     # (below), not DOCKER_HOST: factory starts docker with only PATH and HOME set.
     DOCKER_TLS_CERTDIR: /certs

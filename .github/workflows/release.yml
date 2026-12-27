@@ -77,6 +77,10 @@ jobs:
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: Verify release version references
+        shell: bash
+        run: node scripts/release/version-check.ts
+
       - name: Install, build and smoke-test the host archive
         shell: bash
         env:
@@ -84,7 +88,7 @@ jobs:
           FACTORY_SMOKE_SKIP_DOCKER: "1"
         run: |
           bun install --frozen-lockfile
-          bun test scripts/release/packaging.test.ts scripts/release/installer.test.ts
+          bun test scripts/release/packaging.test.ts scripts/release/installer.test.ts scripts/release/version-sync.test.ts
           bun scripts/release/build.ts --targets "$TARGETS"
           bun scripts/release/smoke.ts
 

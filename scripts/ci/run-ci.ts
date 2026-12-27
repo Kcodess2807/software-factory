@@ -26,6 +26,7 @@ type Step = {
 const STEPS: Step[] = [
   { name: "lint", argv: ["bun", "run", "lint"] },
   { name: "workspace-imports:check", argv: ["bun", "run", "workspace-imports:check"] },
+  { name: "version:check", argv: ["bun", "run", "version:check"] },
   { name: "typecheck", argv: ["bun", "run", "typecheck"] },
   { name: "typecheck:ci", argv: ["bun", "run", "typecheck:ci"] },
   { name: "test shard coverage", argv: ["node", "scripts/ci/test-shards-check.ts"] },

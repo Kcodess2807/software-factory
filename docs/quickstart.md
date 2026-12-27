@@ -34,20 +34,20 @@ How it works inside is in the [architecture plan](architecture-plan.md). You don
 1. Download the archive for your machine and `SHA256SUMS` from [GitHub Releases](https://github.com/agentrail-co/software-factory/releases). Archives are named `factory-<version>-<os>-<arch>.tar.gz`, where `os` is `darwin` or `linux` and `arch` is `arm64` or `x64`.
 2. Check the download and extract it only after the checksum passes. This example uses Apple Silicon. Substitute your archive name throughout and use `sha256sum -c -` on Linux.
    ```sh
-   grep '  factory-0.3.0-darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c - && tar -xzf factory-0.3.0-darwin-arm64.tar.gz
+   grep '  factory-0.5.0-darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c - && tar -xzf factory-0.5.0-darwin-arm64.tar.gz
    ```
-   Success: `factory-0.3.0-darwin-arm64.tar.gz: OK`.
+   Success: `factory-0.5.0-darwin-arm64.tar.gz: OK`.
 3. **macOS only:** the binaries are signed ad hoc but not notarized, so Gatekeeper blocks a downloaded copy. Clear the quarantine flag:
    ```sh
-   xattr -d com.apple.quarantine factory-0.3.0-darwin-arm64/bin/*
+   xattr -d com.apple.quarantine factory-0.5.0-darwin-arm64/bin/*
    ```
 4. Put `bin/` on your PATH, then check it works:
    ```sh
-   export FACTORY_HOME="$PWD/factory-0.3.0-darwin-arm64"
+   export FACTORY_HOME="$PWD/factory-0.5.0-darwin-arm64"
    export PATH="$FACTORY_HOME/bin:$PATH"
    factory --version
    ```
-   Success: it prints `0.3.0`. Add both `export` lines to your shell profile to keep them. A symlink to `bin/factory` from a directory already on PATH also works.
+   Success: it prints `0.5.0`. Add both `export` lines to your shell profile to keep them. A symlink to `bin/factory` from a directory already on PATH also works.
 
 The archive also holds `bin/factory-net` (the git proxy), `share/factory/web/` (the web app) and `share/factory/gateway/` (the egress gateway's Docker build context). `factory` finds them by following its own path, so keep them together.
 
@@ -76,7 +76,7 @@ alias factory="bun $PWD/packages/cli/src/bin.ts"
 docker build -f "$FACTORY_CHECKOUT_DIR/go/factory-net/Dockerfile.gateway" -t agentrail-egress-gateway:local "$FACTORY_CHECKOUT_DIR/go/factory-net"
 ```
 
-A checkout prints the version it was built from (`0.3.0` for this release).
+A checkout prints the version it was built from (`0.5.0` for this release).
 
 </details>
 
@@ -303,7 +303,7 @@ Replace `<your-login>` with your GitHub login. `--owner` makes your labels and r
 factory up: serving http://127.0.0.1:7347
   store:   /path/to/your-repo/.factory-local/factory.sqlite
   agents:  dev.issue-to-pr@2, verify.pull-request@1; model proxy http://127.0.0.1:<port> (anthropic)
-  web app: /path/to/factory-0.3.0-darwin-arm64/share/factory/web
+  web app: /path/to/factory-0.5.0-darwin-arm64/share/factory/web
 Press Ctrl+C to stop.
 ```
 

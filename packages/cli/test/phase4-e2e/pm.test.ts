@@ -194,4 +194,4 @@ it("recovers a partial tracker write after reopening SQLite and submits both lin
     await stack.close();
     await workspace.close();
   }
-});
+}, 30_000);

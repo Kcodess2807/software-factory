@@ -15,7 +15,7 @@ SSH keys, and wait for a person to approve the exact commit before anything merg
 Requires Node.js 18 or newer.
 
 ```sh
-npx agentrail-factory@0.3.0 up --demo
+npx agentrail-factory@0.2.1 up --demo
 ```
 
 Open http://127.0.0.1:7347 to browse sample runs, their gate evidence and approvals. Nothing

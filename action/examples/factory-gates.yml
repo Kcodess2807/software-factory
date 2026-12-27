@@ -7,10 +7,10 @@
 # .factory/ is read at the base revision. Don't add steps that check out or run the PR's head here,
 # and don't use isolation: local with this trigger.
 #
-# The action is pinned to the v0.3.0 release tag. To pin an immutable commit instead, use
-#   agentrail-co/software-factory/action@<commit-sha> # v0.3.0
-# where <commit-sha> is the full commit SHA of the v0.3.0 release on GitHub Releases
-# (https://github.com/agentrail-co/software-factory/releases/tag/v0.3.0).
+# The action is pinned to the v0.5.0 release tag. To pin an immutable commit instead, use
+#   agentrail-co/software-factory/action@<commit-sha> # v0.5.0
+# where <commit-sha> is the full commit SHA of the v0.5.0 release on GitHub Releases
+# (https://github.com/agentrail-co/software-factory/releases/tag/v0.5.0).
 name: Factory gates
 
 on:
@@ -39,7 +39,7 @@ jobs:
           persist-credentials: false
 
       - name: Run the factory's gates
-        uses: agentrail-co/software-factory/action@v0.3.0
+        uses: agentrail-co/software-factory/action@v0.5.0
         with:
           # REPLACE for your repository: the Dockerfile of your runner image, relative to your
           # checkout (start from a starter in agentrail-co/software-factory's action/runner/,

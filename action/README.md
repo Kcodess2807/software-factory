@@ -16,7 +16,7 @@ Your repository needs a `.factory/` directory on its default branch with:
 
 ## Add the workflow
 
-Save this as `.github/workflows/factory-gates.yml` in your repository. Point `runner-dockerfile` at the Dockerfile for your runner image (or remove it if the image already exists on the runner). The action is pinned to the `v0.3.0` release; to pin an immutable commit instead, use `agentrail-co/software-factory/action@<commit-sha> # v0.3.0`, taking the full commit SHA of the `v0.3.0` release from [GitHub Releases](https://github.com/agentrail-co/software-factory/releases/tag/v0.3.0).
+Save this as `.github/workflows/factory-gates.yml` in your repository. Point `runner-dockerfile` at the Dockerfile for your runner image (or remove it if the image already exists on the runner). The action is pinned to the `v0.5.0` release; to pin an immutable commit instead, use `agentrail-co/software-factory/action@<commit-sha> # v0.5.0`, taking the full commit SHA of the `v0.5.0` release from [GitHub Releases](https://github.com/agentrail-co/software-factory/releases/tag/v0.5.0).
 
 ```yaml
 name: Factory gates
@@ -47,7 +47,7 @@ jobs:
           persist-credentials: false
 
       - name: Run the factory's gates
-        uses: agentrail-co/software-factory/action@v0.3.0
+        uses: agentrail-co/software-factory/action@v0.5.0
         with:
           # Built from the base checkout. The tag must match your runner's environment.image.
           runner-dockerfile: .factory/runner.Dockerfile

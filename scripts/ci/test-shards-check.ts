@@ -48,7 +48,7 @@ function bunFiles(filters: string[] = [], paths?: string[]): string[] {
     // File-level suites use the path for both name and file. Nested suites
     // also carry a source line and may have arbitrary describe names.
     const fileSuite =
-      /<testsuite name="((?:packages|apps|spikes|scripts\/ci)\/[^"]+)" file="\1"(?! line=)/g;
+      /<testsuite name="((?:packages|apps|spikes|scripts\/ci|scripts\/release)\/[^"]+)" file="\1"(?! line=)/g;
     const entities: Record<string, string> = { amp: "&", apos: "'", gt: ">", lt: "<", quot: '"' };
     const files = Array.from(readFileSync(report, "utf8").matchAll(fileSuite), ([, file = ""]) =>
       file.replace(

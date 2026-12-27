@@ -19,7 +19,7 @@ The project is `agentrail-get` in the Vercel team `agentrail`. Check out the app
 The staged installers are pinned to a release version so a plain `curl | sh` or `irm | iex` installs that exact, provenance-verified release rather than a mutable `latest`. `stage.ts` pins to `FACTORY_PIN_VERSION` when set, otherwise the newest release tag reachable from `HEAD`; set it explicitly when staging a tag that is not yet the newest. It prints `Pinned installers to v<version>` (or a warning that it found none and left `latest`) — confirm that before deploying.
 
 ```sh
-FACTORY_PIN_VERSION=v0.3.0 node deploy/agentrail-get/stage.ts   # or omit to pin the newest reachable tag
+FACTORY_PIN_VERSION=v0.5.0 node deploy/agentrail-get/stage.ts   # or omit to pin the newest reachable tag
 cd deploy/agentrail-get
 find dist -type f
 ```

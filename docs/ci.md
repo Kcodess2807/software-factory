@@ -39,7 +39,7 @@ itself. Mobile CI is separate from the required aggregate.
 | `detect` | PR scope and available hooks | always | `scripts/ci/pr-scope.ts`, `scripts/ci/detect-hooks.sh` |
 | `workflows-lint` | Syntax and expressions in the workflow files (actionlint) | always | `scripts/ci/workflows-lint.sh` |
 | `secret-scan` | Secrets in the full git history (gitleaks, pinned) | always | `scripts/ci/secret-scan.sh` |
-| `lint` | Biome over the whole repo | always | `bun run lint` |
+| `lint` | Biome over the whole repo, workspace import boundaries, and release version sync across docs and manifests | always | `bun run lint`, `bun run workspace-imports:check`, `bun run version:check` |
 | `typecheck` | TypeScript for the workspaces and for `scripts/ci`, plus test file coverage | full, web, mobile | `bun run typecheck`, `bun run typecheck:ci`, `node scripts/ci/test-shards-check.ts` |
 | `ui-check` | No affectUI Pro code: the lock records only free (MIT) items and no file under `apps/web/src` carries the Pro notice | full, web, mobile | `bun run ui:check` |
 | `test-node` | Vitest on Node 24, four shards | full | `node scripts/ci/test-shard.ts node N/4` |

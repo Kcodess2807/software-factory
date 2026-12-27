@@ -22,7 +22,7 @@ Check the issue for current status, linked PRs and test commands. If someone is 
 
 These are proposals for discussion. Open a [feature request](https://github.com/agentrail-co/software-factory/issues/new?template=feature_request.yml) with a concrete example before starting a larger change.
 
-- **Make the first run easier.** Try the [demo](../README.md#try-the-demo) on a clean machine. Report the first confusing step with your OS, architecture, version, command and redacted output. A useful follow-up is a small regression test for that step.
+- **Make the first run easier.** Try the [demo](../README.md#quickstart-3-steps) on a clean machine. Report the first confusing step with your OS, architecture, version, command and redacted output. A useful follow-up is a small regression test for that step.
 - **Make gate failures easier to reproduce.** Pick one [built-in gate](../packages/gates/README.md) and compare a failing fixture with its evidence card. Can a reviewer identify what failed and rerun it locally? Propose one missing detail with sample output.
 - **Test more agent and sandbox combinations.** Start with a sanitized event fixture for an [existing driver](../packages/harness/README.md) or a failing case in the [sandbox conformance suite](../packages/sandbox/README.md). Agree on the expected behavior before adding a provider or changing a shared interface.
 

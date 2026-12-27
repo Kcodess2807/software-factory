@@ -22,7 +22,7 @@ Each release ships one archive per target, named `factory-<version>-<target>` wi
 
 ## Install
 
-Use [GitHub Releases](https://github.com/agentrail-co/software-factory/releases) for the CLI and bundled web app. Choose the archive for your platform above and download `SHA256SUMS`. [Verify the download](#verify-downloaded-archives), extract it, and keep the entire directory together. See [Try the demo](../README.md#try-the-demo) or [build from source](../README.md#quickstart).
+Use [GitHub Releases](https://github.com/agentrail-co/software-factory/releases) for the CLI and bundled web app. Choose the archive for your platform above and download `SHA256SUMS`. [Verify the download](#verify-downloaded-archives), extract it, and keep the entire directory together. See [Quickstart](../README.md#quickstart-3-steps) or [Install](../README.md#install).
 
 ### Optional distribution channels
 
@@ -104,14 +104,14 @@ The smoke test extracts the archive into a fresh directory outside the checkout.
 Download `SHA256SUMS` alongside the archives. From that directory, run `sha256sum -c SHA256SUMS` on Linux or `shasum -a 256 -c SHA256SUMS` on macOS. If you downloaded a single archive, check just its line.
 
 ```sh
-grep '  factory-0.3.0-darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+grep '  factory-0.5.0-darwin-arm64.tar.gz$' SHA256SUMS | shasum -a 256 -c -
 ```
 
-On Windows, compare the line for your archive with `(Get-FileHash -Algorithm SHA256 factory-0.3.0-windows-x64.zip).Hash`. The installers do this check for you.
+On Windows, compare the line for your archive with `(Get-FileHash -Algorithm SHA256 factory-0.5.0-windows-x64.zip).Hash`. The installers do this check for you.
 
-Each archive also has a build provenance attestation. With the GitHub CLI, run `gh attestation verify factory-0.3.0-linux-x64.tar.gz --repo agentrail-co/software-factory`.
+Each archive also has a build provenance attestation. With the GitHub CLI, run `gh attestation verify factory-0.5.0-linux-x64.tar.gz --repo agentrail-co/software-factory`.
 
-Darwin builds are signed ad hoc. After verifying a downloaded archive, clear its quarantine attribute before extraction with `xattr -d com.apple.quarantine factory-0.3.0-darwin-arm64.tar.gz`.
+Darwin builds are signed ad hoc. After verifying a downloaded archive, clear its quarantine attribute before extraction with `xattr -d com.apple.quarantine factory-0.5.0-darwin-arm64.tar.gz`.
 
 ## Runtime sources and rebuilding
 
@@ -123,11 +123,15 @@ Before tagging, review `share/factory/DEPENDENCY_NOTICES.txt` and `share/factory
 
 The release workflow is [.github/workflows/release.yml](../.github/workflows/release.yml). A `v<version>` tag builds and drafts; publishing the draft runs the opt-in distribution jobs.
 
-1. **Owner.** Confirm the version in `packages/cli/package.json`. Bump it if needed and regenerate `bun.lock` with Bun when the workspace version changes.
-2. **Owner.** Date the changelog entry and confirm it describes what actually ships.
-3. **Owner.** Verify `bun run ui:check` and `bun run license:check` pass, and confirm the archive includes `LICENSE`, `NOTICE`, and `THIRD_PARTY.md` attribution for bundled UI components, npm dependencies, Bun runtime and Go dependencies. See [NOTICE](../NOTICE) and [THIRD_PARTY.md](../THIRD_PARTY.md).
+1. **Owner.** Bump the version across `packages/cli/package.json`, `README.md`, `docs/`, `action/`, and `deploy/` in one command:
+   ```sh
+   bun scripts/release/bump-version.ts <version>
+   ```
+   Regenerate `bun.lock` with `bun install` when the workspace version changes.
+2. **Owner.** Date the `## <version> — YYYY-MM-DD` entry in `CHANGELOG.md` and confirm it describes what actually ships. Audit `README.md` and `docs/` for any new user-facing features or changed behavior since the last tag.
+3. **Owner.** Verify `bun run version:check`, `bun run ui:check`, and `bun run license:check` pass, and confirm the archive includes `LICENSE`, `NOTICE`, and `THIRD_PARTY.md` attribution for bundled UI components, npm dependencies, Bun runtime and Go dependencies. See [NOTICE](../NOTICE) and [THIRD_PARTY.md](../THIRD_PARTY.md).
 4. **Owner, once.** Verify both active `v*` tag rulesets before the first tag. Only repository admins may create release tags. Block updates and deletions in a separate ruleset with no bypass actors. The workflow is active as soon as it is on `main`.
-5. **Owner.** Push the matching `v<version>` tag on a commit in the history of `main`. The workflow builds all eight archives on `macos-15` (Darwin), `ubuntu-latest` (glibc and musl Linux) and `windows-latest` (Windows), runs the packaging and installer tests and the host smoke test on each, attests provenance for every `.tar.gz` and `.zip`, and creates a draft release. The draft carries the archives, one combined `SHA256SUMS`, the Homebrew formula `factory.rb` and the three Winget manifests (also kept as the `factory-package-manifests` workflow artifact). A manual run must target the same existing tag.
+5. **Owner.** Push the matching `v<version>` tag on a commit in the history of `main`. The workflow verifies `node scripts/release/version-check.ts`, builds all eight archives on `macos-15` (Darwin), `ubuntu-latest` (glibc and musl Linux) and `windows-latest` (Windows), runs the packaging and installer tests and the host smoke test on each, attests provenance for every `.tar.gz` and `.zip`, and creates a draft release. The draft carries the archives, one combined `SHA256SUMS`, the Homebrew formula `factory.rb` and the three Winget manifests (also kept as the `factory-package-manifests` workflow artifact). A manual run must target the same existing tag.
 6. **Owner.** Review the draft, verify all eight archives, their checksum file and attestations, then publish the draft.
 7. **Automatic, opt-in.** Publishing the draft triggers the jobs below. Each runs only when its repository variable is `true`, so forks and unconfigured repositories skip it.
 
@@ -138,7 +142,9 @@ The release workflow is [.github/workflows/release.yml](../.github/workflows/rel
 | `ENABLE_HOMEBREW_PUBLISH` | Opens a pull request on `agentrail-co/homebrew-tap` that writes `Formula/factory.rb` (full releases only) | Secret `HOMEBREW_TAP_TOKEN`: a fine-grained token with contents and pull request write access to the tap only |
 
 8. **Owner.** Winget submissions are manual for now. Copy the three manifests from the release into a fork of `microsoft/winget-pkgs` under `manifests/a/Agentrail/Factory/<version>/`, validate them with `winget validate`, and open the pull request.
-9. **Owner.** Deploy the [reviewed installer and schema snapshot](../deploy/agentrail-get/README.md). Check that `https://get.agentrail.co` and `https://get.agentrail.co/install.ps1` serve the installers from the tagged commit, and that they install the release you just published.
+9. **Owner.** Deploy the [reviewed installer and schema snapshot](../deploy/agentrail-get/README.md). Check that `https://get.agentrail.co` and `https://get.agentrail.co/install.ps1` serve the installers from the tagged commit, and that they install the release you just published. Also update post-release channel pins once published: `FACTORY_VERSION` and `FACTORY_SHA256` in `docs/examples/gitlab-ci/.gitlab-ci.yml` from `SHA256SUMS`, `ghcr.io/agentrail-co/factory-runner:<version>` (both the `image:` lines and the `docker buildx imagetools inspect` comments) in `deploy/runner/docker-compose.yml` and `deploy/runner/kubernetes/deployment.yaml` (when `ENABLE_GHCR_PUBLISH` publishes the runner image), and the Mac `.dmg` links in `README.md` or npm version note if those channels were updated.
+
+> **Automated release prep & post-release safety net:** Maintainers can run a scheduled release-prep agent (Mon/Thu) that checks commits since the last `v*` tag, runs `bump-version.ts`, updates `CHANGELOG.md`, audits docs, runs `bun run lint`, `bun run version:check`, `bun run ui:check`, `bun run license:check`, and `bun test scripts/release`, and opens a Draft PR (never merging, tagging, or publishing). Post-release and `Release` workflow-failure webhooks can independently verify published checksums/docs and open fix PRs if anything is missed.
 
 ## Mac app DMG
 

@@ -4,5 +4,11 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["./*.ts"]
+  "include": [
+    "./*.ts",
+    "../release/version-sync.ts",
+    "../release/version-check.ts",
+    "../release/bump-version.ts",
+    "../release/version-sync.test.ts"
+  ]
 }

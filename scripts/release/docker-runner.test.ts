@@ -73,7 +73,9 @@ describe("deploy/runner/docker-compose.yml", () => {
   const runner = compose.services.runner;
 
   it("uses the published image with env-sourced credentials", () => {
-    expect(runner.image).toBe("ghcr.io/agentrail-co/factory-runner:0.3.0");
+    expect(runner.image).toMatch(
+      /^ghcr\.io\/agentrail-co\/factory-runner:\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/,
+    );
     expect(runner.environment.FACTORY_URL).toMatch(/^\$\{FACTORY_URL:\?/);
     expect(runner.environment.FACTORY_RUNNER_TOKEN).toMatch(/^\$\{FACTORY_RUNNER_TOKEN:\?/);
     expect(runner.environment.FACTORY_PREISOLATED).toBe("1");
@@ -123,7 +125,8 @@ describe("deploy/runner/kubernetes/deployment.yaml", () => {
   });
 
   it("is hardened", () => {
-    expect(container.image).toMatch(/^ghcr\.io\/agentrail-co\/factory-runner:/);
+    const compose = parse(read("deploy/runner/docker-compose.yml"));
+    expect(container.image).toBe(compose.services.runner.image);
     expect(pod.securityContext.runAsNonRoot).toBe(true);
     expect(container.securityContext.allowPrivilegeEscalation).toBe(false);
     expect(container.securityContext.capabilities.drop).toEqual(["ALL"]);
