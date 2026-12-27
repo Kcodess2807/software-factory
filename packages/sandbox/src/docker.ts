@@ -69,6 +69,8 @@ export function createDockerProvider(options: {
   /** Trusted host-local MCP listener, exposed as gateway.factory.internal:<port>.
    * Each run must explicitly allow that authority and supply its binding. */
   mcpGateway?: McpGateway;
+  /** Called once if `defaultDiskGiB` can't be enforced and sandboxes start without a quota. */
+  onWarning?: (message: string) => void;
 }): SandboxProvider {
   const docker = (args: readonly string[]) => ({ command: "docker", args });
   // Docker refuses `--cpus` above the host's CPU count (a GitHub runner for a private repository
@@ -91,6 +93,7 @@ export function createDockerProvider(options: {
       () => false,
     ));
   let quotaUnsupported = false;
+  let quotaWarned = false;
   async function startContainer(args: string[], resources: SandboxSpec["resources"]) {
     const quota = resources?.diskGiB ?? resources?.defaultDiskGiB;
     if (quota !== undefined) {
@@ -126,6 +129,12 @@ export function createDockerProvider(options: {
       }
       if (resources?.diskGiB !== undefined)
         unsupported("disk size limits on this Docker storage driver");
+      if (!quotaWarned) {
+        quotaWarned = true;
+        options.onWarning?.(
+          `Docker can't enforce the default ${quota} GiB disk limit on this host, so sandboxes run without one`,
+        );
+      }
     }
     await capture(docker(args));
   }

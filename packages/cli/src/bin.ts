@@ -200,7 +200,9 @@ if (isPhase4Command(argv)) {
     err: (text) => process.stderr.write(text),
     stop: stopSignal(),
     // Docker agent sandboxes go through the egress gateway (ADR-0011).
-    gateway: dockerGatewaySandboxes(),
+    gateway: dockerGatewaySandboxes({
+      onWarning: (message) => process.stderr.write(`factory worker: ${message}\n`),
+    }),
   });
 } else if (parsed.command === "replica") {
   // The replica's owner-only server: the owner socket and factory login sessions, read-only.
@@ -234,7 +236,11 @@ if (isPhase4Command(argv)) {
     tty: Boolean(process.stdout.isTTY),
     ...(process.stdout.columns ? { columns: process.stdout.columns } : {}),
     // Docker agent sandboxes go through the egress gateway (ADR-0011).
-    agents: { gateway: dockerGatewaySandboxes() },
+    agents: {
+      gateway: dockerGatewaySandboxes({
+        onWarning: (message) => process.stderr.write(`factory up: ${message}\n`),
+      }),
+    },
   });
 } else if (
   parsed.command === "coordinator" ||

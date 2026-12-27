@@ -60,6 +60,8 @@ export type DockerGatewayOptions = InstallPathOptions & {
   dockerUp?: () => boolean;
   /** Builds the provider with the resolver and the MCP gateway, when there is one (tests inject). */
   provider?: (resolveSecret: Resolve, mcpGateway?: SandboxMcp["gateway"]) => SandboxProvider;
+  /** Hears when Docker can't enforce the default disk limit. */
+  onWarning?: (message: string) => void;
 };
 
 /**
@@ -157,6 +159,7 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
             previewGatewayImage,
             resolveSecret: resolve,
             ...(mcpGateway ? { mcpGateway } : {}),
+            ...(options.onWarning ? { onWarning: options.onWarning } : {}),
           }))
       )(resolveSecret, mcp?.gateway);
       const { port, pathname } = new URL(context.modelProxyUrl);
