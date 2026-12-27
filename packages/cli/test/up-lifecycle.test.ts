@@ -9,7 +9,7 @@
  */
 
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer, request } from "node:http";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { serveNode } from "@agentrail/server/serve-node";
@@ -174,15 +174,6 @@ function start(w: World, args: Partial<UpArgs>, agents: Partial<AgentsRuntime> =
   });
 }
 
-/** A free loopback port (for a listener whose port the test must know before it opens). */
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as { port: number }).port;
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return port;
-}
-
 /** What a request gets: its status, or that nothing answered. */
 const statusOf = (response: Promise<Response>) =>
   response.then(
@@ -228,9 +219,11 @@ async function until(check: () => boolean, what: string) {
 describe("a solo restart", () => {
   it("admits no input while its startup sweep is held", async () => {
     const w = await world();
-    const hooksPort = await freePort();
-    // The first start takes a delivery into a run, and stops.
-    const first = await start(w, { hooksPort });
+    // The first start binds port 0 and reports the port it got (#465): the restart below pins
+    // that port, so the test never picks and releases a port for the start to rebind.
+    const first = await start(w, { hooksPort: 0 });
+    const hooksPort = first.agents?.hooks?.port;
+    if (hooksPort === undefined) throw new Error("no hooks listener");
     expect((await deliver(hooksPort)).status).toBe(200);
     await first.close();
 
@@ -331,8 +324,9 @@ describe("shutdown", () => {
   it("lets an authenticated request in flight finish before it closes what that request uses", async () => {
     const w = await world();
     const watched = watchedGateway();
-    const hooksPort = await freePort();
-    const s = await start(w, { hooksPort }, { gateway: watched.gateway, drainMs: 30_000 });
+    const s = await start(w, { hooksPort: 0 }, { gateway: watched.gateway, drainMs: 30_000 });
+    const hooksPort = s.agents?.hooks?.port;
+    if (hooksPort === undefined) throw new Error("no hooks listener");
     const agents = s.agents;
     if (!agents) throw new Error("no agents");
     const token = await agents.factoryMcp()?.sessions.issue({
