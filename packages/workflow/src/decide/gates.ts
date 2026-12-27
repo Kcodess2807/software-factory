@@ -387,8 +387,18 @@ export function onPassFinished(
     case "failed": {
       const gate =
         firstGate(m, pass, ["fail"]) ?? firstGate(m, pass, ["error"]) ?? order[0] ?? "gates";
+      // Every gate that blocked counts: fixing one of two is progress, whichever it was.
+      const blocking = order.filter(
+        (g) =>
+          mandatory(enforcementOf(m, pass, g)) &&
+          ["fail", "error"].includes(pass.results[g]?.result ?? ""),
+      );
+      const fingerprintOf = (g: string) =>
+        pass.results[g]?.fingerprint ?? `${g}:${cmd.feedback?.hash ?? "fail"}`;
       const fingerprint =
-        pass.results[gate]?.fingerprint ?? `${gate}:${cmd.feedback?.hash ?? "fail"}`;
+        blocking.length > 1
+          ? JSON.stringify(blocking.map((g) => [g, fingerprintOf(g)]))
+          : fingerprintOf(gate);
       return passFailed(m, pass, gate, fingerprint, cmd.feedback?.hash);
     }
     case "error": {

@@ -2,6 +2,7 @@
 import type { FactoryEvent } from "@agentrail/contracts";
 import { createProjection } from "@agentrail/server";
 import { describe, expect, it } from "vitest";
+import type { GatePassRunner } from "../src/index.ts";
 import { owner, REPO, requester, reviewer, second, setup } from "./fixture.ts";
 
 const ofType = <T extends FactoryEvent["type"]>(events: FactoryEvent[], type: T) =>
@@ -260,6 +261,84 @@ describe("gates", () => {
       waiting: { owner: requester },
     });
     expect(t.executor.requests.filter((r) => r.stage.id === "implement")).toHaveLength(2);
+  });
+
+  describe("when two gates fail in one pass", () => {
+    /** Runs a change whose passes fail, in turn, with these fingerprints by gate. */
+    async function failing(...passes: Record<string, string>[]) {
+      const run: GatePassRunner["run"] = async (req) => {
+        const failed = passes.shift() ?? {};
+        const [stoppedAt] = Object.keys(failed);
+        const base = {
+          runId: req.runId,
+          stage: req.stage,
+          passId: req.passId,
+          artifactHash: req.change.hash,
+        };
+        const outcome = stoppedAt ? "failed" : "satisfied";
+        const facts = [
+          { type: "gate.pass_started", payload: { trigger: "submit", gates: req.gates } },
+          ...req.gates.map((gate) => ({
+            type: "gate.result_recorded",
+            payload: {
+              gate,
+              kind: "command",
+              enforcement: "hard_mandatory",
+              definitionDigest: `sha256:${"d".repeat(64)}`,
+              cached: false,
+              execution: 1,
+              evidence: [],
+              ...(failed[gate]
+                ? { result: "fail", fingerprint: failed[gate] }
+                : { result: "pass" }),
+            },
+          })),
+          {
+            type: "gate.pass_completed",
+            payload: { outcome, ...(stoppedAt ? { stoppedAt } : {}) },
+          },
+        ];
+        await t.engine.recordGateEvents(
+          req.runId,
+          facts.map((f, i) => ({
+            key: `${req.passId}:${i}`,
+            type: f.type,
+            payload: { ...base, ...f.payload },
+          })),
+        );
+        return { ok: true, value: { outcome } };
+      };
+      const t = await setup({ scheduler: { gates: { run } } });
+      const runId = await t.submit();
+      await t.drain();
+      return {
+        view: await t.view(runId),
+        attempts: t.executor.requests.filter((r) => r.stage.id === "implement").length,
+      };
+    }
+
+    const both = { protected_paths: "a", tests: "b" };
+
+    for (const left of ["protected_paths", "tests"] as const)
+      it(`retries when the agent fixed one and ${left} still fails`, async () => {
+        const { view, attempts } = await failing(both, { [left]: both[left] }, {});
+        expect(attempts).toBe(3);
+        expect(view.status).toBe("awaiting_approval");
+      });
+
+    it("tells two failures from one whose fingerprint looks like both", async () => {
+      expect((await failing(both, { protected_paths: "a,b" }, {})).attempts).toBe(3);
+    });
+
+    it("blocks when both fail the same way again", async () => {
+      const { view, attempts } = await failing(both, both);
+      expect(attempts).toBe(2);
+      expect(view.current).toMatchObject({
+        kind: "blocked",
+        reason: "gate_failed",
+        gate: "protected_paths",
+      });
+    });
   });
 
   it("stops after max_gate_retries different failures", async () => {
