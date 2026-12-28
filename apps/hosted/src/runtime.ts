@@ -9,6 +9,7 @@ import type { HostedOptions } from "./index.ts";
 import type { Role, User, Workspace } from "./model.ts";
 import { globalPolicyStore, reconcileHosted } from "./phase5-governance.ts";
 import { hostedSinks } from "./placement.ts";
+import { captureError } from "./report.ts";
 import { nativeExecutor } from "./runners.ts";
 import type { openStorage } from "./storage.ts";
 
@@ -125,6 +126,7 @@ export async function runtime(
             actionChannel: channel,
             port: () => 7347,
             source,
+            onError: (error) => captureError(error, { workspaceId: w.id }),
             me: { kind: "user", id: u.id, displayName: u.name },
             readRights: async () => {
               const current = await getWorkspace();

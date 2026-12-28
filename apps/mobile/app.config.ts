@@ -48,6 +48,19 @@ if (
   throw new Error("APP_SERVER_ORIGIN must be a bare HTTPS origin on the default port.");
 }
 
+// Error reporting is off unless a build sets this. The value ships in the app and is public.
+const sentryDsn = process.env.APP_SENTRY_DSN?.trim();
+if (sentryDsn && !/^https:\/\/\w+@[\w.-]+\/\d+$/.test(sentryDsn)) {
+  throw new Error("APP_SENTRY_DSN must be a public Sentry DSN.");
+}
+
+// Uploads source maps and debug symbols. Its build step fails without a token, so it is left out.
+const { SENTRY_AUTH_TOKEN, SENTRY_ORG, SENTRY_PROJECT } = process.env;
+const sentryUpload: NonNullable<ExpoConfig["plugins"]> =
+  SENTRY_AUTH_TOKEN && SENTRY_ORG && SENTRY_PROJECT
+    ? [["@sentry/react-native/expo", { organization: SENTRY_ORG, project: SENTRY_PROJECT }]]
+    : [];
+
 // The brand tile behind the white mark (apps/web/public/favicon.svg).
 const INK_NAVY = "#050D24";
 
@@ -103,7 +116,21 @@ const config: ExpoConfig = {
           NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategoryUserDefaults",
           NSPrivacyAccessedAPITypeReasons: ["CA92.1", "1C8F.1"],
         },
+        {
+          NSPrivacyAccessedAPIType: "NSPrivacyAccessedAPICategorySystemBootTime",
+          NSPrivacyAccessedAPITypeReasons: ["35F9.1"],
+        },
       ],
+      NSPrivacyCollectedDataTypes: sentryDsn
+        ? ["CrashData", "PerformanceData", "OtherDiagnosticData"].map((type) => ({
+            NSPrivacyCollectedDataType: `NSPrivacyCollectedDataType${type}`,
+            NSPrivacyCollectedDataTypeLinked: false,
+            NSPrivacyCollectedDataTypeTracking: false,
+            NSPrivacyCollectedDataTypePurposes: [
+              "NSPrivacyCollectedDataTypePurposeAppFunctionality",
+            ],
+          }))
+        : [],
     },
   },
   android: {
@@ -138,12 +165,14 @@ const config: ExpoConfig = {
     ["expo-notifications", { icon: "./assets/notification-icon.png", color: INK_NAVY }],
     // Builds the extension in `targets/widget`.
     ...(iosWidgets ? ["@bacons/apple-targets"] : []),
+    ...sentryUpload,
   ],
   extra: {
     appEnvironment,
     appGroupIdentifier,
     iosWidgets,
     serverOrigin: serverOrigin.origin,
+    ...(sentryDsn ? { sentryDsn } : {}),
     eas: { projectId: "68900550-5f37-4509-850a-94411a527534" },
   },
 };

@@ -1,6 +1,6 @@
 import { RouterProvider } from "@tanstack/react-router";
 import { StrictMode } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type RootOptions } from "react-dom/client";
 import { AccessRefused, RefusalGate } from "@/components/team/AccessRefused";
 import { type FetchLike, stillCopying } from "@/data/http-client";
 import { FactoryProvider, NodeProvider } from "@/data/react";
@@ -25,7 +25,7 @@ holdStillWhileHidden(document, window);
 
 const root = document.getElementById("root");
 if (!root) throw new Error("missing #root");
-const mount = createRoot(root);
+const container = root;
 
 const fetchFn: FetchLike = (input, init) => window.fetch(input, init);
 const askCopying = () => stillCopying(fetchFn);
@@ -42,12 +42,28 @@ const env = {
 
 async function start() {
   const hosted = await probeHostedSession(env.search, env.fetch);
-  const tree = hosted ? await hostedTree(hosted) : await factoryTree();
-  mount.render(
+  const loading = hosted ? hostedTree(hosted) : factoryTree();
+  // Hold a failed load until reporting has started. The await below then raises it.
+  loading.catch(() => {});
+  const options = hosted?.sentry && (await reporting(hosted.sentry));
+  const tree = await loading;
+  createRoot(container, options).render(
     <StrictMode>
       <PrefsProvider>{tree}</PrefsProvider>
     </StrictMode>,
   );
+}
+
+async function reporting(
+  config: NonNullable<HostedSessionResponse["sentry"]>,
+): Promise<RootOptions | undefined> {
+  try {
+    const { startSentry } = await import("./hosted/sentry.ts");
+    return startSentry(config, router);
+  } catch {
+    console.warn("Error reporting unavailable");
+    return undefined;
+  }
 }
 
 async function hostedTree(hosted: HostedSessionResponse) {

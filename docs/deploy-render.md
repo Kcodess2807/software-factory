@@ -46,6 +46,45 @@ Local `factory up`, browser fixtures, and servers with regional placement contro
 do not enable replay. Only configured hosted HTML allows connections to the selected
 PostHog region. Scripts still load from the app's own origin.
 
+## Optional Sentry error reporting
+
+Reporting is off until you set a DSN. Create a [Sentry](https://sentry.io) project for the
+server and another for the browser, set these in the hosted service environment, then
+restart:
+
+| Variable | Value |
+| --- | --- |
+| `HOSTED_SENTRY_DSN` | DSN of the server project. Reports server errors, traces and warnings. |
+| `HOSTED_SENTRY_WEB_DSN` | DSN of the browser project. Signed-out pages report too. |
+| `HOSTED_SENTRY_ENVIRONMENT` | Optional. Defaults to `NODE_ENV`. |
+| `HOSTED_SENTRY_RELEASE` | Optional. Defaults to Render's `RENDER_GIT_COMMIT`. |
+
+Production records one trace in ten. Other environments record every trace. Reports leave out
+names, email addresses, cookies, headers, request and response bodies, and query strings. They can include
+workspace and run IDs, and server messages pass through the same credential redaction as run logs.
+Browser replay stays with PostHog.
+
+Sentry adds a city and country to each report, worked out from the connection's IP address. No server
+setting turns that off. To remove it, add this rule in Sentry under **Settings → Security & Privacy →
+Advanced Data Scrubbing**: `[Remove] [Anything] from [$user.geo.**]`.
+
+Servers with regional placement controls never report from the browser. `HOSTED_SENTRY_DSN` still
+applies there, so leave it unset if error data must stay in the region.
+
+**Readable browser stack traces.** The build uploads source maps when it has all three of these:
+
+1. `SENTRY_ORG` and `SENTRY_WEB_PROJECT` as environment variables, using the slugs from Sentry.
+2. A [secret file](https://render.com/docs/docker-secrets) named `sentry-auth-token` containing an
+   [organization auth token](https://docs.sentry.io/account/auth-tokens/). Don't use an environment
+   variable for the token: Render passes those to the build as arguments, which image history can
+   reveal.
+
+The maps are deleted from the build after the upload and are never served. Outside Docker, set
+`SENTRY_AUTH_TOKEN` next to the two variables when running `bun run web:build`.
+
+The mobile app has its own settings. See the
+[mobile release runbook](mobile/release-runbook.md#optional-sentry-error-reporting).
+
 ## Browser walkthrough
 
 The host provides infrastructure and never stores shared LLM keys. Each user brings their own Anthropic, OpenAI, or Gemini API key or supported subscription inside their workspace. Credentials are KMS-sealed and model usage has $0 platform markup. Providers bill users directly.

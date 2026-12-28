@@ -30,6 +30,9 @@
     "@agentrail/sync": "workspace:*",
     "@agentrail/teams": "workspace:*",
     "@agentrail/workflow": "workspace:*",
+    "@sentry/bun": "11.29.0",
+    "@sentry/core": "11.29.0",
+    "@sentry/node": "11.29.0",
     "hono": "4.13.21",
     "pg": "8.23.1"
   },

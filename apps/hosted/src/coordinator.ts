@@ -32,6 +32,7 @@ import { fail, field, id, runnerStatus, type Workspace } from "./model.ts";
 import { approvalEligible, runOwnerEligible } from "./owner-authority.ts";
 import type { HostedGovernanceOptions } from "./phase5-governance.ts";
 import { dispatchRunPush } from "./push.ts";
+import { captureError, reportError } from "./report.ts";
 import { runnerFailureMessages } from "./runner-failures.ts";
 import {
   failureDetail,
@@ -307,8 +308,8 @@ export function coordinator(
       for (const update of reassigned) {
         try {
           await dispatchRunPush(store, workspace, notifier, update.facts, update.previous);
-        } catch {
-          console.error("Hosted mobile push dispatch unavailable");
+        } catch (error) {
+          reportError("Hosted mobile push dispatch unavailable", error);
         }
       }
   }
@@ -396,7 +397,10 @@ export function coordinator(
             preparing.set(runId, controller);
             // Hand off under the admission lock, then release it while the worker runs.
             const result = prepareRun(executor, request, r, ownerStamp, controller).catch(
-              () => undefined,
+              (error) => {
+                captureError(error, { runId });
+                return undefined;
+              },
             );
             return { prepare: { result, task, ownerStamp }, facts: b.facts, previous: r };
           }
@@ -456,7 +460,8 @@ export function coordinator(
             previous: r,
           };
         }
-      } catch {
+      } catch (error) {
+        captureError(error, { runId });
         b.facts.length = 0;
         b.add("run.status_changed", {
           runId,
@@ -524,8 +529,8 @@ export function coordinator(
     if (committed && notifier) {
       try {
         await dispatchRunPush(store, workspace, notifier, committed.facts, committed.previous);
-      } catch {
-        console.error("Hosted mobile push dispatch unavailable");
+      } catch (error) {
+        reportError("Hosted mobile push dispatch unavailable", error, { runId });
       }
     }
   }
@@ -587,9 +592,11 @@ export function coordinator(
   const receipts = new Map<string, Applied>();
   const inFlight = new Set<string>();
 
-  function retry(runId: string) {
+  function retry(runId: string, error?: unknown) {
     if (closing || retryTimers.has(runId)) return;
     const attempt = attempts.get(runId) ?? 0;
+    // Retries go on until the run settles, so report only what started them.
+    if (error && attempt === 0) captureError(error, { runId });
     attempts.set(runId, attempt + 1);
     retryTimers.set(
       runId,
@@ -665,7 +672,7 @@ export function coordinator(
       } catch (error) {
         if (!(error instanceof ApplyRefused)) {
           await pending(runId);
-          retry(runId);
+          retry(runId, error);
           return;
         }
         await command(async (writer, tx) => {
@@ -684,8 +691,8 @@ export function coordinator(
         return;
       }
       await recordApplied(runId, hash, applied, "action");
-    } catch {
-      retry(runId);
+    } catch (error) {
+      retry(runId, error);
     } finally {
       inFlight.delete(runId);
     }
@@ -786,9 +793,9 @@ export function coordinator(
     const job = (async () => {
       await new Promise((r) => setTimeout(r, delay));
       await advance(runId);
-    })().catch(() => {
+    })().catch((error) => {
       retry(runId);
-      console.error("Hosted run transition could not be recorded");
+      reportError("Hosted run transition could not be recorded", error, { runId });
     });
     jobs.add(job);
     void job.finally(() => jobs.delete(job));
@@ -1476,8 +1483,8 @@ export function coordinator(
       if (committed && notifier) {
         try {
           await dispatchRunPush(store, workspace, notifier, committed.facts, committed.previous);
-        } catch {
-          console.error("Hosted mobile push dispatch unavailable");
+        } catch (error) {
+          reportError("Hosted mobile push dispatch unavailable", error, { runId });
         }
       }
     },

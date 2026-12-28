@@ -3,6 +3,7 @@ import type { LiveActivityDriver } from "@agentrail/notify";
 import type { CoreSource } from "@agentrail/server";
 import { TERMINAL } from "@agentrail/workflow";
 import type { Catalog } from "./model.ts";
+import { reportError } from "./report.ts";
 import type { HostedDirectory } from "./scim.ts";
 
 type CatalogAccess = <T>(write: boolean, fn: (s: Catalog) => Promise<T>) => Promise<T>;
@@ -205,8 +206,8 @@ export function watchActivities(
           dirty = false;
           await publish();
         }
-      } catch {
-        console.error("Live Activity delivery unavailable");
+      } catch (error) {
+        reportError("Live Activity delivery unavailable", error, { workspaceId });
       } finally {
         pending = undefined;
       }

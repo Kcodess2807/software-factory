@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url";
+import { sentryVitePlugin } from "@sentry/bundler-plugins/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
@@ -12,8 +13,23 @@ const apiTarget =
   process.env.FACTORY_API ?? `http://127.0.0.1:${process.env.FACTORY_PORT ?? "7347"}`;
 const devOrigins = new Set([`http://127.0.0.1:${DEV_PORT}`, `http://localhost:${DEV_PORT}`]);
 
+/**
+ * Uploads source maps so hosted errors show readable stack traces, then deletes them from the
+ * build. Without all three variables the build makes no source maps and contacts nothing.
+ */
+const { SENTRY_AUTH_TOKEN, SENTRY_ORG, SENTRY_WEB_PROJECT } = process.env;
+const sourceMaps =
+  SENTRY_AUTH_TOKEN && SENTRY_ORG && SENTRY_WEB_PROJECT
+    ? sentryVitePlugin({
+        org: SENTRY_ORG,
+        project: SENTRY_WEB_PROJECT,
+        authToken: SENTRY_AUTH_TOKEN,
+        telemetry: false,
+      })
+    : undefined;
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), sourceMaps],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   build: {
     license: { fileName: "THIRD_PARTY_WEB.md" },

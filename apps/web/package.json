@@ -23,6 +23,7 @@
     "@fontsource-variable/jetbrains-mono": "5.3.1",
     "@fontsource-variable/outfit": "5.3.1",
     "@fontsource/chakra-petch": "5.3.1",
+    "@sentry/react": "11.29.0",
     "@tanstack/react-router": "1.170.46",
     "posthog-js": "1.458.9",
     "react": "19.3.1",
@@ -30,6 +31,7 @@
   },
   "devDependencies": {
     "@agentrail/context": "workspace:*",
+    "@sentry/bundler-plugins": "11.29.0",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.0",
