@@ -36,6 +36,9 @@ export type BitbucketForge = {
   fetch: ForgeFetch;
 };
 
+/** Bitbucket answered that the token may not read this (401, 403 or 404). */
+class Refused extends Error {}
+
 async function get(
   forge: Pick<BitbucketForge, "token" | "fetch">,
   path: string,
@@ -50,6 +53,8 @@ async function get(
     redirect: "error",
     signal,
   });
+  if ([401, 403, 404].includes(response.status))
+    throw new Refused(`${what}: HTTP ${response.status}`);
   if (!response.ok) throw Error(`${what}: HTTP ${response.status}`);
   try {
     return (await response.json()) as unknown;
@@ -66,8 +71,10 @@ function identityOf(value: unknown): BitbucketForge["identity"] {
 }
 
 /**
- * The account the factory acts as: BITBUCKET_BOT_UUID when it is set (braces optional), since a
- * repository or workspace access token may not read `/2.0/user`, else the token's own account.
+ * The account the factory acts as: the token's own, from `/2.0/user`. A repository or workspace
+ * access token may not read it, so BITBUCKET_BOT_UUID (braces optional) names it then. When both
+ * are known they must agree: the effectors find their earlier comments and pull requests by this
+ * account, so a wrong one would make a retry write them again.
  */
 async function botAccount(input: {
   token: string;
@@ -75,21 +82,33 @@ async function botAccount(input: {
   botUuid?: string | undefined;
   signal: AbortSignal;
 }): Promise<BitbucketForge["identity"]> {
+  let configured: BitbucketForge["identity"] | undefined;
   if (input.botUuid) {
     try {
-      return identityOf({ uuid: `{${input.botUuid.trim().replace(/^\{|\}$/g, "")}}` });
+      configured = identityOf({ uuid: `{${input.botUuid.trim().replace(/^\{|\}$/g, "")}}` });
     } catch {
       throw Error(`${BITBUCKET_BOT_UUID_ENV} is not an account UUID`);
     }
   }
+  let own: BitbucketForge["identity"];
   try {
-    return identityOf(await get(input, "user", input.signal));
+    own = identityOf(await get(input, "user", input.signal));
   } catch (error) {
+    // Only a refusal says the token can't read its account; an outage leaves it unchecked.
+    if (configured && error instanceof Refused) return configured;
     throw Error(
-      `${error instanceof Error ? error.message : String(error)}: if the token cannot read its ` +
-        `account, set ${BITBUCKET_BOT_UUID_ENV} to the account's UUID`,
+      `${error instanceof Error ? error.message : String(error)}${
+        configured
+          ? ""
+          : `: if the token cannot read its account, set ${BITBUCKET_BOT_UUID_ENV} to the account's UUID`
+      }`,
     );
   }
+  if (configured && configured.accountUuid !== own.accountUuid)
+    throw Error(
+      `${BITBUCKET_BOT_UUID_ENV} is ${configured.accountUuid}, but the token's account is ${own.accountUuid}`,
+    );
+  return own;
 }
 
 /** The repository and the bot account. Throws when either is unreadable. */
@@ -254,6 +273,8 @@ export function bitbucketRepoResolver(forge: BitbucketForge) {
         },
       };
     } catch (error) {
+      // The client's parser error quotes the body, as in `get`.
+      if (error instanceof SyntaxError) return unreadable("Bitbucket sent a non-JSON body");
       return unreadable(error instanceof Error ? error.message : String(error));
     }
   };

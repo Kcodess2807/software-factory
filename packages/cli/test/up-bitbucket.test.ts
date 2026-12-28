@@ -110,15 +110,28 @@ describe("connectForge for Bitbucket", () => {
     expect(fake.calls.every((c) => c.authorization === `Bearer ${TOKEN}`)).toBe(true);
   });
 
-  it("takes the account from BITBUCKET_BOT_UUID without reading the token's, braces optional", async () => {
+  it("takes the account from BITBUCKET_BOT_UUID when the token can't read its own, braces optional", async () => {
     for (const botUuid of [BOT_ID, BOT_ID.slice(1, -1).toUpperCase()]) {
-      const { fake, forge } = connect({ ...recorded, user: undefined }, { botUuid });
+      const { forge } = connect({ ...recorded, user: undefined }, { botUuid });
       expect(await forge).toMatchObject({
         identity: { accountUuid: BOT_ID },
         bot: { git: { name: "Software Factory" } },
       });
-      expect(fake.calls.map((c) => c.url)).toEqual([`${API}repositories/acme/widget`]);
     }
+  });
+
+  it("refuses a BITBUCKET_BOT_UUID that isn't the token's account, or can't be checked", async () => {
+    // Acting as one account and looking for another's marker would repeat comments on a retry.
+    await expect(connect(recorded, { botUuid: REPO_ID }).forge).rejects.toThrow(
+      `BITBUCKET_BOT_UUID is ${REPO_ID}, but the token's account is ${BOT_ID}`,
+    );
+    expect(await connect(recorded, { botUuid: BOT_ID }).forge).toMatchObject({
+      bot: { git: { name: "factory-bot" } },
+    });
+    const outage: ForgeFetch = async () => new Response("{}", { status: 503 });
+    await expect(connect(recorded, { botUuid: BOT_ID, fetch: outage }).forge).rejects.toThrow(
+      "Bitbucket user: HTTP 503",
+    );
   });
 
   it("fails with the remedy when neither gives an account", async () => {
@@ -151,16 +164,14 @@ describe("connectForge for Bitbucket", () => {
         () => "connected",
         (error: Error) => error.message,
       );
-    expect(await failure({ fetch: html })).toBe(
-      "Bitbucket repositories: HTTP 200 with a non-JSON body",
-    );
+    expect(await failure({ fetch: html })).toBe("Bitbucket user: HTTP 200 with a non-JSON body");
     let requested = false;
     const spy: ForgeFetch = async () => {
       requested = true;
       return new Response("{}");
     };
     expect(await failure({ token: `${TOKEN}\n${TOKEN}`, fetch: spy })).toBe(
-      "Bitbucket repositories: the token is not a valid header value",
+      "Bitbucket user: the token is not a valid header value",
     );
     expect(requested).toBe(false);
   });
@@ -277,6 +288,19 @@ describe("Bitbucket effectors, git and repository", () => {
         ok: false,
         error: { code: "repo_unreadable" },
       });
+  });
+
+  it("keeps a malformed branch answer, and the token it may embed, out of the error", async () => {
+    const { fake, forge } = connect();
+    const bound = await forge;
+    const fetch: ForgeFetch = async (url, init) =>
+      url.href.includes("/refs/branches/") ? new Response(TOKEN) : fake.fetch(url, init);
+    expect(
+      await forgeRepoResolver({ ...bound, fetch })("acme/widget", AbortSignal.timeout(5_000)),
+    ).toEqual({
+      ok: false,
+      error: { code: "repo_unreadable", message: "acme/widget: Bitbucket sent a non-JSON body" },
+    });
   });
 
   it("refuses a rename, a vanished repository and an empty one", async () => {
