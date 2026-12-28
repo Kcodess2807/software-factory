@@ -78,7 +78,7 @@ The server refuses new work items that arrive too fast, before it stores anythin
 
 A workspace runs up to 4 runs at once and the server up to 16. The rest wait their turn. A workspace with 100 queued or running runs must finish or cancel some before it can start more. Runs waiting for review don't count. To change a limit, pass `limits` to `createHostedApp`. The server doesn't start with a limit of zero or one that isn't a number. The counters are in memory, so they apply to one server process and reset when it restarts.
 
-Servers can share a Postgres database, for example during a deploy: a run executes on one of them. If that server dies without shutting down, another resumes its runs within about two minutes.
+Servers can share a Postgres database, for example during a deploy: a run executes on one of them. If that server dies without shutting down, its runs are free for another to take after about two minutes. A server takes them when it first opens the workspace, for example after a restart. One that already had the workspace open doesn't look for them.
 
 A request that can't reach the database in time gets `503` with `Retry-After`. In Postgres mode the server opens up to 11 connections as `sf_app` (10 for workspaces and 1 reserved for accounts and sign-in) and up to 10 as `sf_provision`.
 

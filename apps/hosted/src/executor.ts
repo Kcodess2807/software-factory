@@ -1,9 +1,9 @@
 import type { Sandbox } from "@agentrail/sandbox";
 import { E2BSandboxProvider } from "@agentrail/sandbox/e2b";
-import { hostedPool, type Placement } from "@agentrail/sandbox/hosted-pool";
+import { type CloudClient, hostedPool, type Placement } from "@agentrail/sandbox/hosted-pool";
 import { VercelSandboxProvider } from "@agentrail/sandbox/vercel";
 import type { EventStore, TeamScope } from "@agentrail/store";
-import { choice, id } from "./model.ts";
+import { choice } from "./model.ts";
 import { syntheticTranscript } from "./runner-transcript.ts";
 export const gates = ["protected_paths", "secret_scan", "tests", "typecheck", "lint"] as const;
 export type Gate = (typeof gates)[number];
@@ -17,6 +17,9 @@ export type Task = TeamScope & {
   executorMode: Mode;
   revision: number;
   feedback?: string;
+  /** Above 1 when an earlier server stopped short of a result for this revision. Its agent may
+   * still be at work. */
+  attempt?: number;
   /** Required for applying a runner-produced patch. Refuse if the base or resulting tree differs. */
   target?: Target;
 };
@@ -158,6 +161,7 @@ export function pooledExecutor(
   store: EventStore,
   scope: TeamScope,
   driver: PoolDriver,
+  open?: () => Promise<CloudClient>,
 ): HostedExecutor {
   const e = process.env,
     accountRef = `platform-${mode}`;
@@ -183,14 +187,16 @@ export function pooledExecutor(
         priority: 1,
         region: "default",
         allowedImages: [],
-        open: async () =>
-          mode === "e2b"
-            ? new E2BSandboxProvider({ apiKey: e.E2B_API_KEY ?? "" })
-            : new VercelSandboxProvider({
-                token: e.VERCEL_TOKEN ?? "",
-                teamId: e.VERCEL_TEAM_ID ?? "",
-                projectId: e.VERCEL_PROJECT_ID ?? "",
-              }),
+        open:
+          open ??
+          (async () =>
+            mode === "e2b"
+              ? new E2BSandboxProvider({ apiKey: e.E2B_API_KEY ?? "" })
+              : new VercelSandboxProvider({
+                  token: e.VERCEL_TOKEN ?? "",
+                  teamId: e.VERCEL_TEAM_ID ?? "",
+                  projectId: e.VERCEL_PROJECT_ID ?? "",
+                })),
       },
     ],
     quota: async () => ({
@@ -209,11 +215,15 @@ export function pooledExecutor(
     async prepare(task, signal) {
       signal?.throwIfAborted();
       await pool.reap(scope);
-      const leaseId = id();
+      // An earlier server's sandbox would keep working, and count against the quota.
+      const lease = (attempt: number) => `${task.runId}-${task.revision}-${attempt}`;
+      const attempt = task.attempt ?? 1;
+      for (let n = 1; n < attempt; n++) await pool.release(scope, lease(n));
+      const leaseId = lease(attempt);
       const { sandbox } = await pool.reserve({
         ...scope,
         leaseId,
-        attemptId: `${task.runId}-${task.revision}`,
+        attemptId: leaseId,
         epoch: 1,
         pool: "default",
         computeOrigin: "hosted",

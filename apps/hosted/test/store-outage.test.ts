@@ -7,7 +7,7 @@ import { coreSource } from "@agentrail/server";
 import { type EventStore, type StoreTransaction, StoreUnavailable } from "@agentrail/store";
 import { expect, it } from "vitest";
 import { coordinator } from "../src/coordinator.ts";
-import { simulatedExecutor } from "../src/executor.ts";
+import { simulatedExecutor, type Task } from "../src/executor.ts";
 import { defaultLimits, executionSlots } from "../src/limits.ts";
 import type { Workspace } from "../src/model.ts";
 import { openStorage } from "../src/storage.ts";
@@ -67,7 +67,8 @@ async function start(limits: Limits = {}) {
     read: (_key: string) => false,
   };
   const attempts: string[] = [];
-  let work = async () => {};
+  const tasks: Task[] = [];
+  let work = async (_task: Task, _signal?: AbortSignal) => {};
   let done = false;
   const outage = () => new StoreUnavailable("the database did not answer");
   const store: EventStore = {
@@ -104,13 +105,14 @@ async function start(limits: Limits = {}) {
       },
       {
         ...simulated,
-        async prepare(task) {
+        async prepare(task, signal) {
           // As a sandbox pool does, even once the first reservation is released.
-          const attempt = `${task.runId}-${task.revision}`;
+          const attempt = `${task.runId}-${task.revision}-${task.attempt}`;
           attempts.push(attempt);
+          tasks.push(task);
           if (attempts.indexOf(attempt) < attempts.length - 1)
             throw Error("Attempt already reserved");
-          await work();
+          await work(task, signal);
           const change = await simulated.prepare(task);
           done = true;
           return change;
@@ -134,6 +136,7 @@ async function start(limits: Limits = {}) {
   return {
     faults,
     attempts,
+    tasks,
     pushed,
     run,
     stop: () => worker.close(),
@@ -149,14 +152,19 @@ async function start(limits: Limits = {}) {
       await next.resume();
       return next;
     },
-    claim: (runId: string, by: string, ms: number) =>
+    /** What another server's claim on a run leaves in the store. */
+    claim: (runId: string, by: string, ms: number, attempt = 1) =>
       base.transaction((tx) =>
-        tx.put("checkpoint", `preparing/${runId}`, JSON.stringify({ by, until: Date.now() + ms })),
+        tx.put(
+          "checkpoint",
+          `preparing/${runId}`,
+          JSON.stringify({ by, until: Date.now() + ms, attempt }),
+        ),
       ),
     act: worker.api.act!,
-    async submit() {
+    async submit(title = "Parser docs") {
       const created = await worker.api.submitWorkItem!({
-        title: "Parser docs",
+        title,
         body: "",
         labels: [],
         params: {},
@@ -195,7 +203,7 @@ it("records an agent's change once the store is back, without running the agent 
     f.faults.catalog = 2;
     const runId = await f.submit();
     await f.reaches(runId, "awaiting_approval");
-    expect(f.attempts).toEqual([`${runId}-1`]);
+    expect(f.attempts).toEqual([`${runId}-1-1`]);
     expect(f.faults.catalog).toBeLessThan(0);
   } finally {
     await f.close();
@@ -210,7 +218,7 @@ it("runs an agent once, whichever transaction around it does not commit", async 
     const failed = [0, 0];
     f.faults.commit = (started) => ++failed[started]! <= 2;
     await f.reaches(runId, "awaiting_approval");
-    expect(f.attempts).toEqual([`${runId}-1`]);
+    expect(f.attempts).toEqual([`${runId}-1-1`]);
     expect(Math.min(...failed)).toBeGreaterThan(2);
   } finally {
     await f.close();
@@ -308,7 +316,7 @@ it("leaves a run to the server whose agent is at work on it", async () => {
     gate.resolve();
     await f.reaches(runId, "awaiting_approval");
     await sleep(400);
-    expect(f.attempts).toEqual([`${runId}-1`]);
+    expect(f.attempts).toEqual([`${runId}-1-1`]);
     expect((await f.run(runId)).approvals).toHaveLength(1);
   } finally {
     await f.close();
@@ -325,7 +333,8 @@ it("takes over a run once the claim of a server that died has ended", async () =
     expect(f.attempts).toEqual([]);
     expect((await f.run(runId)).run.status).toBe("running");
     await f.reaches(runId, "awaiting_approval");
-    expect(f.attempts).toEqual([`${runId}-1`]);
+    // Not the first attempt, which a pool would refuse.
+    expect(f.attempts).toEqual([`${runId}-1-2`]);
   } finally {
     await f.close();
   }
@@ -336,13 +345,97 @@ it("does not fail a run that another server has taken over", async () => {
   try {
     f.agent(async () => {
       const [attempt] = f.attempts;
-      await f.claim(attempt!.replace(/-1$/, ""), "another server", 60_000);
+      await f.claim(attempt!.replace(/-1-1$/, ""), "another server", 60_000);
       throw Error("agent failed");
     });
     const runId = await f.submit();
     while (!f.attempts.length) await sleep(5);
     await sleep(200);
     expect((await f.run(runId)).run.status).toBe("running");
+  } finally {
+    await f.close();
+  }
+});
+
+/** An agent that works until it is stopped. */
+const endless = (_task: Task, signal?: AbortSignal) =>
+  new Promise<void>((_, reject) =>
+    signal!.addEventListener("abort", () => reject(Error("stopped")), { once: true }),
+  );
+
+it("leaves the result to the server that took over, even if the first one's agent finishes", async () => {
+  const f = await start();
+  try {
+    f.agent(async ({ runId, attempt }) => {
+      if (attempt === 1) await f.claim(runId, "another server", 500, 2);
+    });
+    const runId = await f.submit();
+    while (!f.attempts.length) await sleep(5);
+    await sleep(200);
+    expect((await f.run(runId)).run.status).toBe("running");
+    // The other server never records a result, so the run comes back.
+    await f.reaches(runId, "awaiting_approval");
+    expect(f.attempts).toEqual([`${runId}-1-1`, `${runId}-1-3`]);
+    expect((await f.run(runId)).approvals).toHaveLength(1);
+  } finally {
+    await f.close();
+  }
+});
+
+it("stops its agent once another server has the run", async () => {
+  const f = await start({ claimMs: 300 });
+  try {
+    f.agent(async (task, signal) => {
+      if (task.attempt !== 1) return;
+      await f.claim(task.runId, "another server", 600, 2);
+      await endless(task, signal);
+    });
+    const runId = await f.submit();
+    await f.reaches(runId, "awaiting_approval");
+    expect(f.attempts).toEqual([`${runId}-1-1`, `${runId}-1-3`]);
+  } finally {
+    await f.close();
+  }
+});
+
+it("gives an agent the guidance another server accepted while it waited for a slot", async () => {
+  const slots = executionSlots({ workspace: 1, global: 1 });
+  const gate = Promise.withResolvers<void>();
+  const busy = slots("another workspace", new AbortController().signal, () => gate.promise);
+  const f = await start({ slots });
+  try {
+    const other = await f.another();
+    const runId = await f.submit();
+    // Long enough to be waiting for the slot.
+    await sleep(100);
+    const guide = { kind: "guide" as const, message: "Keep the old flag" };
+    expect(await other.api.act!(runId, guide, user, "guide")).toMatchObject({ ok: true });
+    gate.resolve();
+    await busy;
+    await f.reaches(runId, "awaiting_approval");
+    expect(f.tasks).toHaveLength(1);
+    expect(f.tasks[0]!.feedback).toContain("Keep the old flag");
+  } finally {
+    gate.resolve();
+    await f.close();
+  }
+});
+
+it("frees the slot of a run that is canceled on another server", async () => {
+  const f = await start({ slots: executionSlots({ workspace: 1, global: 1 }) });
+  try {
+    const other = await f.another();
+    f.agent(async (task, signal) => {
+      if (f.attempts.length === 1) await endless(task, signal);
+    });
+    const canceled = await f.submit();
+    while (!f.attempts.length) await sleep(5);
+    const next = await f.submit("Another title");
+    expect(await other.api.act!(canceled, { kind: "cancel" }, user, "cancel")).toMatchObject({
+      ok: true,
+    });
+    await f.reaches(next, "awaiting_approval");
+    expect((await f.run(canceled)).run.status).toBe("canceled");
   } finally {
     await f.close();
   }

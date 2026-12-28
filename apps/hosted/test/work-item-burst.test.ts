@@ -1,6 +1,6 @@
 import type { RunDetailResponse, RunsResponse } from "@agentrail/contracts";
 import { expect, it } from "vitest";
-import { simulatedExecutor } from "../src/executor.ts";
+import { simulatedExecutor, type Task } from "../src/executor.ts";
 import { type Fixture, fixture, model, repo, unthrottled } from "./fixture.ts";
 import { pgUrl, withHostedPostgres } from "./postgres-fixture.ts";
 
@@ -195,22 +195,26 @@ it.skipIf(!pgUrl)(
 );
 
 it.skipIf(!pgUrl)(
-  "runs each agent once while two servers share the database (needs SF_TEST_POSTGRES_URL)",
+  "runs each agent once while two servers share the database, and stops it from either (needs SF_TEST_POSTGRES_URL)",
   async () => {
     await withHostedPostgres(async () => {
       const simulated = simulatedExecutor();
       const attempts: string[] = [];
+      const stopped: string[] = [];
       const options = {
         executorMode: "simulated" as const,
         limits: unthrottled,
         executor: {
           ...simulated,
-          async prepare(task: Parameters<typeof simulated.prepare>[0]) {
-            // As a sandbox pool does.
-            const attempt = `${task.runId}-${task.revision}`;
-            if (attempts.includes(attempt)) throw Error("Attempt already reserved");
-            attempts.push(attempt);
-            await new Promise((r) => setTimeout(r, 1_500));
+          async prepare(task: Task, signal?: AbortSignal) {
+            attempts.push(task.runId);
+            await new Promise<void>((resolve, reject) => {
+              setTimeout(resolve, 6_000);
+              signal?.addEventListener("abort", () => {
+                stopped.push(task.runId);
+                reject(signal.reason);
+              });
+            });
             return simulated.prepare(task);
           },
         },
@@ -226,8 +230,16 @@ it.skipIf(!pgUrl)(
         await d.json("POST", `${root}/select`, {});
         // Opening the workspace makes the second server resume its unfinished runs.
         expect(await statuses(d)).toEqual(Array(4).fill("running"));
+        const canceled = attempts[0]!;
+        await d.json("POST", `/api/v0/runs/${canceled}/actions`, { kind: "cancel" }, 202);
+        await until("the first server to stop the agent", async () => stopped.length > 0, 5_000);
         await until("every run", async () => !(await statuses(d)).includes("running"));
-        expect(await statuses(d)).toEqual(Array(4).fill("awaiting_approval"));
+        expect((await statuses(d)).sort()).toEqual([
+          ...Array(3).fill("awaiting_approval"),
+          "canceled",
+        ]);
+        expect(stopped).toEqual([canceled]);
+        expect(new Set(attempts).size).toBe(4);
         expect(attempts).toHaveLength(4);
       } finally {
         await two.close();

@@ -362,9 +362,10 @@ export function coordinator(
       fail(409, "No active claim for this revision");
     return { lease, r };
   }
-  /** Takes the run for this server. Until its result is recorded, no other starts an agent on it. */
+  /** Takes the run for this server, and returns what its agent needs to know. Guidance is read here,
+   * because it is accepted, on any server, until the run is claimed. */
   async function claim({ runId, revision }: Task, w: Workspace) {
-    const until = await store
+    const claimed = await store
       .transaction((tx) =>
         withWriter(tx, async (writer) => {
           const r = await writer.getRun(runId);
@@ -375,14 +376,16 @@ export function coordinator(
           )
             throw new Superseded();
           const until = await claims.elsewhere(tx, runId);
-          if (!until) await claims.take(tx, runId);
-          return until;
+          if (until) return { until };
+          const feedback = await feedbackFor(r, tx);
+          return { attempt: await claims.take(tx, runId), ...(feedback && { feedback }) };
         }),
       )
       .catch((error) => {
         throw error instanceof Superseded ? error : new Unstarted(undefined, { cause: error });
       });
-    if (until) throw new Unstarted(until);
+    if ("until" in claimed) throw new Unstarted(claimed.until);
+    return claimed;
   }
   async function prepareRun(
     executor: HostedExecutor,
@@ -398,10 +401,19 @@ export function coordinator(
     const prepare = () =>
       limits.slots(`${task.tenantId}/${task.teamId}`, waiting, async () => {
         signal.throwIfAborted();
-        await claim(task, w);
+        const claimed = await claim(task, w);
         signal.throwIfAborted();
-        claims.renew(task.runId);
-        return executor.prepare(task, signal);
+        claims.renew(task.runId, (until) => controller.abort(new Unstarted(until)));
+        // The run may be canceled on another server, but its agent and its slot are here.
+        const watch = setInterval(async () => {
+          const seen = await source.getRun(task.runId).catch(() => undefined);
+          if (seen && TERMINAL.has(seen.run.status)) controller.abort();
+        }, 1000);
+        try {
+          return await executor.prepare({ ...task, ...claimed }, signal);
+        } finally {
+          clearInterval(watch);
+        }
       });
     const owner = r.workItem?.requester;
     if (!directory || owner?.kind !== "user") return prepare();
@@ -450,19 +462,17 @@ export function coordinator(
         if (!executor) throw Error("Missing executor adapter");
         const task = taskOf(w, r);
         if (status === "running") {
-          const feedback = await feedbackFor(r, tx);
-          const request = { ...task, ...(feedback && { feedback }) };
           if (preparing.get(runId)?.revision === task.revision) return;
           const controller = new AbortController();
           preparing.set(runId, { revision: task.revision, controller });
           // Hand off under the workspace lock, then release it: a worker can take minutes, and
           // must not hold the lock or a database connection meanwhile.
-          const result = prepareRun(executor, w, request, r, ownerStamp, controller).catch(
-            (error) => {
-              if (error instanceof Unstarted) return error;
-              if (closing.signal.aborted && error === closing.signal.reason) return new Unstarted();
-            },
-          );
+          const result = prepareRun(executor, w, task, r, ownerStamp, controller).catch((error) => {
+            if (error instanceof Unstarted) return error;
+            // Stopped because another server has the run, whatever its executor made of that.
+            if (controller.signal.reason instanceof Unstarted) return controller.signal.reason;
+            if (closing.signal.aborted && error === closing.signal.reason) return new Unstarted();
+          });
           handedOff = {
             prepare: { result, task, ownerStamp, controller },
             facts: b.facts,
@@ -559,6 +569,7 @@ export function coordinator(
         return;
       }
       let facts: Handoff["facts"] = [];
+      let lost: number | undefined;
       // An earlier attempt may have committed without an answer. Its reviewers are still to be told.
       const landed = (r: RunDetailResponse) =>
         facts.some(({ type, payload }) =>
@@ -581,8 +592,9 @@ export function coordinator(
           taskOf(w, r).revision !== task.revision
         )
           return r && landed(r) ? facts : [];
-        // This server lost its claim, and its agent failed. The other's may still succeed.
-        if (!change && (await claims.elsewhere(tx, runId))) return [];
+        // This server lost its claim. The result is the other's to record, unless that dies too.
+        lost = await claims.elsewhere(tx, runId);
+        if (lost) return [];
         try {
           if (!change) throw Error("Preparation failed");
           await recordReview(b, task, change, w, r);
@@ -624,6 +636,7 @@ export function coordinator(
       } finally {
         release();
       }
+      if (lost) wake(runId, lost - Date.now());
     }
     if (committed && "dispatch" in committed && committed.dispatch) {
       const { task, binding, blob, approval, run, ownerStamp, approverStamp } = committed.dispatch;
