@@ -40,8 +40,14 @@ export type AzureDevOpsConnection = {
   mergeFence?: AzureDevOpsMergeFence;
   requiredStatuses?: readonly { genre: string; name: string; publisherId: string }[];
 } & (
-  | { relay: AzureDevOpsRelay; credential?: never; auth?: never }
-  | { relay?: never; credential: Credential; auth?: "pat" | "bearer" }
+  | { relay: AzureDevOpsRelay; credential?: never; auth?: never; fetch?: never }
+  | {
+      relay?: never;
+      credential: Credential;
+      auth?: "pat" | "bearer";
+      /** Replaces the outbound transport, as `ForgeConnection.fetch` does. */
+      fetch?: (url: URL, init: RequestInit) => Promise<Response>;
+    }
 );
 
 export function azureId(value: unknown): string {
@@ -73,7 +79,7 @@ export function azureHttp(
   const root = new URL(`${serverPath}/${organization}/`, binding.origin);
   const relay = options.relay && { ...options.relay, endpoint: new URL(options.relay.endpoint) };
   if (relay) str(relay.connectionId);
-  const send = createOutboundTransport(transportOptions);
+  const send = options.fetch ?? createOutboundTransport(transportOptions);
 
   async function request(
     path: string,

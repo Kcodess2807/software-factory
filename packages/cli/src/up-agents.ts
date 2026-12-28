@@ -104,7 +104,7 @@ import { addDomainEffectors } from "./up-domains.ts";
 import { laneExecutor } from "./up-executor.ts";
 import { factoryMcpGitAccess } from "./up-factory-mcp.ts";
 import { coordinatorFilteredDomain } from "./up-filtered.ts";
-import { forgeEffectors, forgeGitAuth, forgeRepoResolver } from "./up-forge.ts";
+import { forgeCloneUrl, forgeEffectors, forgeGitAuth, forgeRepoResolver } from "./up-forge.ts";
 import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git-proxy.ts";
 import { repoResolver, resolverInputs } from "./up-github.ts";
 import { embeddedJudge, embeddedJudgeCatalog, judgeSpend } from "./up-judge.ts";
@@ -248,7 +248,8 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
   }
   const cloneUrl = local
     ? () => local.bare
-    : (rt.cloneUrl ?? ((slug: string) => `${web}/${slug}.git`));
+    : (rt.cloneUrl ??
+      ((slug: string) => (forge ? forgeCloneUrl(forge, slug) : `${web}/${slug}.git`)));
   const changes = gitChangeSource({
     cloneUrl,
     ...(gitAuth && { gitAuth }),

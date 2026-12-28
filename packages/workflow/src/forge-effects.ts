@@ -6,7 +6,7 @@
  * "pull request": `gitlab.open_merge_request`, `bitbucket.merge_pull_request`.
  * Only known forges match, so an unrelated `slack.merge_pull_request` does not.
  */
-const FORGES = ["github", "gitlab", "bitbucket", "forgejo"];
+const FORGES = ["github", "gitlab", "bitbucket", "forgejo", "azure_devops"];
 
 export type ForgeOperation = "open_change" | "merge_change";
 

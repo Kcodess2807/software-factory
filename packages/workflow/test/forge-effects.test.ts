@@ -38,6 +38,8 @@ describe("isForgeEffect", () => {
     expect(isForgeEffect("gitlab.merge_merge_request", "merge_change")).toBe(true);
     expect(isForgeEffect("bitbucket.open_pull_request", "open_change")).toBe(true);
     expect(isForgeEffect("forgejo.merge_pull_request", "merge_change")).toBe(true);
+    expect(isForgeEffect("azure_devops.open_pull_request", "open_change")).toBe(true);
+    expect(isForgeEffect("azure_devops.merge_pull_request", "merge_change")).toBe(true);
     expect(isForgeEffect("gitlab.merge_pull_request", "merge_change")).toBe(false);
   });
 

@@ -26,10 +26,11 @@ export interface UpArgs {
   githubToken?: boolean;
   /**
    * The forge agents work on (`--forge`, #94, #103). Default GitHub. GitLab reads GITLAB_TOKEN,
-   * Forgejo FORGEJO_TOKEN and Bitbucket BITBUCKET_TOKEN; each works on the one `--repo`. `--forge-url` names the instance
-   * (GitLab defaults to gitlab.com; Forgejo needs it; Bitbucket is Bitbucket Cloud only).
+   * Forgejo FORGEJO_TOKEN, Bitbucket BITBUCKET_TOKEN and Azure DevOps AZURE_DEVOPS_TOKEN; each
+   * works on the one `--repo`. `--forge-url` names the instance (GitLab defaults to gitlab.com and
+   * Azure DevOps to dev.azure.com; Forgejo needs it; Bitbucket is Bitbucket Cloud only).
    */
-  forge?: "gitlab" | "forgejo" | "bitbucket";
+  forge?: "gitlab" | "forgejo" | "bitbucket" | "azure-devops";
   forgeUrl?: string;
   port: number;
   stateDir: string | undefined;
@@ -179,7 +180,8 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
       }
       case "--repo": {
         const v = value();
-        if (!v || !/^[\w.-]+\/[\w.-]+$/.test(v))
+        // Azure DevOps has a third part; which form fits is known once --forge is (repoError).
+        if (!v || !/^[\w.-]+(?:\/[\w.-]+){1,2}$/.test(v))
           return { ok: false, message: "--repo needs owner/name" };
         args.repos ??= [];
         args.repos.push(v);
@@ -191,8 +193,11 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         break;
       case "--forge": {
         const v = value();
-        if (v !== "gitlab" && v !== "forgejo" && v !== "bitbucket")
-          return { ok: false, message: "--forge expects gitlab, forgejo or bitbucket" };
+        if (v !== "gitlab" && v !== "forgejo" && v !== "bitbucket" && v !== "azure-devops")
+          return {
+            ok: false,
+            message: "--forge expects gitlab, forgejo, bitbucket or azure-devops",
+          };
         args.forge = v;
         break;
       }
@@ -343,7 +348,7 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
   const localError = localModeError(args);
   if (localError) return { ok: false, message: localError };
   if (args.githubToken && args.app) return { ok: false, message: "Choose --app or --github-token" };
-  const forgeError = forgeModeError(args);
+  const forgeError = repoError(args) ?? forgeModeError(args);
   if (forgeError) return { ok: false, message: forgeError };
   if ((args.repos || args.app || args.githubToken) && !args.verify && !args.agents)
     return { ok: false, message: "--repo, --app and --github-token require --verify or --agents" };
@@ -443,7 +448,16 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
 }
 
 export const UP_USAGE_LINE =
-  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--local] [--max-agents <n>] [--owner <login>] [--owner-github-id <id>] [--prices <file>] [--no-default-prices] [--hooks-port <n>] [--preview-ports <from-to>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>] [--web-port <n>]] [--https-port <n> --tls-cert <file> --tls-key <file> [--https-host <addr>] [--https-origin <url>]]]] [--repo owner/name]... [--app slug | --github-token | --forge gitlab|forgejo|bitbucket [--forge-url <url>]]]";
+  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--local] [--max-agents <n>] [--owner <login>] [--owner-github-id <id>] [--prices <file>] [--no-default-prices] [--hooks-port <n>] [--preview-ports <from-to>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>] [--web-port <n>]] [--https-port <n> --tls-cert <file> --tls-key <file> [--https-host <addr>] [--https-origin <url>]]]] [--repo owner/name]... [--app slug | --github-token | --forge gitlab|forgejo|bitbucket|azure-devops [--forge-url <url>]]]";
+
+/** `owner/name`, or `organization/project/repository` with `--forge azure-devops`. */
+export function repoError(args: UpArgs): string | undefined {
+  const azure = args.forge === "azure-devops";
+  if (args.repos?.some((repo) => repo.split("/").length !== (azure ? 3 : 2)))
+    return azure
+      ? "--forge azure-devops needs --repo organization/project/repository"
+      : "--repo needs owner/name";
+}
 
 export function forgeModeError(args: UpArgs): string | undefined {
   if (args.forgeUrl && !args.forge) return "--forge-url requires --forge";
@@ -452,9 +466,10 @@ export function forgeModeError(args: UpArgs): string | undefined {
   if (args.local) return "--forge works on a remote repository and cannot be combined with --local";
   if (args.verify) return "--verify polls GitHub and cannot be combined with --forge";
   if (args.app || args.githubToken)
-    return `--app and --github-token are GitHub's; --forge ${args.forge} reads ${args.forge.toUpperCase()}_TOKEN`;
+    return `--app and --github-token are GitHub's; --forge ${args.forge} reads ${args.forge.toUpperCase().replace("-", "_")}_TOKEN`;
   if (args.serveWorkers) return "--forge cannot serve remote workers yet";
-  if (args.repos?.length !== 1) return `--forge ${args.forge} needs exactly one --repo owner/name`;
+  if (args.repos?.length !== 1)
+    return `--forge ${args.forge} needs exactly one --repo ${args.forge === "azure-devops" ? "organization/project/repository" : "owner/name"}`;
   if (args.forge === "forgejo" && !args.forgeUrl) return "--forge forgejo needs --forge-url";
   if (args.forge === "bitbucket" && args.forgeUrl)
     return "--forge bitbucket works on Bitbucket Cloud and takes no --forge-url";
@@ -549,7 +564,10 @@ up options:
   --forge forgejo    The same for Forgejo, as the user of FORGEJO_TOKEN (needs --forge-url).
   --forge bitbucket  The same for Bitbucket Cloud (--repo workspace/repository), as the account
                      of BITBUCKET_TOKEN, or BITBUCKET_BOT_UUID if the token can't read it.
-  --forge-url <url>  The GitLab or Forgejo instance (GitLab's default https://gitlab.com).
+  --forge azure-devops  The same for Azure Repos (--repo organization/project/repository), as
+                     the user of the personal access token in AZURE_DEVOPS_TOKEN.
+  --forge-url <url>  The GitLab, Forgejo or Azure DevOps Server instance (GitLab's default
+                     https://gitlab.com, Azure DevOps' https://dev.azure.com).
   --demo             Serve demo verification runs from an in-memory store. Nothing is
                      written to the state directory.
   --ready-json       Once listening, also print one JSON line on stdout for programs that
