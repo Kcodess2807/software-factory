@@ -473,18 +473,11 @@ describe("P5-I3 hosted coordination: per-run backend selection, version pins, pr
       const adminReg = await admin.register("cg-admin@example.test");
       adminId = (adminReg as { user: { id: string } }).user.id;
 
-      await owner.json(
-        "POST",
-        `/api/hosted/workspaces/${w.id}/members`,
-        { email: "cg-reviewer@example.test", role: "reviewer" },
-        201,
-      );
-      await owner.json(
-        "POST",
-        `/api/hosted/workspaces/${w.id}/members`,
-        { email: "cg-admin@example.test", role: "admin" },
-        201,
-      );
+      await owner.addMember(w.id, reviewer, {
+        email: "cg-reviewer@example.test",
+        role: "reviewer",
+      });
+      await owner.addMember(w.id, admin, { email: "cg-admin@example.test", role: "admin" });
       proofs.set(ownerId, { kind: "github", id: 10, login: "owner" });
       proofs.set(reviewerId, { kind: "github", id: 11, login: "reviewer" });
       proofs.set(adminId, { kind: "github", id: 12, login: "admin" });

@@ -14,8 +14,10 @@ import { readBytes } from "@agentrail/server/body";
 import type { StoreTransaction } from "@agentrail/store";
 import { Hono } from "hono";
 import {
+  acceptInvitation,
   auth,
   createWorkspace,
+  findInvitation,
   type Identity,
   identify,
   members,
@@ -867,6 +869,16 @@ export async function createHostedApp(options: HostedOptions = {}) {
         }
         fail(405, "Unsupported method");
       }
+      if (path === "/api/hosted/invitations/accept" && method === "POST") {
+        const { w, invitation } = findInvitation(s, u, b);
+        return sinks.call(w, { sink: "database" }, async () => {
+          acceptInvitation(w, u, invitation);
+          if (invitation.role !== "viewer") addedReviewer = w.id;
+          cookie(workspaceName, w.id);
+          const role = directory?.role(w, u.id, invitation.role) ?? invitation.role;
+          return Response.json({ workspace: summary(w, role) });
+        });
+      }
       if (p[0] !== "workspaces") fail(404, "Unknown route");
       if (p.length === 1) {
         if (method === "POST") return createWorkspace(s, u, b, cookie, storage.provision);
@@ -885,20 +897,16 @@ export async function createHostedApp(options: HostedOptions = {}) {
           cookie(workspaceName, w.id);
           return Response.json({ workspace: summary(w, role) });
         }
-        if (p.length === 3 && p[2] === "members") {
-          const before = w.members.length;
-          const result = members(
+        if (p.length === 3 && p[2] === "members")
+          return members(
             s,
             w,
             b,
             method,
+            origin,
             ["owner", "admin"].includes(role),
             role === "owner",
           );
-          if (w.members.length > before && w.members.at(-1)?.role !== "viewer")
-            addedReviewer = w.id;
-          return result;
-        }
         if (p[2] === "runners" && p[3] === "device" && p[4] === "preview" && p.length === 5) {
           if (method !== "GET") fail(405, "Unsupported method");
           return previewRunnerDevice(s, role, new URL(req.url).searchParams.get("userCode"));

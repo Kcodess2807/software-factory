@@ -132,8 +132,9 @@ async function login(email = ownerEmail, deviceId = "phone", platform = "ios") {
   return (await res.json()) as MobileAuthResponse;
 }
 async function member(email: string, role: string) {
-  await f.client().register(email);
-  await owner.json("POST", `/api/hosted/workspaces/${workspaceId}/members`, { email, role }, 201);
+  const other = f.client();
+  await other.register(email);
+  await owner.addMember(workspaceId, other, { email, role });
   return login(email);
 }
 async function register(session: MobileAuthResponse, token = installation.token, ws = workspaceId) {
@@ -156,7 +157,8 @@ const submit = (title: string) =>
 
 it("binds registration to the authenticated installation and selected workspace", async () => {
   const session = await login();
-  await f.client().register(reviewerEmail);
+  const reviewer = f.client();
+  await reviewer.register(reviewerEmail);
   const other = await login(reviewerEmail);
   expect((await call("POST", routes.pushDevices, installation)).status).toBe(401);
   expect((await call("POST", routes.pushDevices, installation, session)).status).toBe(403);
@@ -184,12 +186,7 @@ it("binds registration to the authenticated installation and selected workspace"
   expect(
     (await call("DELETE", `${routes.pushDevices}/other`, undefined, session, workspaceId)).status,
   ).toBe(403);
-  await owner.json(
-    "POST",
-    `/api/hosted/workspaces/${workspaceId}/members`,
-    { email: reviewerEmail, role: "reviewer" },
-    201,
-  );
+  await owner.addMember(workspaceId, reviewer, { email: reviewerEmail, role: "reviewer" });
   await register(other);
   expect(tokens.listForUser(session.user.id)).toEqual([]);
   expect(tokens.listForUser(other.user.id)).toMatchObject([

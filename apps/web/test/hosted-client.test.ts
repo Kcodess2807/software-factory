@@ -108,12 +108,14 @@ describe("hosted control plane", () => {
     await client.selectWorkspace("scope/one");
     await client.members("scope/one");
     await client.invite("scope/one", invite);
+    await client.acceptInvitation("test-token-invite");
     expect(requests(calls)).toEqual([
       ["GET", "/api/hosted/workspaces", undefined],
       ["POST", "/api/hosted/workspaces", workspace],
       ["POST", "/api/hosted/workspaces/scope%2Fone/select", {}],
       ["GET", "/api/hosted/workspaces/scope%2Fone/members", undefined],
       ["POST", "/api/hosted/workspaces/scope%2Fone/members", invite],
+      ["POST", "/api/hosted/invitations/accept", { token: "test-token-invite" }],
     ]);
   });
 
