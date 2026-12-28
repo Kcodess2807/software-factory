@@ -59,6 +59,50 @@ describe("detectStack", () => {
     expect(stack.evidence).toContain("package-lock.json (npm)");
   });
 
+  it("type-checks through project references, which plain tsc ignores", () => {
+    const typecheck = (tsconfig: string) => {
+      const { commands, evidence } = detect({
+        "package.json": JSON.stringify({ devDependencies: { typescript: "~5.9.0" } }),
+        "tsconfig.json": tsconfig,
+      });
+      return [commands.typecheck, evidence.at(-1)];
+    };
+    const build = [
+      "npx tsc -b",
+      "tsconfig.json with project references and a typescript dependency, no typecheck script",
+    ];
+    const plain = [
+      "npx tsc --noEmit",
+      "tsconfig.json and a typescript dependency, no typecheck script",
+    ];
+    // As Vite's React + TypeScript template writes it.
+    expect(typecheck('{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }')).toEqual(
+      build,
+    );
+    // Comments, trailing commas, and strings that look like either.
+    expect(
+      typecheck(`\uFEFF{
+        // "references": [],
+        "$schema": "https://json.schemastore.org/tsconfig", /* a
+        block */
+        "include": ["src/**/*.ts", "odd,]"],
+        "references": [
+          { "path": "./app" }, // the app
+        ],
+      }`),
+    ).toEqual(build);
+
+    for (const tsconfig of [
+      '{ "compilerOptions": { "strict": true }, "include": ["src"] }',
+      '{ "references": [] }',
+      '{ // "references": [{ "path": "./app" }]\n }',
+      '{ "references": [{ "path": "./app" }',
+      "null",
+      "",
+    ])
+      expect(typecheck(tsconfig)).toEqual(plain);
+  });
+
   it("picks pnpm and yarn from their lockfiles", () => {
     const pkg = JSON.stringify({ scripts: { test: "mocha" } });
     const pnpm = detect({ "package.json": pkg, "pnpm-lock.yaml": "" });
