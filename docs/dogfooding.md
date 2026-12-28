@@ -39,7 +39,7 @@ Items marked **(owner)** need the owner's approval or the owner's account.
 
    **There is no token cap to configure.** `factory up` gives every run a fixed cap of 50,000,000 tokens.
 2. **(owner) `ANTHROPIC_API_KEY`** goes only in the environment of the shell that starts `factory up`. Read it at a hidden prompt (step 7), or start `factory up` through a password manager's run wrapper. Never write it into a file, `.env`, `.factory/` or a command line, where it would land in shell history. The model proxy holds it in memory; sandboxes never see it.
-3. **(owner, optional) A price table.** `factory up` already prices the standard Anthropic, OpenAI and Gemini models, so the dollar caps work without a file. Add one to override those prices or to name a model the built-in table does not know; the entries merge on top of it, entry by entry, and `--no-default-prices` drops the built-in table for an operator who wants prices only from their own file. Save this as `.factory-local/prices.json` (git ignores it), after you check the numbers against Anthropic's pricing page. They are list prices in USD per million tokens, from November 2026:
+3. **(owner, optional) A price table.** `factory up` already prices the standard Anthropic, OpenAI and Gemini models, so the dollar caps work without a file, and you can skip this step. Add a file to override those prices or to price a model the built-in table doesn't know: its entries win for every model they price, and the built-in table answers for the rest. `--no-default-prices` drops the built-in table when you want prices only from your own file. If you write one, save it as `.factory-local/prices.json` (git ignores it), after you check the numbers against Anthropic's pricing page, and add `--prices` to the command in step 7. These are list prices in USD per million tokens, from November 2026:
 
    ```json
    {
@@ -77,15 +77,15 @@ Items marked **(owner)** need the owner's approval or the owner's account.
 
    ```sh
    read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
-   bun packages/cli/src/bin.ts up --agents --owner <your GitHub login> --prices .factory-local/prices.json
+   bun packages/cli/src/bin.ts up --agents --owner <your GitHub login>
    ```
 
-   - **Prices are built in.** The common Anthropic, OpenAI and Gemini models come with a price table, so `max_cost_usd` is enforced without any file. The `--prices` file from step 3 is the override: its entries win, the rest of the table stays, and `--no-default-prices` drops the table when you want pricing to come only from your own file.
+   - **Prices are built in.** The common Anthropic, OpenAI and Gemini models come with a price table, so `max_cost_usd` is enforced without any file. If you created the price file in step 3, append `--prices .factory-local/prices.json` to the second line; without the file, leave it out, because `factory up` refuses to start when the file it names is missing.
    - **The key.** The first line waits for you to paste the key and press Enter. Nothing shows as you paste, and the key stays out of your shell history. It lasts until you close the terminal. A password manager's run wrapper, which puts the key in one process's environment, works too.
    - **A restart applies configuration to new runs only.** A run keeps the workflow, gates and limits it started with. Raising `max_cost_usd` and restarting doesn't help a run that is already over it.
 
    - **Why `--owner` matters.** It makes your label, your GitHub reviews and your web-app actions one person. Without it you can't approve your own plan: the plan approval goes to whoever labelled the issue.
-   - **Read the startup warnings.** There should be none about prices, a missing model key or a pool.
+   - **Read the startup warnings.** There should be none about a missing model key or a pool. Without the step 3 file, expect one about prices: the built-in `dev.issue-to-pr@1` names no model and has no `"*"` fallback price (step 3 explains). Any other price warning names a model no table prices.
 8. **(owner) Create the `factory` label** on the repository. No issue can start a run before it exists.
 9. **The first issue.** This is a suggestion: a small bug whose fix comes with a regression test. For example: a function in one package that returns the wrong value for an edge case, where the issue says what the right value is. The agent writes a test that fails before the fix and passes after it. That's what `fail_to_pass` checks, so the run can reach your review.
 

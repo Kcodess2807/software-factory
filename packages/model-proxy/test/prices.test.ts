@@ -417,45 +417,96 @@ describe("dollar budgets through the proxy", () => {
 
 describe("built-in default price table", () => {
   it("prices the common Anthropic, OpenAI and Gemini models with their cache rates", () => {
-    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-sonnet-5-5")).toMatchObject({
+    // Cache writes carry the longest TTL's rate (Anthropic 1h, 2x input): usage has no TTL.
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-sonnet-5-5")).toEqual({
       inputPerMTok: 2,
       outputPerMTok: 10,
       cacheReadPerMTok: 0.1,
-      cacheWritePerMTok: 2.5,
+      cacheWritePerMTok: 4,
     });
-    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-opus-5-5")).toMatchObject({
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-sonnet-5")).toMatchObject({
+      cacheReadPerMTok: 0.2,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-opus-5-5")).toEqual({
       inputPerMTok: 4,
       outputPerMTok: 20,
       cacheReadPerMTok: 0.2,
-      cacheWritePerMTok: 5,
+      cacheWritePerMTok: 8,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-opus-4-5-20251101")).toMatchObject({
+      inputPerMTok: 5,
+      outputPerMTok: 25,
+    });
+    // Opus 4 and 4.1 kept their higher list price.
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-opus-4-1-20250805")).toMatchObject({
+      inputPerMTok: 15,
+      outputPerMTok: 75,
     });
     // A cache read costs a fraction of the input rate, so a priced run is not charged the input
     // rate for every cached token it reuses.
-    const haiku = priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-haiku-5-5");
-    expect(haiku).toMatchObject({ inputPerMTok: 0.1, outputPerMTok: 0.5, cacheReadPerMTok: 0.01 });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-haiku-5-5")).toEqual({
+      inputPerMTok: 0.1,
+      outputPerMTok: 0.5,
+      cacheReadPerMTok: 0.01,
+      cacheWritePerMTok: 0.2,
+    });
     expect(priceFor(DEFAULT_PRICE_TABLE, "openai/gpt-6.2-sol")).toMatchObject({
       inputPerMTok: 2,
       outputPerMTok: 10,
+      cacheReadPerMTok: 0.1,
     });
-    expect(priceFor(DEFAULT_PRICE_TABLE, "gemini/gemini-3-pro")).toMatchObject({
+    // The codex harness default has no list price of its own; it is charged GPT-6.2 Astra's.
+    expect(priceFor(DEFAULT_PRICE_TABLE, "openai/gpt-6.2")).toMatchObject({
+      inputPerMTok: 8,
+      outputPerMTok: 40,
+      cacheReadPerMTok: 0.4,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "openai/gpt-6.2-cyber")).toMatchObject({
+      inputPerMTok: 40,
+      outputPerMTok: 200,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "gemini/gemini-3.1-pro-preview")).toEqual({
       inputPerMTok: 2,
       outputPerMTok: 12,
+      cacheReadPerMTok: 0.2,
     });
-    expect(priceFor(DEFAULT_PRICE_TABLE, "gemini/gemini-3-flash")).toMatchObject({
+    expect(priceFor(DEFAULT_PRICE_TABLE, "gemini/gemini-3-flash-preview")).toEqual({
       inputPerMTok: 0.5,
       outputPerMTok: 3,
+      cacheReadPerMTok: 0.05,
     });
   });
 
-  it("leaves a model outside those families unpriced, and lets an entry override the table", () => {
+  it("charges cached Gemini and Anthropic tokens at their cache rates", () => {
+    const flash = priceFor(DEFAULT_PRICE_TABLE, "gemini/gemini-3-flash-preview");
+    const sonnet = priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-sonnet-5-5");
+    if (!flash || !sonnet) throw new Error("expected built-in prices");
+    const million = 1_000_000;
+    expect(
+      usageCostUsd(flash, {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheTokens: million,
+        cacheReadTokens: million,
+      }),
+    ).toBeCloseTo(0.05, 10);
+    expect(
+      usageCostUsd(sonnet, {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheTokens: 2 * million,
+        cacheReadTokens: million,
+        cacheWriteTokens: million,
+      }),
+    ).toBeCloseTo(0.1 + 4, 10);
+  });
+
+  it("names no exact model, so it adds no model to the judge catalog", () => {
+    expect(Object.keys(DEFAULT_PRICE_TABLE).filter((key) => !key.endsWith("*"))).toEqual([]);
+  });
+
+  it("leaves a model outside those families unpriced", () => {
     expect(priceFor(DEFAULT_PRICE_TABLE, "acme/mystery-1")).toBeUndefined();
-    const overridden = {
-      ...DEFAULT_PRICE_TABLE,
-      "anthropic/claude-sonnet-5*": { inputPerMTok: 1, outputPerMTok: 5 },
-    };
-    expect(priceFor(overridden, "anthropic/claude-sonnet-5-5")).toMatchObject({
-      inputPerMTok: 1,
-      outputPerMTok: 5,
-    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "gemini/gemini-3-pro-image")).toBeUndefined();
   });
 });

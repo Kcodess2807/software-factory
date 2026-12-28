@@ -352,48 +352,58 @@ export type UnpricedModelsReport = {
 };
 
 /**
- * The price table `factory up` hands to the model proxy and the cost estimator: the built-in
- * table, then the runtime's own entries, then the `--prices <file>` ones, each layer winning over
- * the one before it key by key. Passing no built-in table (from `--no-default-prices`) leaves only
- * the layers supplied.
+ * The price table `factory up` hands to the model proxy and the cost estimator. The operator's
+ * prices (the `--prices <file>` table, else the runtime's own) win for every model they price;
+ * the built-in table answers only for the models they don't. Passing no built-in table (from
+ * `--no-default-prices`) leaves the operator's prices alone.
+ *
+ * The result is one table, because every consumer (proxy, estimator, judge) reads one, and it
+ * answers each model as a lookup of the operator's prices first and the built-in ones second
+ * would: a built-in key an operator wildcard covers whole is dropped, and a built-in wildcard a
+ * bare operator key overlaps only in part keeps the rest of its models while the operator key is
+ * repeated under the built-in key's vendor, where `priceFor` reaches it first.
  */
 export function resolvePriceTable(
   builtIn: PriceInput | undefined,
   runtime: PriceInput | undefined,
   file: PriceTable | undefined,
 ): PriceInput | undefined {
-  let prices: PriceInput | undefined = runtime ? { ...(builtIn ?? {}), ...runtime } : builtIn;
-  if (file) prices = { ...(prices ?? {}), ...file };
-  if (!prices || !builtIn) return prices;
-  // An operator's key wins over every built-in key that covers the same models, whichever shape
-  // it takes: `claude-sonnet-*`, `anthropic/claude-sonnet-*` and `anthropic/claude-sonnet-5*` all
-  // price Sonnet, and the longest built-in wildcard would otherwise answer first.
-  const merged: Record<string, ModelPrice | Price> = { ...prices };
-  for (const key of [...Object.keys(runtime ?? {}), ...Object.keys(file ?? {})]) {
-    for (const builtInKey of Object.keys(builtIn)) {
-      if (builtInKey === key) continue;
-      if (patternCovers(key, builtInKey)) delete merged[builtInKey];
+  const operator = file ?? runtime;
+  if (!builtIn || !operator) return operator ?? builtIn;
+  const kept: Record<string, ModelPrice | Price> = {};
+  const repeated: Record<string, ModelPrice | Price> = {};
+  for (const [builtInKey, builtInPrice] of Object.entries(builtIn)) {
+    const b = priceKey(builtInKey);
+    if (Object.keys(operator).some((k) => coversAll(priceKey(k), b))) continue;
+    kept[builtInKey] = builtInPrice;
+    if (b.vendor === undefined) continue;
+    for (const [key, price] of Object.entries(operator)) {
+      const o = priceKey(key);
+      // A bare operator key ranks below a vendor-qualified built-in one in `priceFor`.
+      const overlaps = b.wildcard ? o.name.startsWith(b.name) : !o.wildcard && o.name === b.name;
+      if (o.vendor === undefined && overlaps) repeated[`${b.vendor}/${key}`] = price;
     }
   }
-  return merged;
+  return { ...kept, ...repeated, ...operator };
 }
 
-/** The vendor and model prefix a price key covers: `anthropic/claude-sonnet-*` -> sonnet prefix. */
-function patternPrefix(key: string): { vendor?: string; model: string } {
-  const star = key.endsWith("*") ? key.slice(0, -1) : key;
-  const slash = star.indexOf("/");
+/** A price key's parts: `anthropic/claude-sonnet-*` is vendor anthropic, wildcard `claude-sonnet-`. */
+type PriceKey = { readonly vendor?: string; readonly name: string; readonly wildcard: boolean };
+
+function priceKey(key: string): PriceKey {
+  const wildcard = key.endsWith("*");
+  const body = wildcard ? key.slice(0, -1) : key;
+  const slash = body.indexOf("/");
   return slash < 0
-    ? { model: star }
-    : { vendor: star.slice(0, slash), model: star.slice(slash + 1) };
+    ? { name: body, wildcard }
+    : { vendor: body.slice(0, slash), name: body.slice(slash + 1), wildcard };
 }
 
-/** Whether two price keys can answer for the same model, one prefix covering the other. */
-function patternCovers(a: string, b: string): boolean {
-  const left = patternPrefix(a);
-  const right = patternPrefix(b);
-  if (left.vendor !== undefined && right.vendor !== undefined && left.vendor !== right.vendor)
-    return false;
-  return left.model.startsWith(right.model) || right.model.startsWith(left.model);
+/** Whether operator key `o` prices every model built-in key `b` prices (`*` prices them all). */
+function coversAll(o: PriceKey, b: PriceKey): boolean {
+  return (
+    (o.vendor === undefined || o.vendor === b.vendor) && o.wildcard && b.name.startsWith(o.name)
+  );
 }
 
 /** Loads and validates a `--prices <file>` JSON price table relative to `cwd`. */

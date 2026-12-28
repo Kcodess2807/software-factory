@@ -488,8 +488,8 @@ up options:
   --max-agents <n>   Maximum concurrent agent runs across pools (default 2).
   --prices <file>    JSON price table mapping model ids or vendor/prefix* to USD per million
                      tokens (enables max_cost_usd caps in the model proxy and list-price
-                     estimates). Merges on top of the built-in table, entry by entry. Without a
-                     price for a model, runs keep the token cap.
+                     estimates). Its entries win over the built-in table for every model they
+                     price. Without a price for a model, runs keep the token cap.
   --no-default-prices
                      Ignore the built-in price table, so only --prices entries price models.
   --owner <login>    Your GitHub login, so your labels, reviews and web-app actions are one person.

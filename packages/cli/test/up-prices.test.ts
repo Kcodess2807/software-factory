@@ -2,7 +2,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { costEstimator } from "@agentrail/budgets";
-import { DEFAULT_PRICE_TABLE, normalizePriceTable, priceFor } from "@agentrail/model-proxy";
+import {
+  DEFAULT_PRICE_TABLE,
+  normalizePriceTable,
+  type Provider,
+  priceFor,
+} from "@agentrail/model-proxy";
 import type { CompiledFactory, CompiledWorkflow } from "@agentrail/workflow";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseUpArgs, UP_USAGE, UP_USAGE_LINE } from "../src/up-args.ts";
@@ -437,35 +442,84 @@ describe("the built-in price table with --prices as overrides", () => {
     expect(warnings).toEqual([]);
   });
 
-  it("lets a --prices entry override the built-in one and keeps the rest of the table", () => {
-    const file = normalizePriceTable({
-      "anthropic/claude-sonnet-*": { inputPerMTok: 1, outputPerMTok: 5 },
-    });
-    const prices = resolvePriceTable(DEFAULT_PRICE_TABLE, undefined, file);
+  /** The price `factory up` charges `model` when `file` is the `--prices` table. */
+  const charged = (file: Record<string, { inputPerMTok: number; outputPerMTok: number }>) => {
+    const prices = resolvePriceTable(DEFAULT_PRICE_TABLE, undefined, normalizePriceTable(file));
+    return (model: string, provider?: Provider) => priceFor(prices ?? {}, model, provider);
+  };
+  const MINE = { inputPerMTok: 10, outputPerMTok: 50 };
+  const STRAY = { inputPerMTok: 1, outputPerMTok: 5 };
 
-    expect(priceFor(prices ?? {}, "anthropic/claude-sonnet-5-5")).toMatchObject({
-      inputPerMTok: 1,
-      outputPerMTok: 5,
-    });
-    expect(priceFor(prices ?? {}, "openai/gpt-6.2-sol")).toMatchObject({
+  it("lets a file entry win for every model it prices, whatever shape its key takes", () => {
+    for (const key of [
+      "anthropic/claude-sonnet-*",
+      "anthropic/claude-sonnet-5*",
+      "claude-sonnet-*",
+      "claude-sonnet-5*",
+      "anthropic/*",
+      "*",
+    ]) {
+      const price = charged({ [key]: MINE });
+      expect(price("anthropic/claude-sonnet-5-5"), key).toMatchObject(MINE);
+      expect(price("claude-sonnet-5-5", "anthropic"), key).toMatchObject(MINE);
+    }
+    // The rest of the built-in table still answers for what the file doesn't price.
+    expect(charged({ "claude-sonnet-*": MINE })("openai/gpt-6.2-sol")).toMatchObject({
       inputPerMTok: 2,
       outputPerMTok: 10,
     });
   });
 
-  it("lets a bare file key override the vendor-scoped built-in entry it names", () => {
-    const file = normalizePriceTable({ "claude-sonnet-5*": { inputPerMTok: 1, outputPerMTok: 5 } });
-    const prices = resolvePriceTable(DEFAULT_PRICE_TABLE, undefined, file);
+  it("keeps an explicit file entry beside a broader one, in either order", () => {
+    for (const file of [
+      { "*": STRAY, "openai/gpt-6.2-sol": MINE },
+      { "openai/gpt-6.2-sol": MINE, "*": STRAY },
+      { "openai/*": STRAY, "openai/gpt-6.2-sol": MINE },
+    ]) {
+      const price = charged(file);
+      expect(price("openai/gpt-6.2-sol"), JSON.stringify(file)).toMatchObject(MINE);
+      expect(price("openai/gpt-6.1-terra"), JSON.stringify(file)).toMatchObject(STRAY);
+    }
+  });
 
-    expect(priceFor(prices ?? {}, "anthropic/claude-sonnet-5-5")).toMatchObject({
-      inputPerMTok: 1,
-      outputPerMTok: 5,
-    });
-    // The rest of the built-in table is still there.
-    expect(priceFor(prices ?? {}, "anthropic/claude-opus-5-5")).toMatchObject({
-      inputPerMTok: 4,
-      outputPerMTok: 20,
-    });
+  it("keeps the built-in price for models a narrower file entry does not name", () => {
+    for (const key of [
+      "anthropic/claude-sonnet-5-5",
+      "claude-sonnet-5-5",
+      "claude-sonnet-5-5*",
+      "anthropic/claude-sonnet-5-5*",
+    ]) {
+      const price = charged({ [key]: MINE });
+      expect(price("anthropic/claude-sonnet-5-5"), key).toMatchObject(MINE);
+      expect(price("anthropic/claude-sonnet-5-6"), key).toMatchObject({
+        inputPerMTok: 2,
+        outputPerMTok: 10,
+      });
+      expect(price("anthropic/claude-sonnet-5"), key).toMatchObject({ cacheReadPerMTok: 0.2 });
+    }
+  });
+
+  it("lets a bare file key override the vendor-scoped built-in entry that prices it", () => {
+    const price = charged({ "claude-opus-5": MINE });
+    expect(price("anthropic/claude-opus-5")).toMatchObject(MINE);
+    expect(price("anthropic/claude-opus-5-5")).toMatchObject({ inputPerMTok: 4 });
+
+    const exact = resolvePriceTable({ "acme/model-1": STRAY }, undefined, { "model-1": MINE });
+    expect(priceFor(exact ?? {}, "acme/model-1")).toMatchObject(MINE);
+  });
+
+  it("does not let another vendor's file entry displace a built-in price", () => {
+    const price = charged({ "openai/claude-sonnet-*": MINE });
+    expect(price("anthropic/claude-sonnet-5-5")).toMatchObject({ inputPerMTok: 2 });
+  });
+
+  it("uses the --prices file instead of the runtime's prices, as without the built-in table", () => {
+    const runtime = { "anthropic/claude-sonnet-5-5": MINE };
+    const file = normalizePriceTable({ "anthropic/claude-opus-5-5": STRAY });
+    const prices = resolvePriceTable(DEFAULT_PRICE_TABLE, runtime, file) ?? {};
+    expect(priceFor(prices, "anthropic/claude-opus-5-5")).toMatchObject(STRAY);
+    expect(priceFor(prices, "anthropic/claude-sonnet-5-5")).toMatchObject({ inputPerMTok: 2 });
+    expect(resolvePriceTable(undefined, runtime, file)).toBe(file);
   });
 
   it("warns about a model only the built-in table priced once --no-default-prices drops it", () => {

@@ -48,15 +48,18 @@ async function owner(socketPath: string, method: "GET" | "PUT", path: string, bo
   return { status: r.value.status, json: JSON.parse(new TextDecoder().decode(r.value.body)) };
 }
 
-async function submit(started: UpStarted, id: string, requester: string) {
-  const r = await started.agents?.coordinator.submitWorkItem({
+const workItem = (id: string, requester: string) =>
+  ({
     title: `Work ${id}`,
     source: { type: "factory.web", deliveryId: id },
     dedupeKey: `manual:${id}`,
     requester: { kind: "user", id: requester },
     repo: SLUG,
     workflow: "acme.triage",
-  } as never);
+  }) as never;
+
+async function submit(started: UpStarted, id: string, requester: string) {
+  const r = await started.agents?.coordinator.submitWorkItem(workItem(id, requester));
   if (!r?.ok) throw new Error(JSON.stringify(r));
   return r.value.runId;
 }
@@ -109,15 +112,22 @@ describe("team policy and budgets in a team's factory up", () => {
     expect(budgets.status).toBe(200);
     const windows = (budgets.json as BudgetsResponse).windows;
     const reserved = ofRun(events, runId, "budget.reserved")[0]?.payload as
-      | { usd?: number }
+      | { usd?: number; basis?: string }
       | undefined;
+    // The run reserved its estimate from the built-in price table, not the whole $5 cap.
+    const estimate = await started.agents?.coordinator.estimate(
+      workItem("p2-48-team-1", "tester.owner"),
+    );
+    if (!estimate?.ok) throw new Error(JSON.stringify(estimate));
+    const expected = estimate.value.usd.expected;
+    expect(expected).toBeGreaterThan(0);
+    expect(expected).toBeLessThan(5);
+    expect(reserved).toMatchObject({ basis: "estimate" });
+    expect(reserved?.usd).toBeCloseTo(expected, 9);
+    // The window shows exactly what the run reserved.
     const daily = windows.find((w) => w.scope.kind === "team" && w.window === "daily");
     expect(daily).toMatchObject({ limitUsd: 100, holders: 1 });
-    // The window shows the amount the run actually reserved: its estimate from the built-in
-    // price table, not the whole $5 cap.
-    expect(daily?.reservedUsd).toBeCloseTo(reserved?.usd ?? -1, 6);
-    expect(daily?.reservedUsd).toBeGreaterThan(0);
-    expect(daily?.reservedUsd).toBeLessThan(5);
+    expect(daily?.reservedUsd).toBeCloseTo(reserved?.usd ?? -1, 9);
   }, 90_000);
 });
 

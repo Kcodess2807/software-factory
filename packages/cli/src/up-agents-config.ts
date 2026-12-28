@@ -215,7 +215,7 @@ export async function loadAgentsConfig(
   if (domains.refusal) fail(domains.refusal);
 
   // Prices: the built-in table lets the model proxy enforce each run's dollar cap out of the box,
-  // and `--prices <file>` merges on top as overrides, entry by entry. `--no-default-prices` drops
+  // and `--prices <file>` overrides it for every model the file prices. `--no-default-prices` drops
   // the table for an operator who prices models only in their own file. Without a price a model
   // keeps only the token cap, and the warning says which workflows that affects.
   let filePrices: PriceTable | undefined;
