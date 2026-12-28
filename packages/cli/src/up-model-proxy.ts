@@ -359,9 +359,10 @@ export type UnpricedModelsReport = {
  *
  * The result is one table, because every consumer (proxy, estimator, judge) reads one, and it
  * answers each model as a lookup of the operator's prices first and the built-in ones second
- * would: a built-in key an operator wildcard covers whole is dropped, and a built-in wildcard a
- * bare operator key overlaps only in part keeps the rest of its models while the operator key is
- * repeated under the built-in key's vendor, where `priceFor` reaches it first.
+ * would. A built-in key an operator key covers whole is dropped. A bare operator wildcard ranks
+ * below a vendor-qualified built-in wildcard in `priceFor`, so where it only narrows one
+ * (`claude-sonnet-5-5*` inside `anthropic/claude-sonnet-5*`) it is repeated under that vendor,
+ * unless an operator wildcard for that vendor already answers its models first.
  */
 export function resolvePriceTable(
   builtIn: PriceInput | undefined,
@@ -370,18 +371,21 @@ export function resolvePriceTable(
 ): PriceInput | undefined {
   const operator = file ?? runtime;
   if (!builtIn || !operator) return operator ?? builtIn;
+  const keys = Object.keys(operator).map((key) => ({ key, ...priceKey(key) }));
   const kept: Record<string, ModelPrice | Price> = {};
   const repeated: Record<string, ModelPrice | Price> = {};
   for (const [builtInKey, builtInPrice] of Object.entries(builtIn)) {
     const b = priceKey(builtInKey);
-    if (Object.keys(operator).some((k) => coversAll(priceKey(k), b))) continue;
+    if (keys.some((o) => coversAll(o, b))) continue;
     kept[builtInKey] = builtInPrice;
-    if (b.vendor === undefined) continue;
-    for (const [key, price] of Object.entries(operator)) {
-      const o = priceKey(key);
-      // A bare operator key ranks below a vendor-qualified built-in one in `priceFor`.
-      const overlaps = b.wildcard ? o.name.startsWith(b.name) : !o.wildcard && o.name === b.name;
-      if (o.vendor === undefined && overlaps) repeated[`${b.vendor}/${key}`] = price;
+    if (b.vendor === undefined || !b.wildcard) continue;
+    for (const o of keys) {
+      if (o.vendor !== undefined || !o.wildcard || !o.name.startsWith(b.name)) continue;
+      const answered = keys.some(
+        (q) => q.vendor === b.vendor && q.wildcard && o.name.startsWith(q.name),
+      );
+      const price = operator[o.key];
+      if (!answered && price) repeated[`${b.vendor}/${o.key}`] = price;
     }
   }
   return { ...kept, ...repeated, ...operator };
@@ -401,9 +405,8 @@ function priceKey(key: string): PriceKey {
 
 /** Whether operator key `o` prices every model built-in key `b` prices (`*` prices them all). */
 function coversAll(o: PriceKey, b: PriceKey): boolean {
-  return (
-    (o.vendor === undefined || o.vendor === b.vendor) && o.wildcard && b.name.startsWith(o.name)
-  );
+  if (o.vendor !== undefined && o.vendor !== b.vendor) return false;
+  return o.wildcard ? b.name.startsWith(o.name) : !b.wildcard && o.name === b.name;
 }
 
 /** Loads and validates a `--prices <file>` JSON price table relative to `cwd`. */

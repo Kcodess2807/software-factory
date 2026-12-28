@@ -508,6 +508,27 @@ describe("the built-in price table with --prices as overrides", () => {
     expect(priceFor(exact ?? {}, "acme/model-1")).toMatchObject(MINE);
   });
 
+  it("keeps the file's own precedence between its qualified and bare keys", () => {
+    const price = charged({
+      "anthropic/claude-opus-4-5*": MINE,
+      "claude-opus-4-5-20251101*": STRAY,
+    });
+    expect(price("anthropic/claude-opus-4-5-20251101")).toMatchObject(MINE);
+    expect(price("claude-opus-4-5-20251101", "anthropic")).toMatchObject(MINE);
+    // Where the file's bare key is the only one that answers, it still beats the built-in table.
+    expect(price("openai/claude-opus-4-5-20251101")).toMatchObject(STRAY);
+    expect(
+      charged({ "claude-opus-4-5-20251101*": STRAY })("anthropic/claude-opus-4-5-20251101"),
+    ).toMatchObject(STRAY);
+  });
+
+  it("adds no exact model id the file doesn't name, so the judge catalog stays the file's", () => {
+    const file = normalizePriceTable({ "claude-sonnet-5-5": MINE, "claude-opus-5-5-x*": STRAY });
+    const prices = resolvePriceTable(DEFAULT_PRICE_TABLE, undefined, file) ?? {};
+    const exact = Object.keys(prices).filter((key) => !key.endsWith("*"));
+    expect(exact).toEqual(["claude-sonnet-5-5"]);
+  });
+
   it("does not let another vendor's file entry displace a built-in price", () => {
     const price = charged({ "openai/claude-sonnet-*": MINE });
     expect(price("anthropic/claude-sonnet-5-5")).toMatchObject({ inputPerMTok: 2 });

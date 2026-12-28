@@ -39,13 +39,13 @@ Items marked **(owner)** need the owner's approval or the owner's account.
 
    **There is no token cap to configure.** `factory up` gives every run a fixed cap of 50,000,000 tokens.
 2. **(owner) `ANTHROPIC_API_KEY`** goes only in the environment of the shell that starts `factory up`. Read it at a hidden prompt (step 7), or start `factory up` through a password manager's run wrapper. Never write it into a file, `.env`, `.factory/` or a command line, where it would land in shell history. The model proxy holds it in memory; sandboxes never see it.
-3. **(owner, optional) A price table.** `factory up` already prices the standard Anthropic, OpenAI and Gemini models, so the dollar caps work without a file, and you can skip this step. Add a file to override those prices or to price a model the built-in table doesn't know: its entries win for every model they price, and the built-in table answers for the rest. `--no-default-prices` drops the built-in table when you want prices only from your own file. If you write one, save it as `.factory-local/prices.json` (git ignores it), after you check the numbers against Anthropic's pricing page, and add `--prices` to the command in step 7. These are list prices in USD per million tokens, from November 2026:
+3. **(owner, optional) A price table.** `factory up` already prices the standard Anthropic, OpenAI and Gemini models, so the dollar caps work without a file, and you can skip this step. Add a file to override those prices or to price a model the built-in table doesn't know: its entries win for every model they price, and the built-in table answers for the rest. `--no-default-prices` drops the built-in table when you want prices only from your own file. If you write one, save it as `.factory-local/prices.json` (git ignores it), after you check the numbers against Anthropic's pricing page, and add `--prices` to the command in step 7. These are list prices in USD per million tokens, from December 2026. The cache-write rate is the 1-hour one (2x input), as in the built-in table: the proxy can't tell a 5-minute write from a 1-hour one, and a lower rate would undercount writes against `max_cost_usd`:
 
    ```json
    {
-     "anthropic/claude-opus-5-5": { "inputPerMTok": 4, "outputPerMTok": 20, "cacheReadPerMTok": 0.2, "cacheWritePerMTok": 5 },
-     "anthropic/claude-sonnet-5-5": { "inputPerMTok": 2, "outputPerMTok": 10, "cacheReadPerMTok": 0.1, "cacheWritePerMTok": 2.5 },
-     "*": { "inputPerMTok": 4, "outputPerMTok": 20, "cacheReadPerMTok": 0.2, "cacheWritePerMTok": 5 }
+     "anthropic/claude-opus-5-5": { "inputPerMTok": 4, "outputPerMTok": 20, "cacheReadPerMTok": 0.2, "cacheWritePerMTok": 8 },
+     "anthropic/claude-sonnet-5-5": { "inputPerMTok": 2, "outputPerMTok": 10, "cacheReadPerMTok": 0.1, "cacheWritePerMTok": 4 },
+     "*": { "inputPerMTok": 4, "outputPerMTok": 20, "cacheReadPerMTok": 0.2, "cacheWritePerMTok": 8 }
    }
    ```
 
