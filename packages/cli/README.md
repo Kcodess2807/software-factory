@@ -12,6 +12,10 @@ runner, agents and editor support, reports each file, then validates and compile
 result. Review the runner image and its installed dependencies before running gates or
 agents in a sandbox.
 
+A TypeScript repository without a typecheck script gets `tsc --noEmit`, or `tsc -b` when its
+root `tsconfig.json` lists project references, which plain `tsc` ignores. `tsc -b` can write
+build output, but only into the gate's own checkout.
+
 By default it sets up the agent workflow, Milestone 1b's path from a labelled issue to a
 merged pull request:
 
