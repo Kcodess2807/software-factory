@@ -82,6 +82,16 @@ export function runnerStatus(r: RunnerRecord): LocalRunnerView["status"] {
   if (r.lastSeenAt === undefined) return "pending";
   return Date.now() - Date.parse(r.lastSeenAt) <= 45_000 ? "online" : "offline";
 }
+export interface Invitation {
+  id: string;
+  email: string;
+  name: string;
+  role: Role;
+  invitedAt: string;
+  /** SHA-256 of the single-use `sfi_` link token. Invitations made before links existed have none. */
+  tokenHash?: string;
+  expiresAt?: string;
+}
 export interface Workspace {
   appReviewDemo?: true;
   runners?: RunnerRecord[];
@@ -92,7 +102,7 @@ export interface Workspace {
   slug: string;
   createdAt: string;
   members: { userId: string; role: Role; joinedAt: string }[];
-  invitations?: { id: string; email: string; name: string; role: Role; invitedAt: string }[];
+  invitations?: Invitation[];
   keys: ModelKey[];
   repos: Repo[];
 }

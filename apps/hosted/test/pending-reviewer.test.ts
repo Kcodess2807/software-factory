@@ -11,10 +11,11 @@ const invite = { email, role: "reviewer" };
 async function setup(f: Fixture) {
   const owner = f.client();
   await owner.register();
-  const root = "/api/hosted/workspaces/" + (await owner.workspace()).id;
+  const { id } = await owner.workspace();
+  const root = "/api/hosted/workspaces/" + id;
   await owner.json("PUT", root + "/model-keys", model);
   await owner.json("POST", root + "/repos", repo, 201);
-  return { owner, root, members: root + "/members" };
+  return { owner, id, root, members: root + "/members" };
 }
 
 async function submit(owner: Client) {
@@ -34,10 +35,10 @@ async function submit(owner: Client) {
   throw Error("Run did not reach review");
 }
 
-it("waits for an independent registered reviewer and replaces the unassigned approval on linking", async () => {
+it("waits for an independent registered reviewer and replaces the unassigned approval on accepting", async () => {
   const f = await fixture();
   try {
-    const { owner, root, members } = await setup(f);
+    const { owner, id, root, members } = await setup(f);
     const pending = await owner.json<{ member: { userId: string; pending: boolean } }>(
       "POST",
       members,
@@ -45,7 +46,6 @@ it("waits for an independent registered reviewer and replaces the unassigned app
       201,
     );
     expect(pending.member.pending).toBe(true);
-    await owner.json("POST", members, invite, 409);
     const { path, approval } = await submit(owner);
     expect(approval.quorum[0]?.eligible).toEqual([]);
     expect(approval.viewer).toMatchObject({ canDecide: false, refusal: "separation_of_duties" });
@@ -59,13 +59,7 @@ it("waits for an independent registered reviewer and replaces the unassigned app
     const reviewer = f.client();
     await reviewer.register(email);
     await reviewer.json("POST", root + "/select", {}, 404);
-    const { member } = await owner.json<{ member: { userId: string } }>(
-      "POST",
-      members,
-      invite,
-      201,
-    );
-    expect(member.userId).not.toBe(pending.member.userId);
+    await owner.addMember(id, reviewer, invite);
     const list = await owner.json<{ members: unknown[] }>("GET", members);
     expect(list.members).toHaveLength(2);
     expect(JSON.stringify(list)).not.toContain(pending.member.userId);
@@ -91,21 +85,17 @@ it("waits for an independent registered reviewer and replaces the unassigned app
 it("keeps an existing reviewer’s open approval pinned when a pending teammate joins", async () => {
   const f = await fixture();
   try {
-    const { owner, members } = await setup(f);
+    const { owner, id, members } = await setup(f);
     const peer = f.client();
     const peerEmail = "active@example.test";
-    await peer.register(peerEmail);
-    const { member } = await owner.json<{ member: { userId: string } }>(
-      "POST",
-      members,
-      { email: peerEmail, role: "reviewer" },
-      201,
-    );
+    const { user } = await peer.register(peerEmail);
+    await owner.addMember(id, peer, { email: peerEmail, role: "reviewer" });
     await owner.json("POST", members, invite, 201);
     const { path, approval } = await submit(owner);
-    expect(approval.quorum[0]?.eligible.map((p) => p.id)).toEqual([member.userId]);
-    await f.client().register(email);
-    await owner.json("POST", members, invite, 201);
+    expect(approval.quorum[0]?.eligible.map((p) => p.id)).toEqual([user.id]);
+    const teammate = f.client();
+    await teammate.register(email);
+    await owner.addMember(id, teammate, invite);
     const detail = await owner.json<RunDetailResponse>("GET", path);
     expect(detail.approvals).toHaveLength(1);
     expect(detail.approvals?.[0]?.approvalId).toBe(approval.approvalId);
@@ -118,16 +108,12 @@ it("recovers an older catalog's placeholder and orphaned approval on a cold star
   const f = await fixture();
   let restarted: Fixture | undefined;
   try {
-    const { owner, root, members } = await setup(f);
-    await f.client().register(email);
-    const { member } = await owner.json<{ member: { userId: string } }>(
-      "POST",
-      members,
-      invite,
-      201,
-    );
+    const { owner, id, root, members } = await setup(f);
+    const linked = f.client();
+    const { user } = await linked.register(email);
+    await owner.addMember(id, linked, invite);
     const { path, approval } = await submit(owner);
-    expect(approval.quorum[0]?.eligible.map((p) => p.id)).toEqual([member.userId]);
+    expect(approval.quorum[0]?.eligible.map((p) => p.id)).toEqual([user.id]);
     await f.stop();
 
     // Recreate the pre-migration catalog shape with the real review pointing
@@ -136,7 +122,7 @@ it("recovers an older catalog's placeholder and orphaned approval on a cold star
     try {
       await storage.catalog.transaction(async (tx) => {
         const state: Catalog = JSON.parse((await tx.get("checkpoint", "hosted-catalog"))!);
-        const placeholder = state.users.find((u) => u.id === member.userId)!;
+        const placeholder = state.users.find((u) => u.id === user.id)!;
         delete placeholder.passwordHash;
         await tx.put("checkpoint", "hosted-catalog", JSON.stringify(state));
       });
@@ -156,7 +142,7 @@ it("recovers an older catalog's placeholder and orphaned approval on a cold star
       members: [{ role: "owner" }, { email, pending: true, role: "reviewer" }],
     });
     await reviewer.register(email);
-    await admin.json("POST", members, invite, 201);
+    await admin.addMember(id, reviewer, invite);
     await reviewer.json("POST", root + "/select", {});
     const detail = await reviewer.json<RunDetailResponse>("GET", path);
     expect(detail.approvals).toHaveLength(2);

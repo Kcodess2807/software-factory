@@ -14,7 +14,7 @@ async function tenant(f: Fixture, email = "owner@example.test") {
   const root = `/api/hosted/workspaces/${id}`;
   await c.json("PUT", `${root}/model-keys`, model);
   await c.json("POST", `${root}/repos`, repo, 201);
-  return { c, root };
+  return { c, id, root };
 }
 const create = (c: Client, i: number) =>
   c.request("POST", workItems, { title: `Burst ${i}` }, { "idempotency-key": `burst-${i}` });
@@ -40,7 +40,7 @@ const answers = (what: string, response: Promise<Response>) =>
 it("throttles a burst of new work items before it starts runs", async () => {
   const f = await fixture({ executorMode: "simulated" });
   try {
-    const { c, root } = await tenant(f);
+    const { c, id, root } = await tenant(f);
     const responses = await burst(c, 10);
     expect(responses.map((r) => r.status).sort()).toEqual([
       ...Array(5).fill(202),
@@ -54,12 +54,7 @@ it("throttles a burst of new work items before it starts runs", async () => {
     // The workspace has five left for its other members, and other workspaces are unaffected.
     const member = f.client();
     await member.register("maintainer@example.test");
-    await c.json(
-      "POST",
-      `${root}/members`,
-      { email: "maintainer@example.test", role: "maintainer" },
-      201,
-    );
+    await c.addMember(id, member, { email: "maintainer@example.test", role: "maintainer" });
     await member.json("POST", `${root}/select`, {});
     expect((await create(member, 0)).status).toBe(202);
     expect((await create((await tenant(f, "other@example.test")).c, 0)).status).toBe(202);

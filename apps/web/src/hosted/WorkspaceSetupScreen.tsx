@@ -734,6 +734,7 @@ function Members() {
   const { client, workspace, executorMode } = useHostedWorkspace();
   const query = useWorkspaceQuery(client, workspace.id, readMembers);
   const action = useHostedAction();
+  const [invited, setInvited] = useState<{ email: string; url: string }>();
   const members = query.data;
   const canInvite = workspace.role === "owner" || workspace.role === "admin";
 
@@ -772,7 +773,7 @@ function Members() {
                 <span className="sf-muted">{member.email}</span>
                 {member.pending && (
                   <p className="sf-muted">
-                    After signup, verify their account and add this email again to grant access.
+                    Waiting for them to accept. Invite this email again to replace the link.
                   </p>
                 )}
               </li>
@@ -787,13 +788,14 @@ function Members() {
                 const form = e.currentTarget;
                 const data = new FormData(form);
                 void action.run(async () => {
-                  const { member } = await client.invite(workspace.id, {
+                  const { member, inviteUrl } = await client.invite(workspace.id, {
                     email: String(data.get("email")).trim(),
                     role: data.get("role") as WorkspaceRole,
                   });
                   query.setData(upsert(members, member, (row) => row.email));
+                  setInvited({ email: member.email, url: inviteUrl });
                   form.reset();
-                  toast.success(member.pending ? "Invitation pending signup" : "Member added");
+                  toast.success("Invitation link created");
                 });
               }}
             >
@@ -820,6 +822,20 @@ function Members() {
                 </Button>
               </div>
             </form>
+          )}
+          {invited && (
+            <div className="sf-hosted-runner-setup">
+              <TextField
+                label={`Invitation link for ${invited.email}`}
+                value={invited.url}
+                readOnly
+                copyable
+              />
+              <p className="sf-muted">
+                Send this link to {invited.email} yourself. It's shown once, works once and expires
+                in 7 days. They sign in or sign up with that address, then accept.
+              </p>
+            </div>
           )}
           <ErrorText message={action.error} />
         </>
