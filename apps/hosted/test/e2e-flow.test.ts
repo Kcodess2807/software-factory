@@ -16,7 +16,7 @@ for (const shared of [false, true]) {
       if (shared) {
         const email = "reviewer@example.test";
         await reviewer.register(email);
-        await c.json("POST", `${root}/members`, { email, role: "reviewer" }, 201);
+        await c.addMember(w.id, reviewer, { email, role: "reviewer" });
         await reviewer.json("POST", `${root}/select`, {});
       }
       const form = {

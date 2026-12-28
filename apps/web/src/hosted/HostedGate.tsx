@@ -7,7 +7,13 @@ import { FactoryProvider, NodeProvider } from "@/data/react";
 import type { SelectEnv } from "@/data/select";
 import { router } from "../router.tsx";
 import { desktopBridge } from "../workspace/desktop.ts";
-import { createHostedClient, type HostedSessionResponse, missingSetupSteps } from "./client.ts";
+import AcceptInviteScreen, { isInvitePath } from "./AcceptInviteScreen.tsx";
+import {
+  createHostedClient,
+  type HostedSessionResponse,
+  missingSetupSteps,
+  type WorkspaceSummary,
+} from "./client.ts";
 import { HostedContext, type ResourceCount, useHostedAction } from "./context.tsx";
 import { parseWebRunHandoff, resolveWebRunHandoff } from "./handoff.ts";
 import { landingVisible } from "./landing.ts";
@@ -38,10 +44,10 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
       current && current[kind] !== count ? { ...current, [kind]: count } : current,
     );
   }, []);
-  const selectWorkspace = async (id: string) => {
-    const { workspace: selected } = await client.selectWorkspace(id);
+  const openWorkspace = (selected: WorkspaceSummary) =>
     openApp(missingSetupSteps(selected).length === 0 ? "/" : "/setup");
-  };
+  const selectWorkspace = async (id: string) =>
+    openWorkspace((await client.selectWorkspace(id)).workspace);
   const signOut = async () => {
     await client.logout();
     const desktop = desktopBridge();
@@ -86,7 +92,7 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
               ({ startUrl }) => typeof startUrl === "string" && startUrl.length > 0,
             )}
             onSignedIn={() => {
-              // Keep the current URL across sign-in, including a runner approval query.
+              // Keep the current URL across sign-in, including an invitation's fragment.
               window.location.reload();
             }}
           />
@@ -97,6 +103,21 @@ export function HostedGate({ initial, env }: { initial: HostedSessionResponse; e
       <Suspense fallback={<HostedLoading />}>
         <HostedLanding onSignIn={() => setShowSignIn(true)} />
       </Suspense>
+    );
+  }
+  if (isInvitePath(window.location.pathname)) {
+    return (
+      <AcceptInviteScreen
+        client={client}
+        email={initial.user.email}
+        token={window.location.hash.slice(1)}
+        onAccepted={openWorkspace}
+        onSwitchAccount={async () => {
+          await client.logout();
+          // Reload in place: the invitation link must survive the sign-in.
+          window.location.reload();
+        }}
+      />
     );
   }
   if (isRunnerApprovalPath(window.location.pathname)) {

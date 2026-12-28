@@ -46,7 +46,7 @@ it("deduplicates concurrent submissions by requester and key and rejects conflic
     const other = f.client();
     const email = "maintainer@example.test";
     await other.register(email);
-    await owner.json("POST", `${root}/members`, { email, role: "maintainer" }, 201);
+    await owner.addMember(id, other, { email, role: "maintainer" });
     await other.json("POST", `${root}/select`, {});
     expect((await submit(other, "one")).runId).not.toBe(first.runId);
 

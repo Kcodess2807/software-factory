@@ -128,7 +128,7 @@ it("isolates workspaces and enforces member roles", async () => {
   await b.json("POST", `${root}/select`, {}, 404);
   b.jar.set("sf_hosted_workspace", a.jar.get("sf_hosted_workspace")!);
   await b.json("GET", "/api/v0/runs", undefined, 409);
-  await a.json("POST", `${root}/members`, { email: "viewer@example.test", role: "viewer" }, 201);
+  await a.addMember(w.id, b, { email: "viewer@example.test", role: "viewer" });
   await b.json("POST", `${root}/select`, {});
   expect((await b.json<{ members: unknown[] }>("GET", `${root}/members`)).members.length).toBe(2);
   await b.json("PUT", `${root}/model-keys`, {}, 403);
@@ -139,7 +139,7 @@ it("isolates workspaces and enforces member roles", async () => {
   const candidate = f.client();
   await candidate.register("invited@example.test");
   await candidate.json("POST", `${root}/select`, {}, 404);
-  await a.json("POST", `${root}/members`, { email: "invited@example.test", role: "reviewer" }, 201);
+  await a.addMember(w.id, candidate, { email: "invited@example.test", role: "reviewer" });
   expect(
     (await candidate.json<{ workspace: { role: string } }>("POST", `${root}/select`, {})).workspace
       .role,
@@ -297,7 +297,7 @@ it("withholds restricted transcripts and blobs from viewers in hosted forwarding
   const w = await owner.workspace(),
     root = `/api/hosted/workspaces/${w.id}`;
   await viewer.register("v@example.test");
-  await owner.json("POST", `${root}/members`, { email: "v@example.test", role: "viewer" }, 201);
+  await owner.addMember(w.id, viewer, { email: "v@example.test", role: "viewer" });
   await viewer.json("POST", `${root}/select`, {});
   await owner.json("PUT", `${root}/model-keys`, model);
   await owner.json("POST", `${root}/repos`, repo, 201);

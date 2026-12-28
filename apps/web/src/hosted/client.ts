@@ -112,6 +112,7 @@ type MemberView = MemberInput & {
   name: string;
   joinedAt?: string;
   invitedAt?: string;
+  expiresAt?: string;
   pending?: boolean;
 };
 type AuthResponse = { user: HostedUser; session: unknown };
@@ -177,6 +178,16 @@ function failureMessage(status: number, body: unknown, path: string) {
     ) {
       return "This device code is invalid or expired. Start a new runner login in your terminal.";
     }
+  }
+  if (route === "/invitations/accept") {
+    if (status === 403)
+      return "This invitation is for a different email address. Sign in with the invited one.";
+    if (status === 400 || status === 404)
+      return "This invitation link is invalid, expired or already used. Ask for a new one.";
+    if (status === 409) return "You're already a member of this workspace.";
+  }
+  if (status === 409 && route.endsWith("/members")) {
+    return "This person is already a member of this workspace.";
   }
   switch (status) {
     case 400:
@@ -244,7 +255,13 @@ export function createHostedClient(fetch: FetchLike) {
     members: (id: string) =>
       request<{ members: MemberView[] }>("GET", `${workspacePath(id)}/members`),
     invite: (id: string, body: MemberInput) =>
-      request<{ member: MemberView }>("POST", `${workspacePath(id)}/members`, body),
+      request<{ member: MemberView; inviteUrl: string }>(
+        "POST",
+        `${workspacePath(id)}/members`,
+        body,
+      ),
+    acceptInvitation: (token: string) =>
+      request<WorkspaceResponse>("POST", "/invitations/accept", { token }),
     modelKeys: (id: string) =>
       request<{ keys: ModelKeyView[] }>("GET", `${workspacePath(id)}/model-keys`),
     putModelKey: (id: string, body: ModelKeyInput) =>

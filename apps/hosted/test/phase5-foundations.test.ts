@@ -129,7 +129,7 @@ async function setup(options: HostedOptions = {}) {
   async function member(email: string, role = "reviewer") {
     const client = f.client();
     const account = await managed(client, email);
-    await c.json("POST", root + "/members", { email, role }, 201);
+    await c.addMember(workspace.id, client, { email, role });
     await client.json("POST", root + "/select", {});
     return { ...account, client };
   }
@@ -1113,7 +1113,7 @@ it("resumes a crash snapshot at applying with no lookup and SCIM disabled", asyn
   await reviewer.register("crash@example.test");
   const w = await c.workspace(),
     root = "/api/hosted/workspaces/" + w.id;
-  await c.json("POST", root + "/members", { email: "crash@example.test", role: "reviewer" }, 201);
+  await c.addMember(w.id, reviewer, { email: "crash@example.test", role: "reviewer" });
   await reviewer.json("POST", root + "/select", {});
   await c.json("PUT", root + "/model-keys", model);
   await c.json("POST", root + "/repos", repo, 201);
@@ -1303,7 +1303,7 @@ it("derives a hosted member's role from a live group without persisting the gran
   const { user: account } = (await user.register("group@example.test")) as { user: { id: string } };
   const w = await owner.workspace(),
     root = "/api/hosted/workspaces/" + w.id;
-  await owner.json("POST", root + "/members", { email: "group@example.test", role: "viewer" }, 201);
+  await owner.addMember(w.id, user, { email: "group@example.test", role: "viewer" });
   const provisioned = await idp.request("POST", prefix + "/Users", { userName: "group" }, headers);
   const { id } = (await provisioned.json()) as { id: string };
   links.set(account.id, { tenantId: "one", scimId: id });

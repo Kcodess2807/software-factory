@@ -59,7 +59,9 @@ The host provides infrastructure and never stores shared LLM keys. Each user bri
 
 ### Working with teammates
 
-- An invitation created before signup stays pending. Once the person has registered, an admin should verify their identity and add the same email again. Reviews waiting for a first independent reviewer receive a fresh approval ID for the same artifacts. Refresh the review before deciding.
+- Inviting a teammate returns a one-time link and leaves the invitation pending, whether or not the address already has an account. The server sends no email and does not verify the address someone registers with, so send the link to the person over a channel you trust. They open it, sign in or sign up with the invited address, and accept. Links expire after 7 days. Invite the same email again to replace the link, including for invitations created before links existed.
+- If someone else has already registered the invited address, that account cannot join without the link. Invite the person at another address they control.
+- When a reviewer joins, reviews waiting for a first independent reviewer receive a fresh approval ID for the same artifacts. Refresh the review before deciding.
 - Each tab checks its workspace on reads, writes and event streams. If another tab changes the selection, switch back there before retrying an unsent draft.
 - For multiple repositories, update both the hosted server and the local runners. Use `--repo-dir` with a matching Git origin or populate the runner's workspace cache. Work stays queued until a matching runner polls. Older runners can claim work in single-repository workspaces only.
 - Hosted attempts read instructions when they start. Once an attempt is running, request changes during review to send feedback for its next revision. Direct questions between agents are available to [opted-in Factory MCP sessions](../packages/factory-mcp/README.md#questions-between-teammates-agents) on the team coordinator.

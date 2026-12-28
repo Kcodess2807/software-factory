@@ -377,7 +377,7 @@ describe("Phase 5 Wave 2 hosted governance integration (P5-I2)", () => {
     const other = f.client(),
       reviewerEmail = "reviewer@example.test";
     const reviewer = ((await other.register(reviewerEmail)) as { user: { id: string } }).user;
-    await c.json("POST", root + "/members", { role: "reviewer", email: reviewerEmail }, 201);
+    await c.addMember(workspace.id, other, { role: "reviewer", email: reviewerEmail });
     const scimCreated = await c.request(
       "POST",
       scimPrefix + "/Users",
@@ -844,7 +844,7 @@ describe("Phase 5 Wave 2 hosted governance integration (P5-I2)", () => {
     const use = { connectionId: "mcp-1", runToken, tool: "search", input: { tool: "search" } };
     const viewer = f.client();
     await viewer.register("viewer@example.test");
-    await c.json("POST", root + "/members", { email: "viewer@example.test", role: "viewer" }, 201);
+    await c.addMember(workspace.id, viewer, { email: "viewer@example.test", role: "viewer" });
     await viewer.json("POST", route, use, 403);
     await c.json("POST", route, { ...use, runToken: undefined }, 401);
     await c.json("POST", route, { ...use, runToken: "test-token-invalid" }, 401);

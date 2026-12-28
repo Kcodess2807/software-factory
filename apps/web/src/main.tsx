@@ -53,7 +53,8 @@ async function start() {
 async function hostedTree(hosted: HostedSessionResponse) {
   const { HostedGate } = await import("./hosted/HostedGate.tsx");
   const { replay } = hosted;
-  if (hosted.user && replay && !window.location.pathname.startsWith("/runner/approve")) {
+  // The approval and invitation pages handle one-time codes, so they are never recorded.
+  if (hosted.user && replay && !/^\/(?:runner\/approve|invite)/.test(window.location.pathname)) {
     // Load outside React so StrictMode remounts cannot start a second recorder.
     void import("./hosted/replay.ts")
       .then(({ startReplay }) => startReplay(replay))
