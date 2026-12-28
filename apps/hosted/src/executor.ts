@@ -1,9 +1,10 @@
-import type { Sandbox } from "@agentrail/sandbox";
+import { type Sandbox, SandboxError } from "@agentrail/sandbox";
 import { E2BSandboxProvider } from "@agentrail/sandbox/e2b";
 import { type CloudClient, hostedPool, type Placement } from "@agentrail/sandbox/hosted-pool";
 import { VercelSandboxProvider } from "@agentrail/sandbox/vercel";
-import type { EventStore, TeamScope } from "@agentrail/store";
+import type { EventStore, StoreTransaction, TeamScope } from "@agentrail/store";
 import { choice } from "./model.ts";
+import { Unstarted } from "./run-claims.ts";
 import { syntheticTranscript } from "./runner-transcript.ts";
 export const gates = ["protected_paths", "secret_scan", "tests", "typecheck", "lint"] as const;
 export type Gate = (typeof gates)[number];
@@ -165,14 +166,15 @@ export function pooledExecutor(
 ): HostedExecutor {
   const e = process.env,
     accountRef = `platform-${mode}`;
+  const ttlMs = 300_000;
+  const placements = async (tx: StoreTransaction): Promise<Placement[]> =>
+    JSON.parse((await tx.get("checkpoint", "hosted-placements")) ?? "[]");
   const pool = hostedPool({
     store: {
       transaction: (tenant, work) =>
         store.transaction(async (tx) => {
           if (tenant !== scope.tenantId) throw Error("Invalid placement scope");
-          const rows: Placement[] = JSON.parse(
-            (await tx.get("checkpoint", "hosted-placements")) ?? "[]",
-          );
+          const rows = await placements(tx);
           const result = await work(rows);
           await tx.put("checkpoint", "hosted-placements", JSON.stringify(rows));
           return result;
@@ -202,12 +204,20 @@ export function pooledExecutor(
     quota: async () => ({
       tenantConcurrent: 4,
       teamConcurrent: 4,
-      maxTtlMs: 300000,
+      maxTtlMs: ttlMs,
       remainingSeconds: 1200,
     }),
     authorized: async (p) => p.tenantId === scope.tenantId && p.teamId === scope.teamId,
     settle: async () => {},
   });
+  /** A sandbox still being created when its server died counts against the quota until it expires. */
+  async function whenFree(error: unknown): Promise<never> {
+    if (!(error instanceof SandboxError && error.code === "limit")) throw error;
+    const held = (await store.transaction(placements)).filter((p) => p.state !== "released");
+    throw new Unstarted(Math.min(Date.now() + ttlMs, ...held.map((p) => p.expiresAt)), {
+      cause: error,
+    });
+  }
   return {
     apply: driver.apply,
     ...(driver.verify && { verify: driver.verify }),
@@ -220,16 +230,18 @@ export function pooledExecutor(
       const attempt = task.attempt ?? 1;
       for (let n = 1; n < attempt; n++) await pool.release(scope, lease(n));
       const leaseId = lease(attempt);
-      const { sandbox } = await pool.reserve({
-        ...scope,
-        leaseId,
-        attemptId: leaseId,
-        epoch: 1,
-        pool: "default",
-        computeOrigin: "hosted",
-        providers: [mode],
-        spec: { ttlMs: 300000, network: { mode: "deny-all" } },
-      });
+      const { sandbox } = await pool
+        .reserve({
+          ...scope,
+          leaseId,
+          attemptId: leaseId,
+          epoch: 1,
+          pool: "default",
+          computeOrigin: "hosted",
+          providers: [mode],
+          spec: { ttlMs, network: { mode: "deny-all" } },
+        })
+        .catch(whenFree);
       try {
         signal?.throwIfAborted();
         return await driver.prepare(task, sandbox, signal);

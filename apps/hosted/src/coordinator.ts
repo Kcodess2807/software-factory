@@ -593,7 +593,7 @@ export function coordinator(
         )
           return r && landed(r) ? facts : [];
         // This server lost its claim. The result is the other's to record, unless that dies too.
-        lost = await claims.elsewhere(tx, runId);
+        lost = await claims.lost(tx, runId);
         if (lost) return [];
         try {
           if (!change) throw Error("Preparation failed");
@@ -738,12 +738,15 @@ export function coordinator(
     if (closing.signal.aborted || retryTimers.has(runId)) return;
     retryTimers.set(
       runId,
-      setTimeout(() => {
-        retryTimers.delete(runId);
-        const job = recover(runId).catch(() => retry(runId));
-        jobs.add(job);
-        void job.finally(() => jobs.delete(job));
-      }, ms),
+      setTimeout(
+        () => {
+          retryTimers.delete(runId);
+          const job = recover(runId).catch(() => retry(runId));
+          jobs.add(job);
+          void job.finally(() => jobs.delete(job));
+        },
+        Math.max(0, ms),
+      ),
     );
   }
 

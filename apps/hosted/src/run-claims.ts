@@ -1,7 +1,8 @@
 import type { EventStore, StoreTransaction } from "@agentrail/store";
 import { id } from "./model.ts";
 
-/** No agent started on the run: this server gave up its wait, or another has the run `until`. */
+/** No agent started on the run: this server gave up its wait, or has to wait `until` another one's
+ * claim ends or a sandbox is free. */
 export class Unstarted extends Error {
   until: number | undefined;
   constructor(until?: number, options?: ErrorOptions) {
@@ -39,6 +40,14 @@ export function runClaims(store: EventStore, ms = 120_000) {
     async elsewhere(tx: StoreTransaction, runId: string) {
       const claim = await read(tx, runId);
       return claim && claim.by !== server && claim.until > Date.now() ? claim.until : undefined;
+    },
+    /** When the claim that replaced this server's ends or ended, if one did. This server's result no
+     * longer counts then: the other may still be at work, even after its claim. */
+    async lost(tx: StoreTransaction, runId: string) {
+      const claim = await read(tx, runId);
+      if (!claim || claim.by === server) return;
+      // A server that stopped before it took the run has only a live claim to respect.
+      if (claim.until > Date.now() || renewals.has(runId)) return claim.until;
     },
     clear: (tx: StoreTransaction, runId: string) => tx.put("checkpoint", key(runId), ""),
     /** Keeps the claim until `stop`. Calls `lost` if another server took it, with when that ends. */
