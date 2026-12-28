@@ -622,7 +622,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     local?.credential ??
     rt.gitCredential ??
     (async (_repo, signal) => {
-      // A GitLab or Forgejo token carries no expiry here: re-read it periodically.
+      // A forge's token carries no expiry here: re-read it periodically.
       if (forge) return { ok: true, value: { token: forge.token, expiresAt: now() + 30 * 60_000 } };
       const provider = connection?.tokenProvider;
       if (provider?.getTokenWithExpiry) {
