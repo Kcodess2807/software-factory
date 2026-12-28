@@ -28,6 +28,54 @@ export function deriveTeamLockKey(tenantId: string, teamId: string) {
 }
 const setScope = "SELECT set_config('app.tenant_id',$1,true), set_config('app.team_id',$2,true)";
 
+/** The database gave no connection, no turn at the scope's lock, or no answer in time. The
+ * transaction was never committed: retry. An unanswered COMMIT is not one of these, since it may
+ * have succeeded. */
+export class StoreUnavailable extends Error {}
+
+/** A client timeout or a lost connection, where any other error is the server's verdict on the
+ * statement. Only the server sets a severity; its classes 08 and 57P end the session. */
+function unanswered(error: unknown) {
+  const { severity, code } = error as { severity?: string; code?: string };
+  return !severity || /^(08|57P)/.test(code ?? "");
+}
+
+/** Runs one transaction per scope at a time. The scope's advisory lock allows no more anyway, but
+ * a transaction waiting there holds a pooled connection: a burst on one team would take the whole
+ * pool, and starve every other team, while it queued for its own lock. Here it holds nothing. */
+function scopeTurns(maxWaitMs: number) {
+  const busy = new Map<string, (() => void)[]>();
+  function take(key: string) {
+    const waiting = busy.get(key);
+    if (!waiting) {
+      busy.set(key, []);
+      return;
+    }
+    return new Promise<void>((resolve, reject) => {
+      const start = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        waiting.splice(waiting.indexOf(start), 1);
+        reject(new StoreUnavailable("timed out waiting for the team's store"));
+      }, maxWaitMs);
+      waiting.push(start);
+    });
+  }
+  return async <T>(scope: TeamScope, work: () => Promise<T>) => {
+    const key = deriveTeamLockKey(scope.tenantId, scope.teamId).toString();
+    await take(key);
+    try {
+      return await work();
+    } finally {
+      const next = busy.get(key)?.shift();
+      if (next) next();
+      else busy.delete(key);
+    }
+  };
+}
+
 /** The caller owns a dedicated pool (sf_app for transactions or sf_provision for provisioning).
  * A broken COMMIT or ROLLBACK must never return a session of uncertain state to that pool. */
 async function inScope<T>(
@@ -37,23 +85,48 @@ async function inScope<T>(
 ) {
   const { tenantId, teamId } = validatedScope(scope);
   const key = deriveTeamLockKey(tenantId, teamId).toString();
-  const client = await pool.connect();
+  const client = await pool.connect().catch((cause) => {
+    throw new StoreUnavailable("no database connection", { cause });
+  });
+  // A lost connection fails the query in progress or the next one. Its event has no other
+  // listener while the client is checked out, and unheard it would end the process.
+  const lost = () => {};
+  client.on("error", lost);
   let reusable = false;
   let active = true;
+  // The client gives up on an unanswered statement, but the server may still run it. Whatever
+  // `work` makes of the error, nothing more may run, and the transaction must not commit.
+  let unavailable: StoreUnavailable | undefined;
+  const query: TenantQuery = async (sql, args) => {
+    if (unavailable) throw unavailable;
+    try {
+      return await client.query(sql, args);
+    } catch (error) {
+      if (!unanswered(error)) throw error;
+      unavailable = new StoreUnavailable("the database did not answer", { cause: error });
+      throw unavailable;
+    }
+  };
   try {
-    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     let result: T;
     try {
-      await client.query(setScope, [tenantId, teamId]);
-      await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [key]);
+      await query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      await query(setScope, [tenantId, teamId]);
+      await query("SELECT pg_advisory_xact_lock($1::bigint)", [key]);
       result = await work(async (sql, args) => {
         if (!active) throw new Error("transaction has ended");
-        return client.query(sql, args);
+        return query(sql, args);
       });
+      if (unavailable) throw unavailable;
     } catch (error) {
       active = false;
-      await client.query("ROLLBACK");
-      reusable = true;
+      // Closing the session rolls it back too, without waiting behind the unanswered statement.
+      if (unavailable) throw unavailable;
+      // COMMIT was never sent, so a failed ROLLBACK changes nothing: report what `work` did.
+      reusable = await client.query("ROLLBACK").then(
+        () => true,
+        () => false,
+      );
       throw error;
     }
     active = false;
@@ -63,6 +136,7 @@ async function inScope<T>(
     return result;
   } finally {
     active = false;
+    client.off("error", lost);
     client.release(!reusable);
   }
 }
@@ -76,19 +150,25 @@ export const provisionHostedTeam = (pool: pg.Pool, scope: TeamScope) =>
 
 export class TenantScopedStore {
   readonly #pool: pg.Pool;
-  private constructor(pool: pg.Pool) {
+  readonly #inTurn: ReturnType<typeof scopeTurns>;
+  private constructor(pool: pg.Pool, maxWaitMs: number) {
     this.#pool = pool;
+    this.#inTurn = scopeTurns(maxWaitMs);
   }
-  static async open(pool: pg.Pool) {
+  static async open(pool: pg.Pool, { maxWaitMs = 15_000 } = {}) {
     await verifyRlsCatalog(pool);
-    return new TenantScopedStore(pool);
+    return new TenantScopedStore(pool, maxWaitMs);
   }
-  transaction<T>(scope: TeamScope, work: (tx: TenantTransaction) => Promise<T>) {
-    return inScope(this.#pool, scope, async (query) => {
-      const tx = hostedOperations(query);
-      await tx.schema?.();
-      return work(tx);
-    });
+  /** Never start one inside another transaction of the same scope. Nesting a different scope is
+   * safe only through a store on another pool: this one may have no connection left to give. */
+  async transaction<T>(scope: TeamScope, work: (tx: TenantTransaction) => Promise<T>) {
+    return this.#inTurn(validatedScope(scope), () =>
+      inScope(this.#pool, scope, async (query) => {
+        const tx = hostedOperations(query);
+        await tx.schema?.();
+        return work(tx);
+      }),
+    );
   }
   /** Engine-facing view. The hosted service retains ownership of the shared pool. */
   bind(

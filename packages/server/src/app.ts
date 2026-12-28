@@ -35,6 +35,7 @@ import {
 } from "@agentrail/contracts";
 import { DeviceRefusal, type TeamCommand } from "@agentrail/directory";
 import { REMOTE_ADDR_HEADER } from "@agentrail/net";
+import { StoreUnavailable } from "@agentrail/store";
 import { BlobUnavailable, isNodeId } from "@agentrail/sync";
 import {
   type BlobStore,
@@ -1382,6 +1383,8 @@ export function createApp(options: AppOptions) {
 
   app.onError((err, c) => {
     if (err instanceof BlobUnavailable) return error(c, 503, "blob unavailable from coordinator");
+    if (err instanceof StoreUnavailable)
+      return error(c, 503, "The service is busy. Try again shortly.", { "retry-after": "5" });
     console.error("factory server: unhandled error");
     return error(c, 500, "internal error");
   });

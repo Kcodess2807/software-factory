@@ -66,6 +66,22 @@ The host provides infrastructure and never stores shared LLM keys. Each user bri
 - For multiple repositories, update both the hosted server and the local runners. Use `--repo-dir` with a matching Git origin or populate the runner's workspace cache. Work stays queued until a matching runner polls. Older runners can claim work in single-repository workspaces only.
 - Hosted attempts read instructions when they start. Once an attempt is running, request changes during review to send feedback for its next revision. Direct questions between agents are available to [opted-in Factory MCP sessions](../packages/factory-mcp/README.md#questions-between-teammates-agents) on the team coordinator.
 
+## Limits
+
+The server refuses new work items that arrive too fast, before it stores anything, with `429` and a `Retry-After` header. Each request counts against three allowances:
+
+| Allowance | At once | Then per minute |
+| --- | --- | --- |
+| Per person, across their workspaces | 5 | 10 |
+| Per workspace | 10 | 30 |
+| Whole server | 50 | 300 |
+
+A workspace runs up to 4 runs at once and the server up to 16. The rest wait their turn. A workspace with 100 queued or running runs must finish or cancel some before it can start more. Runs waiting for review don't count. To change a limit, pass `limits` to `createHostedApp`. The server doesn't start with a limit of zero or one that isn't a number. The counters are in memory, so they apply to one server process and reset when it restarts.
+
+Servers can share a Postgres database, for example during a deploy: a run executes on one of them. If that server dies without shutting down, its runs are free for another to take after about two minutes. A server takes them when it first opens the workspace, for example after a restart. One that already had the workspace open doesn't look for them.
+
+A request that can't reach the database in time gets `503` with `Retry-After`. In Postgres mode the server opens up to 11 connections as `sf_app` (10 for workspaces and 1 reserved for accounts and sign-in) and up to 10 as `sf_provision`.
+
 ## Enable live execution and storage
 
 - **Cloud sandboxes.** Wire a hosted pool driver that prepares and applies changes, then set `HOSTED_EXECUTOR=e2b` with `E2B_API_KEY`, or `HOSTED_EXECUTOR=vercel` with `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, and `VERCEL_PROJECT_ID`. Enter the token and both IDs in the Render service environment and select the executor in `render.yaml` so the next Blueprint sync preserves it.

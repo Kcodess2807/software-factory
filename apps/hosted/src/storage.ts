@@ -138,10 +138,29 @@ export async function openStorage(dir: string) {
         ? required("HOSTED_DATABASE_URL")
         : (process.env.HOSTED_DATABASE_URL ?? process.env.DATABASE_URL);
   if (url) {
-    const pool = new pg.Pool({ connectionString: url }),
-      admin = new pg.Pool({ connectionString: required("HOSTED_PROVISION_DATABASE_URL") });
+    // Workspace transactions read the account catalog, and every request signs in through it. Its
+    // own connection keeps both possible when workspace transactions hold the whole pool. The
+    // catalog is one scope, so it never uses more than one, and it never waits for a workspace.
+    const pools = [
+      { connectionString: url, max: 10 },
+      { connectionString: url, max: 1 },
+      { connectionString: required("HOSTED_PROVISION_DATABASE_URL") },
+    ].map((config) => {
+      // A stalled database must fail requests, not hold them and the team's turn forever.
+      const pool = new pg.Pool({
+        ...config,
+        connectionTimeoutMillis: 10_000,
+        query_timeout: 10_000,
+      });
+      // Without a listener, the database closing an idle connection ends the process.
+      pool.on("error", () => console.error("Hosted database connection lost"));
+      return pool;
+    });
+    const [pool, catalogPool, admin] = pools as [pg.Pool, pg.Pool, pg.Pool];
+    const end = () => Promise.all(pools.map((p) => p.end()));
     try {
       const db = await TenantScopedStore.open(pool);
+      const catalog = await TenantScopedStore.open(catalogPool);
       try {
         await provisionHostedTeam(admin, root);
       } catch (err) {
@@ -151,15 +170,15 @@ export async function openStorage(dir: string) {
         mode: "postgres" as const,
         path,
         blobs: (s: TeamScope) => workspaceBlobs(join(path(s), "blobs"), s),
-        catalog: db.bind(root, verifyJournal),
+        catalog: catalog.bind(root, verifyJournal),
         open: async (s: TeamScope) => db.bind(s, verifyJournal),
         provision: (s: TeamScope) => provisionHostedTeam(admin, s),
         close: async () => {
-          await Promise.all([pool.end(), admin.end()]);
+          await end();
         },
       };
     } catch (err) {
-      await Promise.all([pool.end(), admin.end()]);
+      await end();
       throw err;
     }
   }

@@ -7,8 +7,10 @@ export {
 export { verifyRlsCatalog } from "./tenant-catalog.ts";
 export type { TenantTransaction } from "./tenant-postgres.ts";
 export {
+  createHostedRole,
   hostedCatalogScope,
   hostedRoleDdl,
+  hostedRoles,
   hostedSchemaDdl,
   hostedSessionIndexDdl,
   sideStateTables,
@@ -16,6 +18,7 @@ export {
 export {
   deriveTeamLockKey,
   provisionHostedTeam,
+  StoreUnavailable,
   type TeamScope,
   TenantScopedStore,
 } from "./tenant-store.ts";
