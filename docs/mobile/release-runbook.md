@@ -92,12 +92,10 @@ The app records crashes, unhandled errors, and one trace in ten in production. W
 sends a replay of the surrounding screens with all text, images and icons masked. Touches keep component
 names and drop labels. Requests drop query strings.
 
-Before the first store build with a DSN:
-
-1. Add the [location scrubbing rule](../deploy-render.md#optional-sentry-error-reporting) in Sentry. Without it Sentry
-   stores each user's city, and both stores require you to declare approximate location.
-2. Copy the crash and diagnostics row from
-   [store-metadata.md](store-metadata.md#app-privacy-and-data-safety) into both store questionnaires.
+Before the first store build with a DSN, copy the crash report and approximate location rows from
+[store-metadata.md](store-metadata.md#app-privacy-and-data-safety) into both store questionnaires. Sentry
+stores each user's city, worked out from their IP address, unless you add the
+[scrubbing rule](../deploy-render.md#optional-sentry-error-reporting).
 
 ### Configure and dispatch Mobile Release
 

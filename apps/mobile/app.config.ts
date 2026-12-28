@@ -121,8 +121,9 @@ const config: ExpoConfig = {
           NSPrivacyAccessedAPITypeReasons: ["35F9.1"],
         },
       ],
+      // Sentry works out each user's city from their IP address, hence the location entry.
       NSPrivacyCollectedDataTypes: sentryDsn
-        ? ["CrashData", "PerformanceData", "OtherDiagnosticData"].map((type) => ({
+        ? ["CrashData", "PerformanceData", "OtherDiagnosticData", "CoarseLocation"].map((type) => ({
             NSPrivacyCollectedDataType: `NSPrivacyCollectedDataType${type}`,
             NSPrivacyCollectedDataTypeLinked: false,
             NSPrivacyCollectedDataTypeTracking: false,
