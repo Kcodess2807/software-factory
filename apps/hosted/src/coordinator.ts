@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import type { Principal, RunCreatedPayload, RunDetailResponse } from "@agentrail/contracts";
 import type { JiraWorkItem } from "@agentrail/intake";
@@ -51,6 +52,17 @@ const refuse = (code: string, message: string) => ({
   ok: false as const,
   error: { code, message },
 });
+/** An agent at work on a run, and what to record its result against. */
+type Handoff = {
+  prepare: {
+    result: Promise<Change | undefined>;
+    task: Task;
+    ownerStamp: string | undefined;
+    controller: AbortController;
+  };
+  facts: ReturnType<typeof batch>["facts"];
+  previous: RunDetailResponse;
+};
 export function coordinator(
   store: EventStore,
   source: CoreSource,
@@ -80,7 +92,7 @@ export function coordinator(
   const canVerifyRunner = previewOnly || !!executor?.verify;
   const queueKey = (runId: string) => `local-runner/${runId}`;
   const jobs = new Set<Promise<void>>();
-  let closing = false;
+  const closing = new AbortController();
   // Commit all facts for a transition and its receipt under the store's workspace lock.
   // Publish to the long-lived SSE source only after the outer transaction commits.
   async function withWriter<T>(
@@ -370,14 +382,12 @@ export function coordinator(
       unsubscribe();
     }
   }
+  const backoff = (attempt: number) => Math.min(60_000, 100 * 2 ** Math.min(attempt, 10));
   const preparing = new Map<string, { revision: number; controller: AbortController }>();
   async function advance(runId: string) {
     const w = await workspace();
-    let handedOff: AbortController | undefined;
-    const release = () => {
-      if (preparing.get(runId)?.controller === handedOff) preparing.delete(runId);
-    };
-    const committed = await command(async (writer, tx) => {
+    let handedOff: Handoff | undefined;
+    const start = async (writer: CoreSource, tx: StoreTransaction) => {
       const r = await writer.getRun(runId);
       if (!r || !(await allowed(tx, runId))) return;
       const status = r.run.status;
@@ -404,13 +414,17 @@ export function coordinator(
           if (preparing.get(runId)?.revision === task.revision) return;
           const controller = new AbortController();
           preparing.set(runId, { revision: task.revision, controller });
-          handedOff = controller;
           // Hand off under the workspace lock, then release it: a worker can take minutes, and
           // must not hold the lock or a database connection meanwhile.
           const result = prepareRun(executor, request, r, ownerStamp, controller).catch(
             () => undefined,
           );
-          return { prepare: { result, task, ownerStamp }, facts: b.facts, previous: r };
+          handedOff = {
+            prepare: { result, task, ownerStamp, controller },
+            facts: b.facts,
+            previous: r,
+          };
+          return handedOff;
         } else {
           const a = r.approvals?.at(-1),
             binding = a?.bindsTo.find((v) => v.name === "change");
@@ -465,7 +479,8 @@ export function coordinator(
             previous: r,
           };
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof StoreUnavailable) throw error;
         b.facts.length = 0;
         b.add("run.status_changed", {
           runId,
@@ -478,17 +493,16 @@ export function coordinator(
       if (!runOwnerEligible(directory, r, ownerStamp)) cancelOwner(b, r);
       await append(writer, b, tx);
       return { facts: b.facts, previous: r };
-    }).catch((error) => {
-      handedOff?.abort();
-      release();
-      throw error;
+    };
+    const committed = await command(start).catch((error) => {
+      // The handoff recorded nothing, so its work goes on even if its transaction did not commit.
+      if (!handedOff) throw error;
+      return handedOff;
     });
-    if (committed?.prepare) {
-      const { result, task, ownerStamp } = committed.prepare;
-      // Keep the attempt marked busy until the result is committed. Late guidance
-      // and a second scheduler tick must not race the handoff back to the coordinator.
+    if (committed && "prepare" in committed) {
+      const { result, task, ownerStamp, controller } = committed.prepare;
       const change = await result;
-      committed.facts = await command(async (writer, tx) => {
+      const record = async (writer: CoreSource, tx: StoreTransaction) => {
         const b = batch(runId),
           r = await writer.getRun(runId);
         if (
@@ -514,7 +528,24 @@ export function coordinator(
         if (!runOwnerEligible(directory, r, ownerStamp)) cancelOwner(b, r);
         await append(writer, b, tx);
         return b.facts;
-      }).finally(release);
+      };
+      // Keep the attempt marked busy until the result is committed. Late guidance
+      // and a second scheduler tick must not race the handoff back to the coordinator.
+      try {
+        for (let attempt = 0; ; attempt++) {
+          try {
+            committed.facts = await command(record);
+            break;
+          } catch {
+            // Retry here, where the change is known. An agent's work must not be done twice, and
+            // a sandbox pool refuses to reserve the same attempt again.
+            console.error("Hosted run result could not be recorded");
+            await sleep(backoff(attempt), undefined, { signal: closing.signal });
+          }
+        }
+      } finally {
+        if (preparing.get(runId)?.controller === controller) preparing.delete(runId);
+      }
     }
     if (committed && "dispatch" in committed && committed.dispatch) {
       const { task, binding, blob, approval, run, ownerStamp, approverStamp } = committed.dispatch;
@@ -607,20 +638,17 @@ export function coordinator(
   const inFlight = new Set<string>();
 
   function retry(runId: string) {
-    if (closing || retryTimers.has(runId)) return;
+    if (closing.signal.aborted || retryTimers.has(runId)) return;
     const attempt = attempts.get(runId) ?? 0;
     attempts.set(runId, attempt + 1);
     retryTimers.set(
       runId,
-      setTimeout(
-        () => {
-          retryTimers.delete(runId);
-          const job = recover(runId).catch(() => retry(runId));
-          jobs.add(job);
-          void job.finally(() => jobs.delete(job));
-        },
-        Math.min(60_000, 100 * 2 ** Math.min(attempt, 10)),
-      ),
+      setTimeout(() => {
+        retryTimers.delete(runId);
+        const job = recover(runId).catch(() => retry(runId));
+        jobs.add(job);
+        void job.finally(() => jobs.delete(job));
+      }, backoff(attempt)),
     );
   }
 
@@ -803,7 +831,7 @@ export function coordinator(
     retry(runId);
   }
   function schedule(runId: string) {
-    if (closing) return;
+    if (closing.signal.aborted) return;
     const job = (async () => {
       await new Promise((r) => setTimeout(r, delay));
       await advance(runId);
@@ -1515,7 +1543,7 @@ export function coordinator(
     resume,
     async close() {
       unsubscribe?.();
-      closing = true;
+      closing.abort();
       for (const timer of retryTimers.values()) clearTimeout(timer);
       await Promise.all(jobs);
     },

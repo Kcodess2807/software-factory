@@ -1,4 +1,4 @@
-import type { RunDetailResponse, RunsResponse, WorkItemCreated } from "@agentrail/contracts";
+import type { RunDetailResponse, RunsResponse } from "@agentrail/contracts";
 import { expect, it } from "vitest";
 import { simulatedExecutor } from "../src/executor.ts";
 import { type Fixture, fixture, model, repo, unthrottled } from "./fixture.ts";
@@ -71,6 +71,7 @@ it("throttles a burst of new work items before it starts runs", async () => {
 it("executes a few runs at a time while the workspace stays usable", async () => {
   const simulated = simulatedExecutor();
   const gates: (() => void)[] = [];
+  const entered: string[] = [];
   let peak = 0,
     active = 0;
   const f = await fixture({
@@ -80,6 +81,7 @@ it("executes a few runs at a time while the workspace stays usable", async () =>
       ...simulated,
       async prepare(task, signal) {
         peak = Math.max(peak, ++active);
+        entered.push(task.runId);
         try {
           await new Promise<void>((resolve, reject) => {
             gates.push(resolve);
@@ -106,11 +108,12 @@ it("executes a few runs at a time while the workspace stays usable", async () =>
     // The retry of an accepted request still finds its run.
     expect(await (await create(c, 0)).json()).toMatchObject({ duplicate: true });
 
-    // Canceling a run hands its slot to the next one.
-    const { runId } = (await created[0]!.json()) as WorkItemCreated;
+    // Canceling a run at work hands its slot to the next one, before any other finishes.
+    const runId = entered[0]!;
     await c.json("POST", `/api/v0/runs/${runId}/actions`, { kind: "cancel" }, 202);
     const run = await c.json<RunDetailResponse>("GET", `/api/v0/runs/${runId}`);
     expect(run.run.status).toBe("canceled");
+    await until("the next run", async () => entered.length === 3);
 
     await until("every run", async () => {
       for (const go of gates.splice(0)) go();

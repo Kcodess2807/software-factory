@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import pg from "pg";
 import { expect, it } from "vitest";
 import { provisionHostedTeam, StoreUnavailable, TenantScopedStore } from "../src/tenant-store.ts";
 import { pgUrl, withHosted } from "./tenant-fixture.ts";
@@ -78,9 +79,94 @@ it.skipIf(!pgUrl)(
         );
         await tx.get("checkpoint", "lost");
       });
-      await expect(lost).rejects.toThrow();
+      await expect(lost).rejects.toBeInstanceOf(StoreUnavailable);
       expect(await store.transaction(a, (tx) => tx.get("checkpoint", "lost"))).toBeUndefined();
     });
   },
   30_000,
 );
+
+it.skipIf(!pgUrl)(
+  "never commits a transaction that carried on after an unanswered statement",
+  async () => {
+    await withHosted(async ({ admin, provision, concurrent }) => {
+      const a = scope();
+      await provisionHostedTeam(provision, a);
+      const pool = new pg.Pool({ ...concurrent.options, max: 1, query_timeout: 500 });
+      const blocker = await admin.connect();
+      try {
+        const store = await TenantScopedStore.open(pool);
+        await blocker.query("BEGIN; LOCK TABLE hosted.sf_event IN ACCESS EXCLUSIVE MODE");
+        const refused: unknown[] = [];
+        const swallowed = store.transaction(a, async (tx) => {
+          await tx.put("checkpoint", "partial", "1");
+          await tx.history().catch((error) => refused.push(error));
+          await tx.put("checkpoint", "late", "1").catch((error) => refused.push(error));
+          return "done";
+        });
+        await expect(swallowed).rejects.toBeInstanceOf(StoreUnavailable);
+        expect(refused).toEqual([expect.any(StoreUnavailable), expect.any(StoreUnavailable)]);
+        await blocker.query("ROLLBACK");
+        const kept = store.transaction(a, async (tx) => [
+          await tx.get("checkpoint", "partial"),
+          await tx.get("checkpoint", "late"),
+        ]);
+        expect(await kept).toEqual([undefined, undefined]);
+      } finally {
+        blocker.release(true);
+        await pool.end();
+      }
+    });
+  },
+  30_000,
+);
+
+/** A pool of one session that answers each statement as told. */
+function scripted(answer: (sql: string) => void) {
+  const sent: string[] = [];
+  const released: unknown[] = [];
+  const client = {
+    async query(sql: string) {
+      sent.push(sql.split(" ")[0]!);
+      answer(sql);
+      return { command: sql, rows: [] };
+    },
+    on() {},
+    off() {},
+    release: (destroy: unknown) => released.push(destroy),
+  };
+  return { pool: { connect: async () => client } as unknown as pg.Pool, sent, released };
+}
+const serverError = (code: string) => Object.assign(Error("refused"), { severity: "ERROR", code });
+
+it("tells an unanswered statement from a refused one and from an unanswered commit", async () => {
+  const timeout = Error("Query read timeout");
+  const failing = (statement: string, error: Error) =>
+    scripted((sql) => {
+      if (sql.startsWith(statement)) throw error;
+    });
+
+  // Safe to retry. The session may still be running the statement, so it is not used again.
+  for (const [statement, error] of [
+    ["BEGIN", timeout],
+    ["INSERT", timeout],
+    ["INSERT", serverError("57P01")],
+  ] as const) {
+    const { pool, sent, released } = failing(statement, error);
+    await expect(provisionHostedTeam(pool, scope())).rejects.toBeInstanceOf(StoreUnavailable);
+    expect(sent.at(-1)).toBe(statement);
+    expect(released).toEqual([true]);
+  }
+
+  // The server's verdict on the statement is the caller's to handle.
+  const duplicate = serverError("23505");
+  const refused = failing("INSERT", duplicate);
+  await expect(provisionHostedTeam(refused.pool, scope())).rejects.toBe(duplicate);
+  expect(refused.sent.at(-1)).toBe("ROLLBACK");
+  expect(refused.released).toEqual([false]);
+
+  // This may have been stored. A blind retry could do it twice.
+  const unknown = failing("COMMIT", timeout);
+  await expect(provisionHostedTeam(unknown.pool, scope())).rejects.toBe(timeout);
+  expect(unknown.released).toEqual([true]);
+});

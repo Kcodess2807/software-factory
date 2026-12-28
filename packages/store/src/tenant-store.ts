@@ -28,8 +28,17 @@ export function deriveTeamLockKey(tenantId: string, teamId: string) {
 }
 const setScope = "SELECT set_config('app.tenant_id',$1,true), set_config('app.team_id',$2,true)";
 
-/** No connection, or no turn at the scope's lock, in time. Nothing was read or written: retry. */
+/** The database gave no connection, no turn at the scope's lock, or no answer in time. The
+ * transaction was never committed: retry. An unanswered COMMIT is not one of these, since it may
+ * have succeeded. */
 export class StoreUnavailable extends Error {}
+
+/** A client timeout or a lost connection, where any other error is the server's verdict on the
+ * statement. Only the server sets a severity; its classes 08 and 57P end the session. */
+function unanswered(error: unknown) {
+  const { severity, code } = error as { severity?: string; code?: string };
+  return !severity || /^(08|57P)/.test(code ?? "");
+}
 
 /** Runs one transaction per scope at a time. The scope's advisory lock allows no more anyway, but
  * a transaction waiting there holds a pooled connection: a burst on one team would take the whole
@@ -85,18 +94,34 @@ async function inScope<T>(
   client.on("error", lost);
   let reusable = false;
   let active = true;
+  // The client gives up on an unanswered statement, but the server may still run it. Whatever
+  // `work` makes of the error, nothing more may run, and the transaction must not commit.
+  let unavailable: StoreUnavailable | undefined;
+  const query: TenantQuery = async (sql, args) => {
+    if (unavailable) throw unavailable;
+    try {
+      return await client.query(sql, args);
+    } catch (error) {
+      if (!unanswered(error)) throw error;
+      unavailable = new StoreUnavailable("the database did not answer", { cause: error });
+      throw unavailable;
+    }
+  };
   try {
-    await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     let result: T;
     try {
-      await client.query(setScope, [tenantId, teamId]);
-      await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [key]);
+      await query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      await query(setScope, [tenantId, teamId]);
+      await query("SELECT pg_advisory_xact_lock($1::bigint)", [key]);
       result = await work(async (sql, args) => {
         if (!active) throw new Error("transaction has ended");
-        return client.query(sql, args);
+        return query(sql, args);
       });
+      if (unavailable) throw unavailable;
     } catch (error) {
       active = false;
+      // Closing the session rolls it back too, without waiting behind the unanswered statement.
+      if (unavailable) throw unavailable;
       await client.query("ROLLBACK");
       reusable = true;
       throw error;
