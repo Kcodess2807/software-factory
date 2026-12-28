@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { executionSlots, workItemThrottle } from "../src/limits.ts";
+import { defaultLimits, executionSlots, hostedLimits, workItemThrottle } from "../src/limits.ts";
 
 const never = new AbortController().signal;
 const settle = () => new Promise((r) => setTimeout(r, 0));
@@ -80,4 +80,19 @@ it("lets work with a free slot start after an abort, and turns away work that wo
   gate.resolve("finished");
   expect(await first).toBe("finished");
   expect(await slots("b", aborted, async () => "next")).toBe("next");
+});
+
+it("refuses limits that would stall runs or let every work item through", () => {
+  expect(hostedLimits()).toEqual(defaultLimits);
+  expect(hostedLimits({ unfinishedRuns: 5 }).unfinishedRuns).toBe(5);
+  const { user } = defaultLimits.workItems;
+  for (const rate of [{ perMinute: 0 }, { burst: 0 }, { perMinute: Number.NaN }])
+    expect(() =>
+      hostedLimits({ workItems: { ...defaultLimits.workItems, user: { ...user, ...rate } } }),
+    ).toThrow("per user");
+  for (const n of [0, -1, 1.5, Number.NaN]) {
+    expect(() => hostedLimits({ unfinishedRuns: n })).toThrow("Run limits");
+    expect(() => hostedLimits({ executing: { workspace: n, global: 1 } })).toThrow("Run limits");
+    expect(() => hostedLimits({ executing: { workspace: 1, global: n } })).toThrow("Run limits");
+  }
 });

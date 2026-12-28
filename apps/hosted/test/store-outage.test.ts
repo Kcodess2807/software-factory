@@ -48,8 +48,9 @@ const workspace: Workspace = {
   ],
 };
 
+type Limits = Partial<Parameters<typeof coordinator>[7]>;
 /** A coordinator over a store that fails where the test says. */
-async function start(slots = executionSlots(defaultLimits.executing)) {
+async function start(limits: Limits = {}) {
   const dir = await mkdtemp(join(tmpdir(), "sf-outage-"));
   const storage = await openStorage(dir);
   await storage.provision(workspace);
@@ -66,6 +67,7 @@ async function start(slots = executionSlots(defaultLimits.executing)) {
     read: (_key: string) => false,
   };
   const attempts: string[] = [];
+  let work = async () => {};
   let done = false;
   const outage = () => new StoreUnavailable("the database did not answer");
   const store: EventStore = {
@@ -91,39 +93,43 @@ async function start(slots = executionSlots(defaultLimits.executing)) {
   };
   const pushed: Notification[] = [];
   const simulated = simulatedExecutor();
-  const worker = coordinator(
-    store,
-    source,
-    storage.blobs(workspace),
-    async () => {
-      if (done && faults.catalog-- > 0) throw outage();
-      return workspace;
-    },
-    {
-      ...simulated,
-      async prepare(task) {
-        // As a sandbox pool does, even once the first reservation is released.
-        const attempt = `${task.runId}-${task.revision}`;
-        attempts.push(attempt);
-        if (attempts.indexOf(attempt) < attempts.length - 1)
-          throw Error("Attempt already reserved");
-        const change = await simulated.prepare(task);
-        done = true;
-        return change;
+  const server = () =>
+    coordinator(
+      store,
+      source,
+      storage.blobs(workspace),
+      async () => {
+        if (done && faults.catalog-- > 0) throw outage();
+        return workspace;
       },
-    },
-    "simulated",
-    0,
-    { slots, unfinishedRuns: 10 },
-    {
-      channel: "mobile_push",
-      guarantee: "at_least_once",
-      async deliver(notification) {
-        pushed.push(notification);
-        return { ok: true };
+      {
+        ...simulated,
+        async prepare(task) {
+          // As a sandbox pool does, even once the first reservation is released.
+          const attempt = `${task.runId}-${task.revision}`;
+          attempts.push(attempt);
+          if (attempts.indexOf(attempt) < attempts.length - 1)
+            throw Error("Attempt already reserved");
+          await work();
+          const change = await simulated.prepare(task);
+          done = true;
+          return change;
+        },
       },
-    },
-  );
+      "simulated",
+      0,
+      { slots: executionSlots(defaultLimits.executing), unfinishedRuns: 10, ...limits },
+      {
+        channel: "mobile_push",
+        guarantee: "at_least_once",
+        async deliver(notification) {
+          pushed.push(notification);
+          return { ok: true };
+        },
+      },
+    );
+  const worker = server();
+  const servers = [worker];
   const run = async (runId: string) => (await source.getRun(runId, user))!;
   return {
     faults,
@@ -131,6 +137,22 @@ async function start(slots = executionSlots(defaultLimits.executing)) {
     pushed,
     run,
     stop: () => worker.close(),
+    /** What an agent does before it is done. */
+    agent(next: typeof work) {
+      work = next;
+    },
+    /** Another server on the same database, which resumes the runs it finds. */
+    async another() {
+      const next = server();
+      servers.push(next);
+      await source.sync();
+      await next.resume();
+      return next;
+    },
+    claim: (runId: string, by: string, ms: number) =>
+      base.transaction((tx) =>
+        tx.put("checkpoint", `preparing/${runId}`, JSON.stringify({ by, until: Date.now() + ms })),
+      ),
     act: worker.api.act!,
     async submit() {
       const created = await worker.api.submitWorkItem!({
@@ -157,7 +179,7 @@ async function start(slots = executionSlots(defaultLimits.executing)) {
       }
     },
     async close() {
-      await worker.close();
+      await Promise.all(servers.map((s) => s.close()));
       await source.close();
       await base.close();
       await storage.catalog.close();
@@ -180,15 +202,16 @@ it("records an agent's change once the store is back, without running the agent 
   }
 });
 
-it("keeps an agent at work when its handoff does not commit", async () => {
+it("runs an agent once, whichever transaction around it does not commit", async () => {
   const f = await start();
   try {
-    let failed = 0;
-    f.faults.commit = (started) => started === 1 && failed++ < 2;
     const runId = await f.submit();
+    // The handoff, the claim, and then the result.
+    const failed = [0, 0];
+    f.faults.commit = (started) => ++failed[started]! <= 2;
     await f.reaches(runId, "awaiting_approval");
     expect(f.attempts).toEqual([`${runId}-1`]);
-    expect(failed).toBeGreaterThan(2);
+    expect(Math.min(...failed)).toBeGreaterThan(2);
   } finally {
     await f.close();
   }
@@ -233,7 +256,7 @@ it("closes without waiting for a slot, and leaves the run to the next start", as
   const slots = executionSlots({ workspace: 1, global: 1 });
   const gate = Promise.withResolvers<void>();
   const other = slots("another workspace", new AbortController().signal, () => gate.promise);
-  const f = await start(slots);
+  const f = await start({ slots });
   try {
     const runId = await f.submit();
     // Long enough to be waiting for the slot.
@@ -246,6 +269,81 @@ it("closes without waiting for a slot, and leaves the run to the next start", as
     expect((await f.run(runId)).run.status).toBe("running");
   } finally {
     gate.resolve();
+    await f.close();
+  }
+});
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+it("records a finished change when the store fails during a shutdown", async () => {
+  const f = await start();
+  try {
+    const gate = Promise.withResolvers<void>();
+    f.agent(() => gate.promise);
+    f.faults.catalog = 2;
+    const runId = await f.submit();
+    while (!f.attempts.length) await sleep(5);
+    const stopped = f.stop();
+    gate.resolve();
+    await stopped;
+    expect((await f.run(runId)).run.status).toBe("awaiting_approval");
+    expect(f.faults.catalog).toBeLessThan(0);
+  } finally {
+    await f.close();
+  }
+});
+
+it("leaves a run to the server whose agent is at work on it", async () => {
+  // The agent outlasts a claim, which its server has to renew.
+  const f = await start({ claimMs: 300 });
+  try {
+    const gate = Promise.withResolvers<void>();
+    f.agent(() => gate.promise);
+    const runId = await f.submit();
+    while (!f.attempts.length) await sleep(5);
+    const other = await f.another();
+    await sleep(900);
+    const guided = await other.api.act!(runId, { kind: "guide", message: "Late" }, user, "guide");
+    expect(guided).toMatchObject({ ok: false, error: { code: "not_applicable" } });
+    gate.resolve();
+    await f.reaches(runId, "awaiting_approval");
+    await sleep(400);
+    expect(f.attempts).toEqual([`${runId}-1`]);
+    expect((await f.run(runId)).approvals).toHaveLength(1);
+  } finally {
+    await f.close();
+  }
+});
+
+it("takes over a run once the claim of a server that died has ended", async () => {
+  const f = await start();
+  try {
+    const runId = await f.submit();
+    // Before the server reaches the run.
+    await f.claim(runId, "a server that died", 400);
+    await sleep(200);
+    expect(f.attempts).toEqual([]);
+    expect((await f.run(runId)).run.status).toBe("running");
+    await f.reaches(runId, "awaiting_approval");
+    expect(f.attempts).toEqual([`${runId}-1`]);
+  } finally {
+    await f.close();
+  }
+});
+
+it("does not fail a run that another server has taken over", async () => {
+  const f = await start();
+  try {
+    f.agent(async () => {
+      const [attempt] = f.attempts;
+      await f.claim(attempt!.replace(/-1$/, ""), "another server", 60_000);
+      throw Error("agent failed");
+    });
+    const runId = await f.submit();
+    while (!f.attempts.length) await sleep(5);
+    await sleep(200);
+    expect((await f.run(runId)).run.status).toBe("running");
+  } finally {
     await f.close();
   }
 });

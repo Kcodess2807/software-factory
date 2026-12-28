@@ -25,6 +25,19 @@ export const defaultLimits: HostedLimits = {
   executing: { workspace: 4, global: 16 },
 };
 
+/** The defaults with `overrides`. A zero or missing number would stall every run, or let every work
+ * item through, so it stops the server from starting instead. */
+export function hostedLimits(overrides: Partial<HostedLimits> = {}): HostedLimits {
+  const limits = { ...defaultLimits, ...overrides };
+  for (const [who, { burst, perMinute }] of Object.entries(limits.workItems) as [string, Rate][])
+    if (!(burst >= 1 && perMinute > 0 && Number.isFinite(burst + perMinute)))
+      throw Error(`Invalid work item limit per ${who}: burst must be 1 or more, perMinute above 0`);
+  const { unfinishedRuns, executing } = limits;
+  for (const n of [unfinishedRuns, executing.workspace, executing.global])
+    if (!Number.isSafeInteger(n) || n < 1) throw Error("Run limits must be whole numbers above 0");
+  return limits;
+}
+
 /** Admits a new work item, or returns the seconds to wait. A refusal costs nothing, so a client
  * that retries is not pushed further back. */
 export function workItemThrottle(rates: HostedLimits["workItems"]) {
@@ -106,4 +119,6 @@ export function executionSlots({ workspace, global }: HostedLimits["executing"])
 }
 export type RunLimits = Pick<HostedLimits, "unfinishedRuns"> & {
   slots: ReturnType<typeof executionSlots>;
+  /** How long a server's claim on a run lasts without renewal. */
+  claimMs?: number;
 };

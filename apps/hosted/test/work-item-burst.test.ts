@@ -193,3 +193,47 @@ it.skipIf(!pgUrl)(
   },
   90_000,
 );
+
+it.skipIf(!pgUrl)(
+  "runs each agent once while two servers share the database (needs SF_TEST_POSTGRES_URL)",
+  async () => {
+    await withHostedPostgres(async () => {
+      const simulated = simulatedExecutor();
+      const attempts: string[] = [];
+      const options = {
+        executorMode: "simulated" as const,
+        limits: unthrottled,
+        executor: {
+          ...simulated,
+          async prepare(task: Parameters<typeof simulated.prepare>[0]) {
+            // As a sandbox pool does.
+            const attempt = `${task.runId}-${task.revision}`;
+            if (attempts.includes(attempt)) throw Error("Attempt already reserved");
+            attempts.push(attempt);
+            await new Promise((r) => setTimeout(r, 1_500));
+            return simulated.prepare(task);
+          },
+        },
+      };
+      const [one, two] = [await fixture(options), await fixture(options)];
+      try {
+        const { c, root } = await tenant(one);
+        expect((await burst(c, 4)).map((r) => r.status)).toEqual(Array(4).fill(202));
+        await until("the agents", async () => attempts.length === 4);
+        const d = two.client();
+        const login = { email: "owner@example.test", password: "test-password" };
+        await d.json("POST", "/api/hosted/auth/login", login);
+        await d.json("POST", `${root}/select`, {});
+        // Opening the workspace makes the second server resume its unfinished runs.
+        expect(await statuses(d)).toEqual(Array(4).fill("running"));
+        await until("every run", async () => !(await statuses(d)).includes("running"));
+        expect(await statuses(d)).toEqual(Array(4).fill("awaiting_approval"));
+        expect(attempts).toHaveLength(4);
+      } finally {
+        await two.close();
+        await one.close();
+      }
+    });
+  },
+  90_000,
+);

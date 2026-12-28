@@ -37,7 +37,7 @@ import {
   type Task,
 } from "./executor.ts";
 import { authenticateDelivery } from "./ingress.ts";
-import { defaultLimits, executionSlots, type HostedLimits, workItemThrottle } from "./limits.ts";
+import { executionSlots, type HostedLimits, hostedLimits, workItemThrottle } from "./limits.ts";
 import { endLiveActivities, watchActivities } from "./live-activities.ts";
 import { sessionStream } from "./live-session.ts";
 import {
@@ -178,7 +178,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
   const delay = options.delayMs ?? Number(process.env.HOSTED_SIMULATION_DELAY_MS ?? 400);
   if (!Number.isFinite(delay) || delay < 0) throw Error("Invalid run delay");
 
-  const limits = { ...defaultLimits, ...options.limits };
+  const limits = hostedLimits(options.limits);
   const slots = executionSlots(limits.executing);
   const newWork = workItemThrottle(limits.workItems);
   const loginThrottle = createMobileLoginThrottle();
@@ -1032,7 +1032,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
       return res;
     },
     async close() {
-      for (const r of runtimes.values()) await (await r).close();
+      await Promise.all([...runtimes.values()].map(async (r) => (await r).close()));
       await Promise.allSettled([...pendingCleanup]);
       await storage.catalog.close();
       await storage.close();
