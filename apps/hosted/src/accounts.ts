@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { StoreTransaction } from "@agentrail/store";
 import type { MobileLoginThrottle } from "./mobile-auth.ts";
 import {
@@ -6,6 +7,7 @@ import {
   emailOf,
   fail,
   field,
+  type Invitation,
   id,
   now,
   publicUser,
@@ -19,6 +21,7 @@ import {
   dummyPasswordHash,
   matchesPassword,
   passwordHash,
+  sameHash,
   sessionName,
   workspaceName,
 } from "./security.ts";
@@ -218,8 +221,10 @@ export function separateInvitations(state: Catalog) {
   }
 }
 
-function invitationView(invitation: NonNullable<Workspace["invitations"]>[number]) {
-  const { id, ...details } = invitation;
+const INVITE_TOKEN = /^sfi_[A-Za-z0-9_-]{43}$/;
+export const INVITE_TTL_MS = 7 * 24 * 60 * 60_000;
+
+function invitationView({ id, tokenHash: _, ...details }: Invitation) {
   return { ...details, userId: id, pending: true };
 }
 
@@ -228,47 +233,64 @@ export function members(
   w: Workspace,
   b: Record<string, unknown>,
   method: string,
+  origin: string,
   admin: boolean,
   isOwner = admin,
 ) {
-  function view(m: Workspace["members"][number]) {
+  const joined = w.members.map((m) => {
     const u = state.users.find((i) => i.id === m.userId)!;
     return { ...m, email: u.email, name: u.name };
-  }
+  });
   if (method === "GET")
     return Response.json({
-      members: [
-        ...w.members.map(view),
-        ...(admin ? (w.invitations ?? []).map(invitationView) : []),
-      ],
+      members: [...joined, ...(admin ? (w.invitations ?? []).map(invitationView) : [])],
     });
   if (method !== "POST") return fail(405, "Unsupported method");
   if (!admin) fail(403, "Admin role required");
   const email = emailOf(b),
     role = choice(b.role, roles);
   if (role === "owner" && !isOwner) fail(403, "Owner role required");
-  // A public registration cannot claim another person's invitation by guessing the email.
-  // The inviter links the registered account by adding it again after sign-up.
-  const user = state.users.find((u) => u.email === email && u.passwordHash);
-  if (!user) {
-    if (w.invitations?.some((entry) => entry.email === email))
-      fail(409, "Invitation already pending. Add this person again after signup.");
-    const invitation = {
-      id: id(),
-      email,
-      name: b.name === undefined ? email : field(b, "name", 120),
-      role,
-      invitedAt: now(),
-    };
-    w.invitations ??= [];
-    w.invitations.push(invitation);
-    return Response.json({ member: invitationView(invitation) }, { status: 201 });
+  if (joined.some((m) => m.email === email)) fail(409, "Already a member");
+  // Registration does not verify email addresses, so a matching account proves nothing: anyone
+  // could have registered this address first. Always issue a link for the inviter to deliver, and
+  // never tell the inviter whether the address has an account. Inviting again replaces the link.
+  const token = `sfi_${randomBytes(32).toString("base64url")}`;
+  const invitation: Invitation = {
+    id: id(),
+    email,
+    name: b.name === undefined ? email : field(b, "name", 120),
+    role,
+    invitedAt: now(),
+    tokenHash: digest(token),
+    expiresAt: new Date(Date.now() + INVITE_TTL_MS).toISOString(),
+  };
+  w.invitations = [...(w.invitations ?? []).filter((entry) => entry.email !== email), invitation];
+  // The fragment keeps the token out of request logs and Referer headers.
+  return Response.json(
+    { member: invitationView(invitation), inviteUrl: `${origin}/invite#${token}` },
+    { status: 201 },
+  );
+}
+
+/** Finds the invitation a link token names, for the signed-in account it was addressed to. */
+export function findInvitation(state: Catalog, u: User, b: Record<string, unknown>) {
+  const token = field(b, "token", 128);
+  const hash = INVITE_TOKEN.test(token) ? digest(token) : "";
+  for (const w of state.workspaces) {
+    const invitation = w.invitations?.find((i) => i.tokenHash && sameHash(hash, i.tokenHash));
+    if (!invitation) continue;
+    if (!invitation.expiresAt || Date.parse(invitation.expiresAt) <= Date.now()) break;
+    if (invitation.email !== u.email.trim().toLowerCase())
+      fail(403, "This invitation is for a different email address");
+    return { w, invitation };
   }
-  if (w.members.some((m) => m.userId === user.id)) fail(409, "Already a member");
-  if (w.invitations) w.invitations = w.invitations.filter((entry) => entry.email !== email);
-  const member = { userId: user.id, role, joinedAt: now() };
-  w.members.push(member);
-  return Response.json({ member: view(member) }, { status: 201 });
+  return fail(404, "Unknown or expired invitation");
+}
+
+export function acceptInvitation(w: Workspace, u: User, invitation: Invitation) {
+  if (w.members.some((m) => m.userId === u.id)) fail(409, "Already a member");
+  w.invitations = (w.invitations ?? []).filter((entry) => entry !== invitation);
+  w.members.push({ userId: u.id, role: invitation.role, joinedAt: now() });
 }
 
 // Run after confirming ownership, under the same catalog lock as family revocation.

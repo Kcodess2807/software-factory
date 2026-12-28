@@ -182,7 +182,13 @@ async function setup() {
     await author<{ workspace: { id: string } }>("/api/hosted/workspaces", { name: "Team" }, 201)
   ).workspace.id;
   const base = "/api/hosted/workspaces/" + ws;
-  await author(base + "/members", { email: reviewer, role: "reviewer" }, 201);
+  const { inviteUrl } = await author<{ inviteUrl: string }>(
+    base + "/members",
+    { email: reviewer, role: "reviewer" },
+    201,
+  );
+  const token = new URL(inviteUrl).hash.slice(1);
+  await webReviewer("/api/hosted/invitations/accept", { token }, 200);
   await author(base + "/repos", repo, 201);
   await author(base + "/model-keys", model, 200, "PUT");
   await webReviewer(base + "/select", {}, 200);

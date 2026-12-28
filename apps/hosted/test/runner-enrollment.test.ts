@@ -185,7 +185,7 @@ it("approves a browser device login once, by role, and delivers the token once",
     const other = f.client(),
       email = `${role}@example.test`;
     await other.register(email);
-    await c.json("POST", `/api/hosted/workspaces/${w.id}/members`, { email, role }, 201);
+    await c.addMember(w.id, other, { email, role });
     return other;
   };
   const nonApprovers = [];
@@ -310,12 +310,7 @@ it("rate-limits failed device approvals per client and user", async () => {
 
   const other = f.client();
   await other.register("other@example.test");
-  await c.json(
-    "POST",
-    `/api/hosted/workspaces/${w.id}/members`,
-    { email: "other@example.test", role: "maintainer" },
-    201,
-  );
+  await c.addMember(w.id, other, { email: "other@example.test", role: "maintainer" });
 
   const cookieOf = (client: ReturnType<Fixture["client"]>) =>
     [...client.jar].map(([k, v]) => `${k}=${v}`).join("; ");

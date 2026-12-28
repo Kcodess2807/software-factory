@@ -44,7 +44,7 @@ export async function fixture(options: HostedOptions = {}) {
       return data as T;
     }
     const register = (email = "owner@example.test") =>
-      json(
+      json<{ user: { id: string } }>(
         "POST",
         "/api/hosted/auth/register",
         { email, name: "Test User", password: "test-password" },
@@ -53,7 +53,22 @@ export async function fixture(options: HostedOptions = {}) {
     const workspace = async (name = "Acme") =>
       (await json<{ workspace: { id: string } }>("POST", "/api/hosted/workspaces", { name }, 201))
         .workspace;
-    return { request, json, register, workspace, jar };
+    /** Invites the other client's address and accepts the link as them. */
+    async function addMember(
+      workspaceId: string,
+      other: { json: typeof json },
+      member: { email: string; role: string },
+    ) {
+      const { inviteUrl } = await json<{ inviteUrl: string }>(
+        "POST",
+        `/api/hosted/workspaces/${workspaceId}/members`,
+        member,
+        201,
+      );
+      const token = new URL(inviteUrl).hash.slice(1);
+      await other.json("POST", "/api/hosted/invitations/accept", { token });
+    }
+    return { request, json, register, workspace, addMember, jar };
   }
   let stopped = false;
   async function stop() {

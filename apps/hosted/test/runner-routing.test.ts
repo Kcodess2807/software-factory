@@ -15,7 +15,7 @@ it("leases only compatible work even when a teammate's runner polls first", asyn
     const root = `/api/hosted/workspaces/${id}`;
     const email = "teammate@example.test";
     await teammate.register(email);
-    await owner.json("POST", root + "/members", { email, role: "maintainer" }, 201);
+    await owner.addMember(id, teammate, { email, role: "maintainer" });
     await teammate.json("POST", root + "/select", {});
     for (const fullName of [repo.fullName, "acme/web"])
       await owner.json("POST", root + "/repos", { ...repo, fullName }, 201);

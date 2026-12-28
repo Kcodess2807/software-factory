@@ -217,7 +217,7 @@ it("checks the email and password, protects sole owners and leaves other account
   const email = "other@example.test";
   await other.register(email);
   const members = "/api/hosted/workspaces/" + workspaceId + "/members";
-  await owner.json("POST", members, { email, role: "maintainer" }, 201);
+  await owner.addMember(workspaceId, other, { email, role: "maintainer" });
   const del = (input: unknown) => request("DELETE", routes.accountDelete, input);
   expect((await del({ confirmEmail: email })).status).toBe(400);
   expect((await del({ confirmEmail: account.email, password: "wrong" })).status).toBe(401);

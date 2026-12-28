@@ -500,8 +500,9 @@ it("scopes mobile work and steering by role and preserves quoted guidance", asyn
   for (const role of ["viewer", "reviewer", "maintainer", "admin", "owner"]) {
     const email = role + "@example.test";
     if (role !== "owner") {
-      await f.client().register(email);
-      await browser.json("POST", root + "/members", { email, role }, 201);
+      const other = f.client();
+      await other.register(email);
+      await browser.addMember(w.id, other, { email, role });
     }
     const headers = {
       ...bearer(await login({ email })),

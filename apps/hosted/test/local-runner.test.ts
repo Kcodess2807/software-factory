@@ -87,7 +87,7 @@ it("enrolls with a one-time token, enforces roles and host checks, and revokes i
       const other = f.client(),
         email = `${role}@example.test`;
       await other.register(email);
-      await c.json("POST", `${root}/members`, { email, role }, 201);
+      await c.addMember(id, other, { email, role });
       await other.json("GET", path);
       if (role === "maintainer") {
         const row = await enroll(other, id);
@@ -519,7 +519,7 @@ it("reassigns an expired lease and requires a different eligible reviewer in a s
     const root = `/api/hosted/workspaces/${w.id}`,
       email = "second@example.test";
     await reviewer.register(email);
-    await c.json("POST", `${root}/members`, { email, role: "reviewer" }, 201);
+    await c.addMember(w.id, reviewer, { email, role: "reviewer" });
     await reviewer.json("POST", `${root}/select`, {});
     await c.json("POST", `${root}/repos`, repo, 201);
     const first = await enroll(c, w.id),
