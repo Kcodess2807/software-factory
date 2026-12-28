@@ -43,8 +43,27 @@ const ALLOWED = new Set([
 const INCOMPATIBLE =
   /^(A?GPL|LGPL|SSPL|BUSL|CC-BY-NC|CC-BY-SA|Commercial|PROPRIETARY|UNLICEN[CS]ED)/i;
 
+/** Sentry's upload tools. Bun installs only the platform package that matches the machine. */
+const SENTRY_UPLOAD_TOOLS = [
+  ...["2.58.6", "3.8.2"].flatMap((version) =>
+    [
+      "",
+      "-darwin",
+      "-linux-arm",
+      "-linux-arm64",
+      "-linux-i686",
+      "-linux-x64",
+      "-win32-arm64",
+      "-win32-i686",
+      "-win32-x64",
+    ].map((platform) => [`@sentry/cli${platform}@${version}`, "FSL-1.1-MIT"]),
+  ),
+  ["sentry@0.50.0", "FSL-1.1-Apache-2.0"],
+  ["sentry@4.9.0", "FSL-1.1-Apache-2.0"],
+];
+
 /**
- * Reviewed exceptions, keyed by "name@version". Empty today. Each entry needs a reason.
+ * Reviewed exceptions, keyed by "name@version". Each entry needs a reason.
  * Example: "some-package@1.2.3": { license: "LGPL-2.1", reason: "dynamically linked, reviewed 2026-12-01" }
  */
 const EXCEPTIONS: Record<string, { license: string; reason: string }> = {
@@ -67,6 +86,16 @@ const EXCEPTIONS: Record<string, { license: string; reason: string }> = {
     license: "OFL-1.1",
     reason: "brand font bundled unmodified in apps/web, reviewed 2026-12-08",
   },
+  ...Object.fromEntries(
+    SENTRY_UPLOAD_TOOLS.map(([id, license]) => [
+      id,
+      {
+        license,
+        reason:
+          "source-available (it bars competing products); build-time source map upload only, never shipped or redistributed, reviewed 2026-12-27",
+      },
+    ]),
+  ),
 };
 
 /** Packages in this workspace are ours: Apache-2.0, the repo's license (LICENSE). */

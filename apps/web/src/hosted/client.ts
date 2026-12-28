@@ -18,6 +18,7 @@ export type WorkspaceSummary = {
 export type HostedSessionResponse = {
   hosted: true;
   replay?: { token: string; host: string };
+  sentry?: { dsn: string; environment: string; release?: string };
   version: string;
   executorMode: "simulated" | "e2b" | "vercel" | "byo_worker";
   storageMode: "postgres" | "sqlite";

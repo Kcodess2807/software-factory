@@ -75,6 +75,28 @@ APP_ENV=preview APP_IOS_WIDGETS=1 APPLE_TEAM_ID=<TEAM_ID> APP_SERVER_ORIGIN=http
 
 4. Set `APP_IOS_WIDGETS=1` in the EAS environment (`preview` / `production`) or GitHub Actions release environment so EAS Build runs `@bacons/apple-targets` during remote prebuild and signs the `.appex` extension with the widget provisioning profile.
 
+### Optional Sentry error reporting
+
+Set these in the EAS environment for the profile. Without `APP_SENTRY_DSN` the app reports nothing.
+
+| EAS variable | Visibility | Value |
+| --- | --- | --- |
+| `APP_SENTRY_DSN` | Plain text | DSN of a React Native Sentry project. It ships inside the app. |
+| `SENTRY_ORG`, `SENTRY_PROJECT` | Plain text | Slugs from Sentry, for source map and debug symbol upload |
+| `SENTRY_AUTH_TOKEN` | Secret | [Organization auth token](https://docs.sentry.io/account/auth-tokens/) for the upload |
+
+The build uploads source maps and symbols only when it has the last three. An upload failure fails the
+build. Set `SENTRY_ALLOW_FAILURE=true` to continue without readable stack traces.
+
+The app records crashes, unhandled errors, and one trace in ten in production. When an error happens it also
+sends a replay of the surrounding screens with all text, images and icons masked. Touches keep component
+names and drop labels. Requests drop query strings.
+
+Before the first store build with a DSN, copy the crash report and approximate location rows from
+[store-metadata.md](store-metadata.md#app-privacy-and-data-safety) into both store questionnaires. Sentry
+stores each user's city, worked out from their IP address, unless you add the
+[scrubbing rule](../deploy-render.md#optional-sentry-error-reporting).
+
 ### Configure and dispatch Mobile Release
 
 1. Create GitHub environments `mobile-preview` and `mobile-production`. Restrict deployments to trusted release refs and limit access to credentials. Set environment variables `APP_SERVER_ORIGIN` (bare public HTTPS origin) and `APP_IOS_WIDGETS=1` (for widget-enabled iOS builds), and set environment secret `EXPO_TOKEN` to a release automation token with access to the Expo project. The workflow passes the origin into the EAS build profile so the remote build and local Expo config use the same value.
@@ -83,7 +105,7 @@ APP_ENV=preview APP_IOS_WIDGETS=1 APPLE_TEAM_ID=<TEAM_ID> APP_SERVER_ORIGIN=http
    - `apps/mobile/eas.json` profile (`preview` / `production`) has `autoIncrement: true`, `APP_APNS_ENVIRONMENT=production` for store profiles, and exact `APP_SERVER_ORIGIN`.
    - `eas credentials --platform ios` shows valid, non-expired Distribution certificates and App Store provisioning profiles for BOTH `<bundleId>` and `<bundleId>.widget` with matching App Group entitlements.
    - `expo-updates` is **not** installed (App Store Guideline 2.5.2 compliance).
-   - Both the main app Privacy Manifest (`CA92.1`, `1C8F.1`, `C617.1`, `NSPrivacyTracking: false`) and `targets/widget/PrivacyInfo.xcprivacy` (`1C8F.1`, `NSPrivacyTracking: false`) are present in the compiled IPA.
+   - Both the main app Privacy Manifest (`CA92.1`, `1C8F.1`, `C617.1`, `35F9.1`, `NSPrivacyTracking: false`) and `targets/widget/PrivacyInfo.xcprivacy` (`1C8F.1`, `NSPrivacyTracking: false`) are present in the compiled IPA.
    - Export compliance declaration (`usesNonExemptEncryption` in `app.config.ts` and App Store Connect) is re-confirmed if end-to-end encrypted QR pairing (`X25519` + `ChaCha20-Poly1305`) is enabled in this build (ADR-0031 Condition 5).
 4. In Actions → **Mobile Release** → **Run workflow**, select a trusted ref, `preview` or `production`, and `all`, `ios`, or `android`. Start with `submit=false` to verify native signing (including nested `.appex` signing) and artifact creation. With `submit=true`, the run builds new artifacts, waits for the selected builds to finish, and submits by their exact EAS build IDs. Record the source SHA, EAS build IDs, platform build numbers, hosted origin, and submission status. Use the EAS dashboard to monitor a remote build if its GitHub job times out. If upload fails after a successful build, inspect the submission and retry only the missing upload with the original build ID and corresponding profile credentials.
 

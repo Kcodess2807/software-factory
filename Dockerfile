@@ -10,10 +10,16 @@ RUN bun install --frozen-lockfile
 COPY --parents ./packages/*/src ./schemas ./tsconfig.base.json ./
 COPY --parents ./apps/web/index.html ./apps/web/public ./apps/web/src \
     ./apps/web/tsconfig.json ./apps/web/vite.config.ts ./
-RUN bun run web:build
+# Optional source map upload. The token is a build secret and never reaches an image layer.
+ARG SENTRY_ORG
+ARG SENTRY_WEB_PROJECT
+RUN --mount=type=secret,id=sentry-auth-token \
+    SENTRY_AUTH_TOKEN="$(cat /run/secrets/sentry-auth-token 2>/dev/null)" bun run web:build
 
 FROM manifests AS production-deps
-RUN bun install --frozen-lockfile --production
+# The mobile app's Sentry upload tools are build-time only.
+RUN bun install --frozen-lockfile --production && \
+    find node_modules \( -path '*/@sentry/cli*' -o -path '*/node_modules/sentry' \) -prune -exec rm -rf {} +
 
 FROM oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b AS runtime
 WORKDIR /app

@@ -3,6 +3,7 @@ import { useMemo, useState } from "react";
 import { StatusBar } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { MobileSessionProvider, useMobileSession } from "../src/auth/context.tsx";
+import { withSentry } from "../src/monitoring/sentry.ts";
 import { MobileNotificationsProvider } from "../src/notifications/context.tsx";
 import { createNotificationsController } from "../src/notifications/controller.ts";
 import { nativePush, serverOrigin } from "../src/notifications/native.ts";
@@ -60,7 +61,7 @@ function AppStack() {
   );
 }
 
-export default function RootLayout() {
+function RootLayout() {
   const [notifications] = useState(() => createNotificationsController(nativePush, serverOrigin));
   const [widgets] = useState(() => createWidgetSyncController({ bridge: widgetBridge }));
   return (
@@ -87,3 +88,5 @@ export default function RootLayout() {
     </SafeAreaProvider>
   );
 }
+
+export default withSentry(RootLayout);

@@ -44,6 +44,11 @@ services:
         generateValue: true
       - key: HOSTED_PUBLIC_ORIGIN
         sync: false
+      # Optional error reporting. See docs/deploy-render.md.
+      - key: HOSTED_SENTRY_DSN
+        sync: false
+      - key: HOSTED_SENTRY_WEB_DSN
+        sync: false
       - key: E2B_API_KEY
         sync: false
       - key: VERCEL_TOKEN

@@ -34,6 +34,7 @@ import { fail, field, id, runnerStatus, type Workspace } from "./model.ts";
 import { approvalEligible, runOwnerEligible } from "./owner-authority.ts";
 import type { HostedGovernanceOptions } from "./phase5-governance.ts";
 import { dispatchRunPush } from "./push.ts";
+import { captureError, reportError } from "./report.ts";
 import { runClaims, Unstarted } from "./run-claims.ts";
 import { runnerFailureMessages } from "./runner-failures.ts";
 import {
@@ -118,7 +119,7 @@ export function coordinator(
     const result = await store.transaction((tx) => withWriter(tx, work));
     // The facts are committed, so a failed refresh must not report them as lost. The next command
     // or poll reads them.
-    await source.sync().catch(() => console.error("Hosted read model refresh delayed"));
+    await source.sync().catch((error) => reportError("Hosted read model refresh delayed", error));
     return result;
   }
   async function append(writer: CoreSource, b: ReturnType<typeof batch>, tx: StoreTransaction) {
@@ -328,8 +329,8 @@ export function coordinator(
       for (const update of reassigned) {
         try {
           await dispatchRunPush(store, workspace, notifier, update.facts, update.previous);
-        } catch {
-          console.error("Hosted mobile push dispatch unavailable");
+        } catch (error) {
+          reportError("Hosted mobile push dispatch unavailable", error);
         }
       }
   }
@@ -472,6 +473,9 @@ export function coordinator(
             // Stopped because another server has the run, whatever its executor made of that.
             if (controller.signal.reason instanceof Unstarted) return controller.signal.reason;
             if (closing.signal.aborted && error === closing.signal.reason) return new Unstarted();
+            // A canceled or superseded run is not a failure.
+            if (!controller.signal.aborted && !(error instanceof Superseded))
+              captureError(error, { runId });
           });
           handedOff = {
             prepare: { result, task, ownerStamp, controller },
@@ -535,6 +539,7 @@ export function coordinator(
         }
       } catch (error) {
         if (error instanceof StoreUnavailable) throw error;
+        captureError(error, { runId });
         b.facts.length = 0;
         b.add("run.status_changed", {
           runId,
@@ -600,6 +605,8 @@ export function coordinator(
           await recordReview(b, task, change, w, r);
         } catch (error) {
           if (error instanceof StoreUnavailable) throw error;
+          // Without a change, the preparation already reported why.
+          if (change) captureError(error, { runId });
           b.facts.length = 0;
           b.add("run.status_changed", {
             runId,
@@ -626,7 +633,10 @@ export function coordinator(
           } catch (error) {
             // Retry here, where the change is known. An agent's work must not be done twice, and
             // a sandbox pool refuses to reserve the same attempt again.
-            console.error("Hosted run result could not be recorded");
+            const message = "Hosted run result could not be recorded";
+            // Attempts go on for as long as the store is away, so report only the first.
+            if (attempt) console.error(message);
+            else reportError(message, error, { runId });
             // Closing waits for the store to come back, but not for one that stays away.
             if (closing.signal.aborted) giveUp ??= Date.now() + 10_000;
             if (giveUp && Date.now() > giveUp) throw error;
@@ -665,8 +675,8 @@ export function coordinator(
     if (committed && notifier) {
       try {
         await dispatchRunPush(store, workspace, notifier, committed.facts, committed.previous);
-      } catch {
-        console.error("Hosted mobile push dispatch unavailable");
+      } catch (error) {
+        reportError("Hosted mobile push dispatch unavailable", error, { runId });
       }
     }
   }
@@ -728,9 +738,11 @@ export function coordinator(
   const receipts = new Map<string, Applied>();
   const inFlight = new Set<string>();
 
-  function retry(runId: string) {
+  function retry(runId: string, error?: unknown) {
     if (closing.signal.aborted || retryTimers.has(runId)) return;
     const attempt = attempts.get(runId) ?? 0;
+    // Retries go on until the run settles, so report only what started them.
+    if (error && attempt === 0) captureError(error, { runId });
     attempts.set(runId, attempt + 1);
     wake(runId, backoff(attempt));
   }
@@ -810,7 +822,7 @@ export function coordinator(
       } catch (error) {
         if (!(error instanceof ApplyRefused)) {
           await pending(runId);
-          retry(runId);
+          retry(runId, error);
           return;
         }
         await command(async (writer, tx) => {
@@ -829,8 +841,8 @@ export function coordinator(
         return;
       }
       await recordApplied(runId, hash, applied, "action");
-    } catch {
-      retry(runId);
+    } catch (error) {
+      retry(runId, error);
     } finally {
       inFlight.delete(runId);
     }
@@ -933,9 +945,9 @@ export function coordinator(
     const job = (async () => {
       await new Promise((r) => setTimeout(r, delay));
       await advance(runId);
-    })().catch(() => {
+    })().catch((error) => {
       retry(runId);
-      console.error("Hosted run transition could not be recorded");
+      reportError("Hosted run transition could not be recorded", error, { runId });
     });
     jobs.add(job);
     void job.finally(() => jobs.delete(job));
@@ -1638,8 +1650,8 @@ export function coordinator(
       if (committed && notifier) {
         try {
           await dispatchRunPush(store, workspace, notifier, committed.facts, committed.previous);
-        } catch {
-          console.error("Hosted mobile push dispatch unavailable");
+        } catch (error) {
+          reportError("Hosted mobile push dispatch unavailable", error, { runId });
         }
       }
     },

@@ -116,6 +116,8 @@ export interface AppOptions {
   audit?: AuditExportHost;
   status?: StatusRoutesOptions;
   source: ReadModelSource;
+  /** Called with each unexpected error, and with each request the store could not serve. */
+  onError?: (error: unknown) => void;
   version: string;
   /** The local owner, returned by GET me. */
   me: Principal;
@@ -1383,9 +1385,12 @@ export function createApp(options: AppOptions) {
 
   app.onError((err, c) => {
     if (err instanceof BlobUnavailable) return error(c, 503, "blob unavailable from coordinator");
-    if (err instanceof StoreUnavailable)
+    if (err instanceof StoreUnavailable) {
+      options.onError?.(err);
       return error(c, 503, "The service is busy. Try again shortly.", { "retry-after": "5" });
+    }
     console.error("factory server: unhandled error");
+    options.onError?.(err);
     return error(c, 500, "internal error");
   });
 

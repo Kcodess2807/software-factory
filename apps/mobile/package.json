@@ -16,6 +16,7 @@
     "@agentrail/relay": "workspace:*",
     "@agentrail/sdk": "workspace:*",
     "@expo/metro-runtime": "58.0.18",
+    "@sentry/react-native": "8.41.0",
     "expo": "58.1.1",
     "expo-constants": "58.0.16",
     "expo-linking": "58.0.17",

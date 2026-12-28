@@ -85,6 +85,7 @@ import {
 } from "./phase5-governance.ts";
 import { type HostedPlacement, hostedSinks } from "./placement.ts";
 import { hostedPush, importLegacyPushDevices, type MobilePushOptions } from "./push.ts";
+import { captureError, nameRequest, reportError } from "./report.ts";
 import {
   approveRunnerDevice,
   enrollRunner,
@@ -106,6 +107,7 @@ import {
   type TransportPeer,
   workspaceName,
 } from "./security.ts";
+import { parseDsn } from "./sentry.ts";
 import { listSessions, revokePresented, revokeSession } from "./sessions.ts";
 import { catalogScope, kmsProvider, openStorage } from "./storage.ts";
 import { type MobileLinks, wellKnown } from "./well-known.ts";
@@ -132,6 +134,8 @@ export interface HostedExecutor extends BaseExecutor {
 export interface HostedOptions {
   posthogProjectToken?: string | undefined;
   posthogRegion?: string | undefined;
+  /** Error reporting from the browser. Off without a DSN. */
+  webSentry?: { dsn: string | undefined; environment: string; release?: string | undefined };
   placement?: HostedPlacement;
   dataDir?: string;
   webDir?: string;
@@ -161,6 +165,14 @@ export async function createHostedApp(options: HostedOptions = {}) {
   const replay = projectToken
     ? { token: projectToken, host: `https://${region}.i.posthog.com` }
     : undefined;
+  const webSentry = options.placement
+    ? undefined
+    : parseDsn("HOSTED_SENTRY_WEB_DSN", options.webSentry?.dsn);
+  // The browser may connect only to the services this deployment turned on.
+  const connect = [
+    ...(replay ? [replay.host, `https://${region}-assets.i.posthog.com`] : []),
+    ...(webSentry ? [webSentry.origin] : []),
+  ];
   const version = "0.2.0",
     dir = resolve(options.dataDir ?? process.env.HOSTED_DATA_DIR ?? ".factory-local/hosted"),
     webDir =
@@ -193,6 +205,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
     const tracked = work
       .catch((err) => {
         console.error("Hosted background cleanup failed", err);
+        captureError(err);
       })
       .finally(() => {
         pendingCleanup.delete(tracked);
@@ -295,6 +308,13 @@ export async function createHostedApp(options: HostedOptions = {}) {
       executorMode: mode,
       storageMode: storage.mode,
       ...(who.user && replay && { replay }),
+      ...(webSentry && {
+        sentry: {
+          dsn: webSentry.dsn,
+          environment: options.webSentry?.environment,
+          release: options.webSentry?.release,
+        },
+      }),
       user: who.user ? publicUser(who.user) : null,
       activeWorkspace: workspaces.find((w) => w.id === who.activeId) ?? null,
       workspaces,
@@ -490,10 +510,10 @@ export async function createHostedApp(options: HostedOptions = {}) {
       const association = wellKnown(path, options.mobileLinks);
       if (association) return req.method === "HEAD" ? new Response(null, association) : association;
       const file = await serveStatic(webDir, path);
-      if (replay && file.headers["content-type"]?.startsWith("text/html")) {
+      if (connect.length && file.headers["content-type"]?.startsWith("text/html")) {
         file.headers["content-security-policy"] = CSP.replace(
           "connect-src 'self'",
-          `connect-src 'self' ${replay.host} https://${region}-assets.i.posthog.com`,
+          `connect-src 'self' ${connect.join(" ")}`,
         );
       }
       return new Response(req.method === "HEAD" ? null : (file.body as Uint8Array<ArrayBuffer>), {
@@ -1010,9 +1030,12 @@ export async function createHostedApp(options: HostedOptions = {}) {
     async fetch(req: Request, peer?: TransportPeer) {
       const path = new URL(req.url).pathname;
       let res: Response;
+      nameRequest(req.method, path);
       try {
         res = await route(req, path, peer);
       } catch (err) {
+        if (!(err instanceof HttpError) || err.status >= 500)
+          reportError("Hosted request failed", err);
         res =
           err instanceof StoreUnavailable
             ? Response.json(

@@ -18,6 +18,7 @@ import {
 } from "@agentrail/store";
 import type { BlobStore } from "@agentrail/workflow";
 import pg from "pg";
+import { reportError } from "./report.ts";
 export const digest = (v: string | Uint8Array) =>
   `sha256:${createHash("sha256").update(v).digest("hex")}`;
 const awsCredentials = async () => ({
@@ -153,7 +154,7 @@ export async function openStorage(dir: string) {
         query_timeout: 10_000,
       });
       // Without a listener, the database closing an idle connection ends the process.
-      pool.on("error", () => console.error("Hosted database connection lost"));
+      pool.on("error", (error) => reportError("Hosted database connection lost", error));
       return pool;
     });
     const [pool, catalogPool, admin] = pools as [pg.Pool, pg.Pool, pg.Pool];
