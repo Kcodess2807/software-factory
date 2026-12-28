@@ -70,3 +70,14 @@ it("gives back a failed run's slot and forgets a run canceled while waiting", as
   expect(await slots("a", never, async () => "next")).toBe("next");
   expect(ran).toBe(false);
 });
+
+it("lets work with a free slot start after an abort, and turns away work that would wait", async () => {
+  const slots = executionSlots({ workspace: 1, global: 1 });
+  const aborted = AbortSignal.abort(Error("closing"));
+  const gate = Promise.withResolvers<string>();
+  const first = slots("a", aborted, () => gate.promise);
+  await expect(slots("b", aborted, async () => "late")).rejects.toThrow("closing");
+  gate.resolve("finished");
+  expect(await first).toBe("finished");
+  expect(await slots("b", aborted, async () => "next")).toBe("next");
+});

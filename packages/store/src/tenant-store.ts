@@ -122,8 +122,11 @@ async function inScope<T>(
       active = false;
       // Closing the session rolls it back too, without waiting behind the unanswered statement.
       if (unavailable) throw unavailable;
-      await client.query("ROLLBACK");
-      reusable = true;
+      // COMMIT was never sent, so a failed ROLLBACK changes nothing: report what `work` did.
+      reusable = await client.query("ROLLBACK").then(
+        () => true,
+        () => false,
+      );
       throw error;
     }
     active = false;

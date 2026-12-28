@@ -59,7 +59,8 @@ export function workItemThrottle(rates: HostedLimits["workItems"]) {
 }
 
 /** Bounds how many runs execute at once, in total and per workspace. Turns are first come, first
- * served, except that a workspace at its own limit never holds up another. */
+ * served, except that a workspace at its own limit never holds up another. Aborting ends the wait
+ * for a slot: work that finds one free still starts, and work that started goes on. */
 export function executionSlots({ workspace, global }: HostedLimits["executing"]) {
   const active = new Map<string, number>();
   const waiting: { key: string; start: () => void }[] = [];
@@ -75,7 +76,6 @@ export function executionSlots({ workspace, global }: HostedLimits["executing"])
     }
   }
   return async <T>(key: string, signal: AbortSignal, work: () => Promise<T>) => {
-    signal.throwIfAborted();
     await new Promise<void>((resolve, reject) => {
       const entry = {
         key,
@@ -91,6 +91,7 @@ export function executionSlots({ workspace, global }: HostedLimits["executing"])
       signal.addEventListener("abort", abandon, { once: true });
       waiting.push(entry);
       next();
+      if (signal.aborted && waiting.includes(entry)) abandon();
     });
     try {
       return await work();

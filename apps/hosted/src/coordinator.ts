@@ -55,7 +55,8 @@ const refuse = (code: string, message: string) => ({
 /** An agent at work on a run, and what to record its result against. */
 type Handoff = {
   prepare: {
-    result: Promise<Change | undefined>;
+    /** "unstarted": the server closed first. Undefined: the agent failed. */
+    result: Promise<Change | "unstarted" | undefined>;
     task: Task;
     ownerStamp: string | undefined;
     controller: AbortController;
@@ -365,8 +366,13 @@ export function coordinator(
     controller: AbortController,
   ) {
     const { signal } = controller;
+    // Closing finishes the runs that have a slot, and leaves those still waiting for one.
+    const waiting = AbortSignal.any([signal, closing.signal]);
     const prepare = () =>
-      limits.slots(`${task.tenantId}/${task.teamId}`, signal, () => executor.prepare(task, signal));
+      limits.slots(`${task.tenantId}/${task.teamId}`, waiting, async () => {
+        signal.throwIfAborted();
+        return executor.prepare(task, signal);
+      });
     const owner = r.workItem?.requester;
     if (!directory || owner?.kind !== "user") return prepare();
     const stopped = Promise.withResolvers<never>();
@@ -416,8 +422,8 @@ export function coordinator(
           preparing.set(runId, { revision: task.revision, controller });
           // Hand off under the workspace lock, then release it: a worker can take minutes, and
           // must not hold the lock or a database connection meanwhile.
-          const result = prepareRun(executor, request, r, ownerStamp, controller).catch(
-            () => undefined,
+          const result = prepareRun(executor, request, r, ownerStamp, controller).catch((error) =>
+            closing.signal.aborted && error === closing.signal.reason ? "unstarted" : undefined,
           );
           handedOff = {
             prepare: { result, task, ownerStamp, controller },
@@ -502,6 +508,22 @@ export function coordinator(
     if (committed && "prepare" in committed) {
       const { result, task, ownerStamp, controller } = committed.prepare;
       const change = await result;
+      // The run is still running, so the next start resumes it.
+      if (change === "unstarted") return;
+      let facts: Handoff["facts"] = [];
+      // An earlier attempt may have committed without an answer. Its reviewers are still to be told.
+      const landed = (r: RunDetailResponse) =>
+        facts.some(({ type, payload }) =>
+          type === "approval.requested"
+            ? r.events.some(
+                (e) =>
+                  e.type === type &&
+                  e.payload.approvalId === (payload as { approvalId: string }).approvalId,
+              )
+            : type === "run.status_changed" &&
+              (payload as { to: string }).to === "failed" &&
+              r.run.status === "failed",
+        );
       const record = async (writer: CoreSource, tx: StoreTransaction) => {
         const b = batch(runId),
           r = await writer.getRun(runId);
@@ -510,7 +532,7 @@ export function coordinator(
           r?.run.status !== "running" ||
           taskOf(w, r).revision !== task.revision
         )
-          return [];
+          return r && landed(r) ? facts : [];
         try {
           if (!change) throw Error("Preparation failed");
           await recordReview(b, task, change, w, r);
@@ -527,7 +549,8 @@ export function coordinator(
         }
         if (!runOwnerEligible(directory, r, ownerStamp)) cancelOwner(b, r);
         await append(writer, b, tx);
-        return b.facts;
+        facts = b.facts;
+        return facts;
       };
       // Keep the attempt marked busy until the result is committed. Late guidance
       // and a second scheduler tick must not race the handoff back to the coordinator.

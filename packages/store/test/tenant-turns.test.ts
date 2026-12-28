@@ -165,6 +165,14 @@ it("tells an unanswered statement from a refused one and from an unanswered comm
   expect(refused.sent.at(-1)).toBe("ROLLBACK");
   expect(refused.released).toEqual([false]);
 
+  // Even when the ROLLBACK after it is not answered. That session is not used again.
+  const stuck = scripted((sql) => {
+    if (sql.startsWith("INSERT")) throw duplicate;
+    if (sql === "ROLLBACK") throw timeout;
+  });
+  await expect(provisionHostedTeam(stuck.pool, scope())).rejects.toBe(duplicate);
+  expect(stuck.released).toEqual([true]);
+
   // This may have been stored. A blind retry could do it twice.
   const unknown = failing("COMMIT", timeout);
   await expect(provisionHostedTeam(unknown.pool, scope())).rejects.toBe(timeout);
