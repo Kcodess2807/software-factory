@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vitest";
 import { simulatedExecutor, type Verification } from "../src/executor.ts";
-import { createHostedApp, type HostedOptions } from "../src/index.ts";
+import { createHostedApp, type HostedLimits, type HostedOptions } from "../src/index.ts";
 export async function fixture(options: HostedOptions = {}) {
   const dir = await mkdtemp(join(tmpdir(), "sf-hosted-"));
   const app = await createHostedApp({ dataDir: dir, delayMs: 5, ...options });
@@ -90,6 +90,11 @@ export async function fixture(options: HostedOptions = {}) {
   };
 }
 export type Fixture = Awaited<ReturnType<typeof fixture>>;
+const open = { burst: 1000, perMinute: 1000 };
+/** For tests of something other than the work item throttle. */
+export const unthrottled: Partial<HostedLimits> = {
+  workItems: { user: open, workspace: open, global: open },
+};
 export const model = {
   provider: "anthropic",
   authKind: "api_key",

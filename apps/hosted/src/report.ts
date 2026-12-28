@@ -1,3 +1,4 @@
+import { StoreUnavailable } from "@agentrail/store";
 import {
   captureException,
   getActiveSpan,
@@ -9,11 +10,20 @@ import {
 /** Opaque IDs only. Never pass names, titles, repository content or credentials. */
 type Ids = { workspaceId?: string; runId?: string };
 
+const OUTAGE_REPORT_MS = 60_000;
+let outageReportedAt = 0;
+
 /**
  * Sends an unexpected error to Sentry. Does nothing unless `bin.ts` started Sentry, so tests,
- * embedders and self-hosted servers without a DSN send nothing.
+ * embedders and self-hosted servers without a DSN send nothing. While the database is away every
+ * request and retry fails, so that is sent once a minute.
  */
 export function captureError(error: unknown, ids: Ids = {}) {
+  const cause = error instanceof Error ? error.cause : undefined;
+  if (error instanceof StoreUnavailable || cause instanceof StoreUnavailable) {
+    if (Date.now() < outageReportedAt + OUTAGE_REPORT_MS) return;
+    outageReportedAt = Date.now();
+  }
   captureException(error, { tags: ids });
 }
 

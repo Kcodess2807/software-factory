@@ -6,10 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CSP } from "@agentrail/server";
+import { StoreUnavailable } from "@agentrail/store";
 import { getCurrentScope, SDK_VERSION } from "@sentry/core";
 import { afterEach, expect, it, vi } from "vitest";
 import { createHostedApp } from "../src/index.ts";
-import { routeLabel } from "../src/report.ts";
+import { captureError, routeLabel } from "../src/report.ts";
 import { parseDsn, sentryOptions } from "../src/sentry.ts";
 import { fixture, model } from "./fixture.ts";
 
@@ -84,12 +85,35 @@ it("gives the browser its DSN and allows only that connection", async () => {
   ).rejects.toThrow("HOSTED_SENTRY_WEB_DSN");
 });
 
-it("captures unexpected errors and leaves refusals alone", async () => {
+function captures() {
   const captured = vi.fn();
   const scope = getCurrentScope();
   const previous = scope.getClient();
   scope.setClient({ captureException: captured } as never);
   cleanup.push(() => scope.setClient(previous));
+  return captured;
+}
+
+it("captures a database outage once a minute and every other error", () => {
+  const captured = captures();
+  let now = Date.now() + 3_600_000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  cleanup.push(() => clock.mockRestore());
+  const outage = () => captureError(new StoreUnavailable("no connection"));
+  outage();
+  outage();
+  captureError(new Error("not started", { cause: new StoreUnavailable("no answer") }));
+  expect(captured).toHaveBeenCalledTimes(1);
+  captureError(Error("first"));
+  captureError(Error("second"));
+  expect(captured).toHaveBeenCalledTimes(3);
+  now += 60_000;
+  outage();
+  expect(captured).toHaveBeenCalledTimes(4);
+});
+
+it("captures unexpected errors and leaves refusals alone", async () => {
+  const captured = captures();
 
   const f = await fixture({
     verifyCredential: async () => {
