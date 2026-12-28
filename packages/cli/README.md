@@ -475,8 +475,8 @@ factory up --agents --forge bitbucket --repo acme/tools
 `BITBUCKET_TOKEN` is an access token. The factory reads the account it acts as from the token. A
 repository or workspace access token that may not read its own account needs
 `BITBUCKET_BOT_UUID`, the UUID of the account the token acts as. Startup fails when neither gives
-an account, when the variable is not a UUID, and when it names another account than the token's.
-An account known only by its UUID signs commits as `Software Factory`.
+an account and when the variable is not a UUID. It also refuses a UUID of another account, but
+only when Bitbucket shows the token's account; otherwise the UUID is used unchecked. An account known only by its UUID signs commits as `Software Factory`.
 
 The token's user is the factory's bot and commit author. Workflows run against the project's
 default branch and use the forge's effectors (`gitlab.open_merge_request`,
