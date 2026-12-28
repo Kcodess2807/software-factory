@@ -28,6 +28,45 @@ export function deriveTeamLockKey(tenantId: string, teamId: string) {
 }
 const setScope = "SELECT set_config('app.tenant_id',$1,true), set_config('app.team_id',$2,true)";
 
+/** No connection, or no turn at the scope's lock, in time. Nothing was read or written: retry. */
+export class StoreUnavailable extends Error {}
+
+/** Runs one transaction per scope at a time. The scope's advisory lock allows no more anyway, but
+ * a transaction waiting there holds a pooled connection: a burst on one team would take the whole
+ * pool, and starve every other team, while it queued for its own lock. Here it holds nothing. */
+function scopeTurns(maxWaitMs: number) {
+  const busy = new Map<string, (() => void)[]>();
+  function take(key: string) {
+    const waiting = busy.get(key);
+    if (!waiting) {
+      busy.set(key, []);
+      return;
+    }
+    return new Promise<void>((resolve, reject) => {
+      const start = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        waiting.splice(waiting.indexOf(start), 1);
+        reject(new StoreUnavailable("timed out waiting for the team's store"));
+      }, maxWaitMs);
+      waiting.push(start);
+    });
+  }
+  return async <T>(scope: TeamScope, work: () => Promise<T>) => {
+    const key = deriveTeamLockKey(scope.tenantId, scope.teamId).toString();
+    await take(key);
+    try {
+      return await work();
+    } finally {
+      const next = busy.get(key)?.shift();
+      if (next) next();
+      else busy.delete(key);
+    }
+  };
+}
+
 /** The caller owns a dedicated pool (sf_app for transactions or sf_provision for provisioning).
  * A broken COMMIT or ROLLBACK must never return a session of uncertain state to that pool. */
 async function inScope<T>(
@@ -37,7 +76,13 @@ async function inScope<T>(
 ) {
   const { tenantId, teamId } = validatedScope(scope);
   const key = deriveTeamLockKey(tenantId, teamId).toString();
-  const client = await pool.connect();
+  const client = await pool.connect().catch((cause) => {
+    throw new StoreUnavailable("no database connection", { cause });
+  });
+  // A lost connection fails the query in progress or the next one. Its event has no other
+  // listener while the client is checked out, and unheard it would end the process.
+  const lost = () => {};
+  client.on("error", lost);
   let reusable = false;
   let active = true;
   try {
@@ -63,6 +108,7 @@ async function inScope<T>(
     return result;
   } finally {
     active = false;
+    client.off("error", lost);
     client.release(!reusable);
   }
 }
@@ -76,19 +122,25 @@ export const provisionHostedTeam = (pool: pg.Pool, scope: TeamScope) =>
 
 export class TenantScopedStore {
   readonly #pool: pg.Pool;
-  private constructor(pool: pg.Pool) {
+  readonly #inTurn: ReturnType<typeof scopeTurns>;
+  private constructor(pool: pg.Pool, maxWaitMs: number) {
     this.#pool = pool;
+    this.#inTurn = scopeTurns(maxWaitMs);
   }
-  static async open(pool: pg.Pool) {
+  static async open(pool: pg.Pool, { maxWaitMs = 15_000 } = {}) {
     await verifyRlsCatalog(pool);
-    return new TenantScopedStore(pool);
+    return new TenantScopedStore(pool, maxWaitMs);
   }
-  transaction<T>(scope: TeamScope, work: (tx: TenantTransaction) => Promise<T>) {
-    return inScope(this.#pool, scope, async (query) => {
-      const tx = hostedOperations(query);
-      await tx.schema?.();
-      return work(tx);
-    });
+  /** Never start one inside another transaction of the same scope. Nesting a different scope is
+   * safe only through a store on another pool: this one may have no connection left to give. */
+  async transaction<T>(scope: TeamScope, work: (tx: TenantTransaction) => Promise<T>) {
+    return this.#inTurn(validatedScope(scope), () =>
+      inScope(this.#pool, scope, async (query) => {
+        const tx = hostedOperations(query);
+        await tx.schema?.();
+        return work(tx);
+      }),
+    );
   }
   /** Engine-facing view. The hosted service retains ownership of the shared pool. */
   bind(

@@ -1,6 +1,6 @@
 import type { WorkItemCreated } from "@agentrail/contracts";
 import { expect, it } from "vitest";
-import { type Fixture, fixture, model, repo } from "./fixture.ts";
+import { type Fixture, fixture, model, repo, unthrottled } from "./fixture.ts";
 
 type Client = ReturnType<Fixture["client"]>;
 const workItems = "/api/v0/work-items";
@@ -13,7 +13,7 @@ async function submit(c: Client, key: string, body: unknown = form) {
 }
 
 it("deduplicates concurrent submissions by requester and key and rejects conflicting retries", async () => {
-  const f = await fixture({ executorMode: "simulated" });
+  const f = await fixture({ executorMode: "simulated", limits: unthrottled });
   try {
     const owner = f.client();
     await owner.register();

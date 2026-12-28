@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { KmsProvider } from "@agentrail/blobs";
 import {
+  API_ROUTES,
   HOSTED_MOBILE_ROUTES,
   MOBILE_WORKSPACE_HEADER,
   type MobileLiveActivityRegistrationRequest,
@@ -11,7 +12,7 @@ import {
 } from "@agentrail/contracts";
 import { CSP, HSTS_HEADER, SECURITY_HEADERS, serveStatic, statusRoutes } from "@agentrail/server";
 import { readBytes } from "@agentrail/server/body";
-import type { StoreTransaction } from "@agentrail/store";
+import { type StoreTransaction, StoreUnavailable } from "@agentrail/store";
 import { Hono } from "hono";
 import {
   auth,
@@ -34,6 +35,7 @@ import {
   type Task,
 } from "./executor.ts";
 import { authenticateDelivery } from "./ingress.ts";
+import { defaultLimits, executionSlots, type HostedLimits, workItemThrottle } from "./limits.ts";
 import { endLiveActivities, watchActivities } from "./live-activities.ts";
 import { sessionStream } from "./live-session.ts";
 import {
@@ -108,6 +110,7 @@ import { type MobileLinks, wellKnown } from "./well-known.ts";
 import { widgetSnapshot } from "./widget.ts";
 
 export { ApplyRefused, type PoolDriver } from "./executor.ts";
+export type { HostedLimits } from "./limits.ts";
 export * from "./owner-authority.ts";
 export type {
   HostedChangeGroups,
@@ -137,6 +140,7 @@ export interface HostedOptions {
   governance?: HostedGovernanceOptions;
   coordination?: HostedCoordinationOptions;
   delayMs?: number;
+  limits?: Partial<HostedLimits>;
   executorMode?: Mode;
   executor?: HostedExecutor;
   poolDriver?: PoolDriver;
@@ -172,6 +176,9 @@ export async function createHostedApp(options: HostedOptions = {}) {
   const delay = options.delayMs ?? Number(process.env.HOSTED_SIMULATION_DELAY_MS ?? 400);
   if (!Number.isFinite(delay) || delay < 0) throw Error("Invalid run delay");
 
+  const limits = { ...defaultLimits, ...options.limits };
+  const slots = executionSlots(limits.executing);
+  const newWork = workItemThrottle(limits.workItems);
   const loginThrottle = createMobileLoginThrottle();
   const deleteThrottle = createMobileLoginThrottle();
   const ssoThrottle = createMobileLoginThrottle();
@@ -323,6 +330,7 @@ export async function createHostedApp(options: HostedOptions = {}) {
         w.appReviewDemo ? { ...options, executor: simulatedExecutor() } : options,
         w.appReviewDemo ? "simulated" : mode,
         delay,
+        { slots, unfinishedRuns: limits.unfinishedRuns },
         version,
         push.notifier,
         directory,
@@ -723,6 +731,18 @@ export async function createHostedApp(options: HostedOptions = {}) {
       const write = ["GET", "HEAD"].includes(req.method)
         ? undefined
         : await authorizeWrite(req, path, role, !!bearer);
+      if (path === API_ROUTES.workItems && write) {
+        const seconds = newWork(user.id, w.id);
+        if (seconds)
+          return Response.json(
+            {
+              ok: false,
+              code: "rate_limited",
+              error: `Too many new work items. Try again in ${seconds} seconds.`,
+            },
+            { status: 429, headers: { "retry-after": String(seconds) } },
+          );
+      }
       const rt = await activeRuntime(w);
       const response = await actionContext.run(
         { viewed, ...(write?.feedback && { feedback: write.feedback }) },
@@ -985,10 +1005,16 @@ export async function createHostedApp(options: HostedOptions = {}) {
       try {
         res = await route(req, path, peer);
       } catch (err) {
-        res = Response.json(
-          { error: err instanceof HttpError ? err.message : "Internal error" },
-          { status: err instanceof HttpError ? err.status : 500 },
-        );
+        res =
+          err instanceof StoreUnavailable
+            ? Response.json(
+                { error: "The service is busy. Try again shortly." },
+                { status: 503, headers: { "retry-after": "5" } },
+              )
+            : Response.json(
+                { error: err instanceof HttpError ? err.message : "Internal error" },
+                { status: err instanceof HttpError ? err.status : 500 },
+              );
       }
       for (const [k, v] of Object.entries(SECURITY_HEADERS))
         if (!res.headers.has(k)) res.headers.set(k, v);

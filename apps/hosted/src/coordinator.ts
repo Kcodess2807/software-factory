@@ -3,7 +3,7 @@ import type { Principal, RunCreatedPayload, RunDetailResponse } from "@agentrail
 import type { JiraWorkItem } from "@agentrail/intake";
 import type { Notifier } from "@agentrail/notify";
 import { type AppOptions, blobPolicies, type CoreSource, coreSource } from "@agentrail/server";
-import type { EventStore, StoreTransaction } from "@agentrail/store";
+import { type EventStore, type StoreTransaction, StoreUnavailable } from "@agentrail/store";
 import { type BlobStore, digestOf, TERMINAL, type WorkItemRequest } from "@agentrail/workflow";
 import {
   batch,
@@ -27,6 +27,7 @@ import {
   simulatedApply,
   type Task,
 } from "./executor.ts";
+import type { RunLimits } from "./limits.ts";
 import { actionContext } from "./mobile-scope.ts";
 import { fail, field, id, runnerStatus, type Workspace } from "./model.ts";
 import { approvalEligible, runOwnerEligible } from "./owner-authority.ts";
@@ -58,6 +59,7 @@ export function coordinator(
   executor: HostedExecutor | undefined,
   mode: Mode,
   delay: number,
+  limits: RunLimits,
   notifier?: Notifier,
   directory?: import("./scim.ts").HostedDirectory,
   governance?: HostedGovernanceOptions,
@@ -97,7 +99,9 @@ export function coordinator(
   }
   async function command<T>(work: (writer: CoreSource, tx: StoreTransaction) => Promise<T>) {
     const result = await store.transaction((tx) => withWriter(tx, work));
-    await source.sync();
+    // The facts are committed, so a failed refresh must not report them as lost. The next command
+    // or poll reads them.
+    await source.sync().catch(() => console.error("Hosted read model refresh delayed"));
     return result;
   }
   async function append(writer: CoreSource, b: ReturnType<typeof batch>, tx: StoreTransaction) {
@@ -345,11 +349,14 @@ export function coordinator(
     executor: HostedExecutor,
     task: Task,
     r: RunDetailResponse,
-    stamp?: string,
-    controller = new AbortController(),
+    stamp: string | undefined,
+    controller: AbortController,
   ) {
+    const { signal } = controller;
+    const prepare = () =>
+      limits.slots(`${task.tenantId}/${task.teamId}`, signal, () => executor.prepare(task, signal));
     const owner = r.workItem?.requester;
-    if (!directory || owner?.kind !== "user") return executor.prepare(task, controller.signal);
+    if (!directory || owner?.kind !== "user") return prepare();
     const stopped = Promise.withResolvers<never>();
     const stop = () => {
       controller.abort();
@@ -358,14 +365,18 @@ export function coordinator(
     const unsubscribe = directory.onRevoked(owner.id, stop);
     try {
       if (!directory.eligible(owner.id, stamp)) throw Error("Owner deprovisioned");
-      return await Promise.race([executor.prepare(task, controller.signal), stopped.promise]);
+      return await Promise.race([prepare(), stopped.promise]);
     } finally {
       unsubscribe();
     }
   }
-  const preparing = new Map<string, AbortController>();
+  const preparing = new Map<string, { revision: number; controller: AbortController }>();
   async function advance(runId: string) {
     const w = await workspace();
+    let handedOff: AbortController | undefined;
+    const release = () => {
+      if (preparing.get(runId)?.controller === handedOff) preparing.delete(runId);
+    };
     const committed = await command(async (writer, tx) => {
       const r = await writer.getRun(runId);
       if (!r || !(await allowed(tx, runId))) return;
@@ -390,18 +401,16 @@ export function coordinator(
         if (status === "running") {
           const feedback = await feedbackFor(r, tx);
           const request = { ...task, ...(feedback && { feedback }) };
-          if (withdrawal) {
-            if (preparing.has(runId)) return;
-            const controller = new AbortController();
-            preparing.set(runId, controller);
-            // Hand off under the admission lock, then release it while the worker runs.
-            const result = prepareRun(executor, request, r, ownerStamp, controller).catch(
-              () => undefined,
-            );
-            return { prepare: { result, task, ownerStamp }, facts: b.facts, previous: r };
-          }
-          const change = await prepareRun(executor, request, r, ownerStamp);
-          await recordReview(b, task, change, w, r);
+          if (preparing.get(runId)?.revision === task.revision) return;
+          const controller = new AbortController();
+          preparing.set(runId, { revision: task.revision, controller });
+          handedOff = controller;
+          // Hand off under the workspace lock, then release it: a worker can take minutes, and
+          // must not hold the lock or a database connection meanwhile.
+          const result = prepareRun(executor, request, r, ownerStamp, controller).catch(
+            () => undefined,
+          );
+          return { prepare: { result, task, ownerStamp }, facts: b.facts, previous: r };
         } else {
           const a = r.approvals?.at(-1),
             binding = a?.bindsTo.find((v) => v.name === "change");
@@ -469,6 +478,10 @@ export function coordinator(
       if (!runOwnerEligible(directory, r, ownerStamp)) cancelOwner(b, r);
       await append(writer, b, tx);
       return { facts: b.facts, previous: r };
+    }).catch((error) => {
+      handedOff?.abort();
+      release();
+      throw error;
     });
     if (committed?.prepare) {
       const { result, task, ownerStamp } = committed.prepare;
@@ -484,18 +497,24 @@ export function coordinator(
           taskOf(w, r).revision !== task.revision
         )
           return [];
-        if (!runOwnerEligible(directory, r, ownerStamp)) cancelOwner(b, r);
-        else if (change) await recordReview(b, task, change, w, r);
-        else
+        try {
+          if (!change) throw Error("Preparation failed");
+          await recordReview(b, task, change, w, r);
+        } catch (error) {
+          if (error instanceof StoreUnavailable) throw error;
+          b.facts.length = 0;
           b.add("run.status_changed", {
             runId,
             from: "running",
             to: "failed",
             reason: "executor_failed",
+            detail: "The executor could not complete this stage.",
           });
+        }
+        if (!runOwnerEligible(directory, r, ownerStamp)) cancelOwner(b, r);
         await append(writer, b, tx);
         return b.facts;
-      }).finally(() => preparing.delete(runId));
+      }).finally(release);
     }
     if (committed && "dispatch" in committed && committed.dispatch) {
       const { task, binding, blob, approval, run, ownerStamp, approverStamp } = committed.dispatch;
@@ -759,6 +778,8 @@ export function coordinator(
       };
     });
     if (!recovery) {
+      // Nothing to recover, but a transition that failed before its effect is still to be made.
+      await advance(runId);
       attempts.delete(runId);
       return;
     }
@@ -844,6 +865,14 @@ export function coordinator(
           return refuse("idempotency_conflict", "Idempotency key already used for different work.");
         return { runId: prior.runId, workItemId: prior.workItemId, duplicate: true };
       }
+      const unfinished = (await writer.listRuns()).filter(
+        (r) => r.status === "queued" || r.status === "running",
+      );
+      if (unfinished.length >= limits.unfinishedRuns)
+        return refuse(
+          "no_capacity",
+          "This workspace has too many unfinished runs. Wait for some to finish, or cancel them.",
+        );
       const suffix = id().replaceAll("-", ""),
         runId = `r_${suffix}`,
         workItemId = `w_${suffix}`,
@@ -1104,6 +1133,8 @@ export function coordinator(
     });
     if (!existingTx && result.ok && action.kind === "decide" && action.decision !== "reject")
       schedule(runId);
+    // Give back the slot of work nobody will review.
+    if (result.ok && action.kind === "cancel") preparing.get(runId)?.controller.abort();
     return result;
   }
   const api: NonNullable<AppOptions["coordinator"]> = {
@@ -1221,7 +1252,7 @@ export function coordinator(
       return act(args, tx);
     },
     async terminateWithdrawal(runId: string) {
-      preparing.get(runId)?.abort();
+      preparing.get(runId)?.controller.abort();
       await withdrawal!.reconcile.terminateWorker(runId);
       if (preparing.has(runId) || inFlight.has(runId))
         throw Error("Worker acknowledgement pending");

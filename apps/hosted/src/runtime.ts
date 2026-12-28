@@ -6,6 +6,7 @@ import { coordinator } from "./coordinator.ts";
 import { workflows } from "./events.ts";
 import { type Mode, pooledExecutor, simulatedExecutor } from "./executor.ts";
 import type { HostedOptions } from "./index.ts";
+import type { RunLimits } from "./limits.ts";
 import type { Role, User, Workspace } from "./model.ts";
 import { globalPolicyStore, reconcileHosted } from "./phase5-governance.ts";
 import { hostedSinks } from "./placement.ts";
@@ -21,6 +22,7 @@ export async function runtime(
   options: HostedOptions,
   mode: Mode,
   delay: number,
+  limits: RunLimits,
   version: string,
   notifier?: Notifier,
   directory?: import("./scim.ts").HostedDirectory,
@@ -57,6 +59,7 @@ export async function runtime(
       adapter,
       mode,
       delay,
+      limits,
       notifier,
       directory,
       options.governance,
