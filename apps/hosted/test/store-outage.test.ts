@@ -10,6 +10,7 @@ import { coordinator } from "../src/coordinator.ts";
 import { simulatedExecutor, type Task } from "../src/executor.ts";
 import { defaultLimits, executionSlots } from "../src/limits.ts";
 import type { Workspace } from "../src/model.ts";
+import { Unstarted } from "../src/run-claims.ts";
 import { openStorage } from "../src/storage.ts";
 
 const user = { kind: "user" as const, id: "u_owner" };
@@ -436,6 +437,39 @@ it("frees the slot of a run that is canceled on another server", async () => {
     });
     await f.reaches(next, "awaiting_approval");
     expect((await f.run(canceled)).run.status).toBe("canceled");
+  } finally {
+    await f.close();
+  }
+});
+
+it("ignores a failure from before another server took the run, even once its claim has ended", async () => {
+  const f = await start();
+  try {
+    f.agent(async ({ runId, attempt }) => {
+      if (attempt !== 1) return;
+      await f.claim(runId, "another server", -1, 2);
+      throw Error("its sandbox is gone");
+    });
+    const runId = await f.submit();
+    await f.reaches(runId, "awaiting_approval");
+    expect(f.attempts).toEqual([`${runId}-1-1`, `${runId}-1-3`]);
+  } finally {
+    await f.close();
+  }
+});
+
+it("tries a run again when there was no room for its sandbox", async () => {
+  const f = await start();
+  try {
+    let free = 0;
+    f.agent(async ({ attempt }) => {
+      if (attempt !== 1) return expect(Date.now()).toBeGreaterThanOrEqual(free);
+      free = Date.now() + 200;
+      throw new Unstarted(free);
+    });
+    const runId = await f.submit();
+    await f.reaches(runId, "awaiting_approval");
+    expect(f.attempts).toEqual([`${runId}-1-1`, `${runId}-1-2`]);
   } finally {
     await f.close();
   }
