@@ -39,11 +39,21 @@ async function start() {
       return { id, destroy: () => client.destroyById(id) } as Sandbox;
     },
   };
-  const server = (prepare: PoolDriver["prepare"], cloud: Partial<CloudClient> = {}) =>
-    pooledExecutor("e2b", storage.catalog, task, { ...simulated, prepare }, async () => ({
-      ...client,
-      ...cloud,
-    }));
+  const server = (
+    prepare: PoolDriver["prepare"],
+    cloud: Partial<CloudClient> = {},
+    { tenantId, teamId }: Task = task,
+  ) =>
+    pooledExecutor(
+      "e2b",
+      storage.catalog,
+      { tenantId, teamId },
+      { ...simulated, prepare },
+      async () => ({
+        ...client,
+        ...cloud,
+      }),
+    );
   return {
     boxes,
     server,
@@ -54,7 +64,8 @@ async function start() {
         reached.resolve();
         return never();
       };
-      const died = during === "work" ? server(hang) : server(never, { create: hang });
+      const died =
+        during === "work" ? server(hang, {}, work) : server(never, { create: hang }, work);
       await Promise.race([died.prepare(work), reached.promise]);
     },
     async close() {
@@ -86,7 +97,14 @@ it("waits for sandboxes that servers died creating, when they fill the quota", a
   const clock = vi.spyOn(Date, "now");
   try {
     const died = Date.now();
-    for (let i = 0; i < 4; i++) await f.dies("create", { ...task, runId: `run_${i}` });
+    // Another tenant's, which expires sooner but makes no room here.
+    clock.mockImplementation(() => died - 100_000);
+    await f.dies("create", { ...task, tenantId: "t_other" });
+    // Another team's, which has expired but still counts until that team clears it.
+    clock.mockImplementation(() => died - 400_000);
+    await f.dies("create", { ...task, teamId: "other" });
+    clock.mockImplementation(() => died);
+    for (let i = 0; i < 3; i++) await f.dies("create", { ...task, runId: `run_${i}` });
     const again = { ...task, runId: "run_0", attempt: 2 };
     const refused = await f
       .server(prepare)
@@ -94,8 +112,7 @@ it("waits for sandboxes that servers died creating, when they fill the quota", a
       .catch((error) => error);
     expect(refused).toBeInstanceOf(Unstarted);
     const until: number = refused.until;
-    expect(until).toBeGreaterThanOrEqual(died + 300_000);
-    expect(until).toBeLessThanOrEqual(Date.now() + 300_000);
+    expect(until).toBe(died + 300_000);
 
     clock.mockImplementation(() => until + 1_000);
     const change = await f.server(prepare).prepare({ ...again, attempt: 3 });

@@ -213,10 +213,13 @@ export function pooledExecutor(
   /** A sandbox still being created when its server died counts against the quota until it expires. */
   async function whenFree(error: unknown): Promise<never> {
     if (!(error instanceof SandboxError && error.code === "limit")) throw error;
-    const held = (await store.transaction(placements)).filter((p) => p.state !== "released");
-    throw new Unstarted(Math.min(Date.now() + ttlMs, ...held.map((p) => p.expiresAt)), {
-      cause: error,
-    });
+    const now = Date.now();
+    // The list has every tenant's placements. One that has already expired says nothing about when
+    // to try again: only its own team clears it.
+    const ends = (await store.transaction(placements))
+      .filter((p) => p.tenantId === scope.tenantId && p.state !== "released" && p.expiresAt > now)
+      .map((p) => p.expiresAt);
+    throw new Unstarted(Math.min(now + ttlMs, ...ends), { cause: error });
   }
   return {
     apply: driver.apply,
