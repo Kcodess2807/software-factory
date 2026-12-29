@@ -23,11 +23,11 @@ export interface UpArgs {
   app?: string;
   githubToken?: boolean;
   /**
-   * The forge agents work on (`--forge`, #94). Default GitHub. GitLab reads GITLAB_TOKEN and
-   * Forgejo FORGEJO_TOKEN; each works on the one `--repo`. `--forge-url` names the instance
-   * (GitLab defaults to gitlab.com; Forgejo needs it).
+   * The forge agents work on (`--forge`, #94, #103). Default GitHub. GitLab reads GITLAB_TOKEN,
+   * Forgejo FORGEJO_TOKEN and Bitbucket BITBUCKET_TOKEN; each works on the one `--repo`. `--forge-url` names the instance
+   * (GitLab defaults to gitlab.com; Forgejo needs it; Bitbucket is Bitbucket Cloud only).
    */
-  forge?: "gitlab" | "forgejo";
+  forge?: "gitlab" | "forgejo" | "bitbucket";
   forgeUrl?: string;
   port: number;
   stateDir: string | undefined;
@@ -184,8 +184,8 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
         break;
       case "--forge": {
         const v = value();
-        if (v !== "gitlab" && v !== "forgejo")
-          return { ok: false, message: "--forge expects gitlab or forgejo" };
+        if (v !== "gitlab" && v !== "forgejo" && v !== "bitbucket")
+          return { ok: false, message: "--forge expects gitlab, forgejo or bitbucket" };
         args.forge = v;
         break;
       }
@@ -434,7 +434,7 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
 }
 
 export const UP_USAGE_LINE =
-  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--local] [--max-agents <n>] [--owner <login>] [--owner-github-id <id>] [--prices <file>] [--hooks-port <n>] [--preview-ports <from-to>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>] [--web-port <n>]] [--https-port <n> --tls-cert <file> --tls-key <file> [--https-host <addr>] [--https-origin <url>]]]] [--repo owner/name]... [--app slug | --github-token | --forge gitlab|forgejo [--forge-url <url>]]]";
+  "factory up [--port <n>] [--state-dir <dir>] [--web-dir <dir>] [--ready-json] [--parent-pid <pid>] [--demo | [--verify] [--agents [--local] [--max-agents <n>] [--owner <login>] [--owner-github-id <id>] [--prices <file>] [--hooks-port <n>] [--preview-ports <from-to>] [--dev-unsafe-local-sandbox] [--serve-workers [--node <id>] [--sync-socket <path>] [--tailnet-socket <path> [--sync-port <n>] [--data-plane-port <n>] [--web-port <n>]] [--https-port <n> --tls-cert <file> --tls-key <file> [--https-host <addr>] [--https-origin <url>]]]] [--repo owner/name]... [--app slug | --github-token | --forge gitlab|forgejo|bitbucket [--forge-url <url>]]]";
 
 export function forgeModeError(args: UpArgs): string | undefined {
   if (args.forgeUrl && !args.forge) return "--forge-url requires --forge";
@@ -443,10 +443,12 @@ export function forgeModeError(args: UpArgs): string | undefined {
   if (args.local) return "--forge works on a remote repository and cannot be combined with --local";
   if (args.verify) return "--verify polls GitHub and cannot be combined with --forge";
   if (args.app || args.githubToken)
-    return `--app and --github-token are GitHub's; --forge ${args.forge} reads ${args.forge === "gitlab" ? "GITLAB_TOKEN" : "FORGEJO_TOKEN"}`;
+    return `--app and --github-token are GitHub's; --forge ${args.forge} reads ${args.forge.toUpperCase()}_TOKEN`;
   if (args.serveWorkers) return "--forge cannot serve remote workers yet";
   if (args.repos?.length !== 1) return `--forge ${args.forge} needs exactly one --repo owner/name`;
   if (args.forge === "forgejo" && !args.forgeUrl) return "--forge forgejo needs --forge-url";
+  if (args.forge === "bitbucket" && args.forgeUrl)
+    return "--forge bitbucket works on Bitbucket Cloud and takes no --forge-url";
 }
 
 export function localModeError(args: UpArgs): string | undefined {
@@ -528,6 +530,8 @@ up options:
   --forge gitlab     With --agents and one --repo group/project, work on GitLab instead of GitHub,
                      as the user of GITLAB_TOKEN. Merges and reverts are refused for now.
   --forge forgejo    The same for Forgejo, as the user of FORGEJO_TOKEN (needs --forge-url).
+  --forge bitbucket  The same for Bitbucket Cloud (--repo workspace/repository), as the account
+                     of BITBUCKET_TOKEN, or BITBUCKET_BOT_UUID if the token can't read it.
   --forge-url <url>  The GitLab or Forgejo instance (GitLab's default https://gitlab.com).
   --demo             Serve demo verification runs from an in-memory store. Nothing is
                      written to the state directory.

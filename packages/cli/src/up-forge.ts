@@ -1,6 +1,7 @@
 /**
- * `factory up --agents --forge gitlab|forgejo` (#94): the repository, bot, Git credential and
- * effectors of a GitLab project (here) or a Forgejo repository (up-forgejo.ts). GitHub stays the default and keeps its own path; with `--forge` there is no
+ * `factory up --agents --forge gitlab|forgejo|bitbucket` (#94, #103): the repository, bot, Git
+ * credential and effectors of a GitLab project (here), a Forgejo repository (up-forgejo.ts) or a
+ * Bitbucket Cloud repository (up-bitbucket.ts). GitHub stays the default and keeps its own path; with `--forge` there is no
  * GitHub connection at all, so nothing here falls back to GitHub's API.
  *
  * The token comes from GITLAB_TOKEN, never from the command line. Merges and reverts refuse until
@@ -17,6 +18,16 @@ import {
 } from "@agentrail/forges";
 import type { GitAuth } from "@agentrail/verify";
 import type { Effector, RepoInfo } from "@agentrail/workflow";
+import {
+  BITBUCKET_EFFECTOR_SHAPES,
+  BITBUCKET_TOKEN_ENV,
+  BITBUCKET_URL,
+  type BitbucketForge,
+  bitbucketEffectors,
+  bitbucketGitAuth,
+  bitbucketRepoResolver,
+  connectBitbucket,
+} from "./up-bitbucket.ts";
 import {
   connectForgejo,
   FORGEJO_EFFECTOR_SHAPES,
@@ -351,27 +362,55 @@ export const fileIo = {
   },
 };
 
-/** The forge `--forge` names (#94): GitLab's or Forgejo's project, bot and credential. */
-export type Forge = GitLabForge | ForgejoForge;
+/** The forge `--forge` names (#94, #103): its project, bot and credential. */
+export type Forge = GitLabForge | ForgejoForge | BitbucketForge;
 
 /** Where each forge's token is read from: never the command line. */
-export const FORGE_TOKEN_ENV = { gitlab: GITLAB_TOKEN_ENV, forgejo: FORGEJO_TOKEN_ENV } as const;
+export const FORGE_TOKEN_ENV = {
+  gitlab: GITLAB_TOKEN_ENV,
+  forgejo: FORGEJO_TOKEN_ENV,
+  bitbucket: BITBUCKET_TOKEN_ENV,
+} as const;
+
+/** The instance without `--forge-url`. Forgejo has none, so its flag is required. */
+export const DEFAULT_FORGE_URL = {
+  gitlab: DEFAULT_GITLAB_URL,
+  forgejo: "",
+  bitbucket: BITBUCKET_URL,
+} as const;
 
 export function connectForge(
   kind: Forge["kind"],
-  input: Parameters<typeof connectGitLab>[0],
+  input: Parameters<typeof connectGitLab>[0] & { botUuid?: string | undefined },
 ): Promise<Forge> {
+  if (kind === "bitbucket") return connectBitbucket(input);
   return kind === "gitlab" ? connectGitLab(input) : connectForgejo(input);
 }
 
-export const forgeEffectorShapes = (kind: Forge["kind"]) =>
-  kind === "gitlab" ? GITLAB_EFFECTOR_SHAPES : FORGEJO_EFFECTOR_SHAPES;
+const SHAPES = {
+  gitlab: GITLAB_EFFECTOR_SHAPES,
+  forgejo: FORGEJO_EFFECTOR_SHAPES,
+  bitbucket: BITBUCKET_EFFECTOR_SHAPES,
+};
+export const forgeEffectorShapes = (kind: Forge["kind"]) => SHAPES[kind];
 
 export const forgeEffectors = (forge: Forge): Effector[] =>
-  forge.kind === "gitlab" ? gitLabEffectors(forge) : forgejoEffectors(forge);
+  forge.kind === "gitlab"
+    ? gitLabEffectors(forge)
+    : forge.kind === "forgejo"
+      ? forgejoEffectors(forge)
+      : bitbucketEffectors(forge);
 
 export const forgeGitAuth = (forge: Forge): GitAuth =>
-  forge.kind === "gitlab" ? gitLabGitAuth(forge) : forgejoGitAuth(forge);
+  forge.kind === "gitlab"
+    ? gitLabGitAuth(forge)
+    : forge.kind === "forgejo"
+      ? forgejoGitAuth(forge)
+      : bitbucketGitAuth(forge);
 
 export const forgeRepoResolver = (forge: Forge) =>
-  forge.kind === "gitlab" ? gitLabRepoResolver(forge) : forgejoRepoResolver(forge);
+  forge.kind === "gitlab"
+    ? gitLabRepoResolver(forge)
+    : forge.kind === "forgejo"
+      ? forgejoRepoResolver(forge)
+      : bitbucketRepoResolver(forge);

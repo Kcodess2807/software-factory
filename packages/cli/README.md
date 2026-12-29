@@ -456,13 +456,15 @@ repository at the approved SHA. The checkout stays on its current branch and kee
 unstaged edits. Inspect the result with `git show factory/approved/<run-id>` and apply it with
 `git merge factory/approved/<run-id>` when ready.
 
-### `factory up --agents --forge gitlab|forgejo`
+### `factory up --agents --forge gitlab|forgejo|bitbucket`
 
-Run real agents against one GitLab or Forgejo project, without any GitHub connection. Pass the
-project with `--repo` (`group/project` on GitLab, `owner/name` on Forgejo) and the token in the
-`GITLAB_TOKEN` or `FORGEJO_TOKEN` environment variable (never on the command line). GitLab
-defaults to https://gitlab.com; Forgejo needs its instance with `--forge-url`. An explicitly
-configured instance may sit on a private network: only that origin is reachable.
+Run real agents against one GitLab, Forgejo or Bitbucket Cloud project, without any GitHub
+connection. Pass the project with `--repo` (`group/project` on GitLab, `owner/name` on Forgejo,
+`workspace/repository` on Bitbucket) and the token in the `GITLAB_TOKEN`, `FORGEJO_TOKEN` or
+`BITBUCKET_TOKEN` environment variable (never on the command line). GitLab defaults to
+https://gitlab.com; Forgejo needs its instance with `--forge-url`; Bitbucket takes none, as only
+Bitbucket Cloud is supported. An explicitly configured instance may sit on a private network: only
+that origin is reachable.
 
 ```sh
 export GITLAB_TOKEN=glpat-...
@@ -470,12 +472,21 @@ factory up --agents --forge gitlab --repo acme/tools
 
 export FORGEJO_TOKEN=...
 factory up --agents --forge forgejo --forge-url https://forgejo.example --repo acme/tools
+
+export BITBUCKET_TOKEN=...
+factory up --agents --forge bitbucket --repo acme/tools
 ```
+
+`BITBUCKET_TOKEN` is an access token. The factory reads the account it acts as from the token. A
+repository or workspace access token that may not read its own account needs
+`BITBUCKET_BOT_UUID`, the UUID of the account the token acts as. Startup fails when neither gives
+an account and when the variable is not a UUID. It also refuses a UUID of another account, but
+only when Bitbucket shows the token's account; otherwise the UUID is used unchecked. An account known only by its UUID signs commits as `Software Factory`.
 
 The token's user is the factory's bot and commit author. Workflows run against the project's
 default branch and use the forge's effectors (`gitlab.open_merge_request`,
-`forgejo.open_pull_request`, ...); workflows that name GitHub or Linear effectors are refused
-at startup. Git over HTTPS to the instance authenticates with the token, and the scheduler
+`forgejo.open_pull_request`, `bitbucket.open_pull_request`, ...); workflows that name GitHub or
+Linear effectors are refused at startup. Git over HTTPS to the instance authenticates with the token, and the scheduler
 keeps the repository identity startup verified. A state directory keeps the forge and project
 it was started with: reusing it with another forge, project, or GitHub mode is refused.
 

@@ -20,7 +20,7 @@ export type ForgeFetch = (url: URL, init: RequestInit) => Promise<Response>;
  * offending value in its rejection (after trimming trailing whitespace), so a token outside
  * this set would leak into the startup error; it is refused before any request instead (#94).
  */
-const TOKEN_AS_HEADER = /^[\t\x20-\x7e\xa0-\xff]*$/;
+export const TOKEN_AS_HEADER = /^[\t\x20-\x7e\xa0-\xff]*$/;
 
 export type ForgejoForge = {
   kind: "forgejo";
@@ -35,7 +35,7 @@ export type ForgejoForge = {
 
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
-function record(value: unknown, what: string): Record<string, unknown> {
+export function record(value: unknown, what: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw Error(`not ${what}`);
   return value as Record<string, unknown>;
 }

@@ -18,12 +18,13 @@ import { intakeCel } from "./intake-cel.ts";
 import { EFFECTOR_SHAPES } from "./up-agents-effectors.ts";
 import type { AgentsInput, AgentsRuntime } from "./up-agents-types.ts";
 import type { UpArgs } from "./up-args.ts";
+import { BITBUCKET_BOT_UUID_ENV } from "./up-bitbucket.ts";
 import type { wireCoordinatorCredentials } from "./up-context-prompt.ts";
 import { domainEffectorShapes, planDomains } from "./up-domains.ts";
 import {
   bindForgeDirectory,
   connectForge,
-  DEFAULT_GITLAB_URL,
+  DEFAULT_FORGE_URL,
   FORGE_TOKEN_ENV,
   type Forge,
   forgeEffectorShapes,
@@ -170,7 +171,7 @@ export async function loadAgentsConfig(
   const configured = factoryDoc?.spec?.integrations;
   // Linear's effectors exist only where Linear is configured (P2-34).
   const extraShapes = configured?.linear ? LINEAR_EFFECTOR_SHAPES : [];
-  // GitLab's or Forgejo's effectors exist only with --forge (#94).
+  // A forge's effectors exist only with --forge (#94).
   const forgeShapes = args.forge ? forgeEffectorShapes(args.forge) : [];
   // With a forge there is no GitHub connection, so GitHub's and Linear's effectors are not
   // registered either: workflows are compiled against what can actually run, and one that
@@ -299,7 +300,7 @@ export async function loadAgentsConfig(
       "--dev-unsafe-local-sandbox: agents run on this machine without isolation, as you, with your files and network. Use it only for development.",
     );
 
-  // 3. The forge: GitLab or Forgejo with --forge (no GitHub connection then), else GitHub's
+  // 3. The forge --forge names (no GitHub connection then), else GitHub's
   //    connection, the bot and the repositories. A non-forge startup has already refused a
   //    forge-bound state directory (startUp, up.ts), for agents and verify-only alike.
   let forge: Forge | undefined;
@@ -308,9 +309,10 @@ export async function loadAgentsConfig(
     const token = env[tokenEnv];
     if (!token) fail(`--forge ${args.forge} needs ${tokenEnv} in the environment`);
     forge = await connectForge(args.forge, {
-      origin: args.forgeUrl ?? DEFAULT_GITLAB_URL,
+      origin: args.forgeUrl ?? DEFAULT_FORGE_URL[args.forge],
       repo: args.repos?.[0] ?? "",
       token: token as string,
+      botUuid: env[BITBUCKET_BOT_UUID_ENV],
       // An explicitly configured instance (--forge-url) is trusted to sit where the operator
       // says it does, private network included; the default origin keeps the strict transport.
       fetch: rt.forgeFetch ?? (args.forgeUrl ? trustedInstanceFetch(args.forgeUrl) : transport),

@@ -93,6 +93,7 @@ export function wireCoordinatorCredentials(
         env.GITHUB_TOKEN,
         env.GITLAB_TOKEN,
         env.FORGEJO_TOKEN,
+        env.BITBUCKET_TOKEN,
         env.ANTHROPIC_API_KEY,
         env.OPENAI_API_KEY,
         env.FACTORY_JUDGE_PROXY_TOKEN,
