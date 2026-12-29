@@ -35,6 +35,16 @@ describe("builtin.protected_paths", () => {
     });
   });
 
+  it("protects a folder with brackets in its name", async () => {
+    const outcome = await evaluator.evaluate(
+      contextFor(
+        spec({ paths: ["app/api/checkout/[id]/**"] }),
+        changing("app/api/checkout/[id]/route.ts"),
+      ),
+    );
+    expect(outcome.result).toBe("fail");
+  });
+
   it("fails with one finding per protected file, naming the glob that matched", async () => {
     const outcome = await evaluator.evaluate(
       contextFor(

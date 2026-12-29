@@ -11,6 +11,7 @@
  *   empty segments dropped and `**` + `/` + `**` read as one `**`;
  * - a segment is `**` (any number of segments), or characters, `?`, `*` (any run inside the
  *   segment), classes (`[a-z]`, `[!abc]`) and `\`-escapes, which match exactly one segment;
+ * - brackets also match themselves: `[id]` is the class and a segment named `[id]`;
  * - a pattern matches a path when it matches the path or one of its parent directories, and a
  *   trailing `**` needs a segment under its directory.
  *
@@ -23,8 +24,8 @@
 /** A set of characters as code point ranges; `negated`: every character outside them. */
 type CharSet = { negated: boolean; ranges: ReadonlyArray<readonly [number, number]> };
 type Token = { kind: "star" } | { kind: "set"; set: CharSet };
-/** `**` (any number of segments), or the tokens of exactly one segment. */
-type Segment = "**" | Token[];
+/** `**` (any number of segments), or the readings of exactly one segment. */
+type Segment = "**" | Token[][];
 
 const MAX_PATTERN_LENGTH = 1_024;
 const MAX_ALTERNATIVES = 64;
@@ -113,6 +114,13 @@ const literal = (char: string): Token => {
 
 function parseSegment(text: string): Segment {
   if (text === "**") return "**";
+  return text.includes("[")
+    ? [tokensOf(text, true), tokensOf(text, false)]
+    : [tokensOf(text, true)];
+}
+
+/** The tokens of one segment. Without `classes`, a "[" is a literal character. */
+function tokensOf(text: string, classes: boolean): Token[] {
   const chars = Array.from(text);
   const tokens: Token[] = [];
   for (let i = 0; i < chars.length; ) {
@@ -127,7 +135,7 @@ function parseSegment(text: string): Segment {
       tokens.push({ kind: "set", set: ANY });
       i++;
     } else if (char === "[") {
-      const parsed = parseClass(chars, i);
+      const parsed = classes ? parseClass(chars, i) : undefined;
       if (parsed) {
         tokens.push({ kind: "set", set: parsed.set });
         i = parsed.next;
@@ -159,7 +167,7 @@ function parse(pattern: string): Segment[][] | undefined {
     }
     if (segments.length === 0) return undefined;
     // A trailing `**` needs one segment under its directory; as a prefix, that is any segment.
-    if (segments.at(-1) === "**") segments[segments.length - 1] = [STAR];
+    if (segments.at(-1) === "**") segments[segments.length - 1] = [[STAR]];
     out.push(segments);
   }
   return out;
@@ -238,7 +246,7 @@ function alternativesMeet(a: readonly Segment[], b: readonly Segment[]): boolean
     if (sa === "**") stack.push([p + 1, q]);
     if (sb === "**") stack.push([p, q + 1]);
     // One segment read by both: `**` stays where it is, a one-segment pattern moves on.
-    const both = sa === "**" || sb === "**" || segmentsMeet(sa, sb);
+    const both = sa === "**" || sb === "**" || sa.some((x) => sb.some((y) => segmentsMeet(x, y)));
     if (both) stack.push([sa === "**" ? p : p + 1, sb === "**" ? q : q + 1]);
   }
   return false;

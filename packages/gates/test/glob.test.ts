@@ -46,6 +46,17 @@ describe("globs", () => {
     ["[a-]", ["a", "-"], ["b"]],
     // Escaping the only "]" leaves the class unterminated, so the "[" is literal.
     ["[a-\\]", ["[a-]"], ["a", "^"]],
+    // A bracketed name matches itself too, as Next.js names its route folders.
+    [
+      "app/[id]/**",
+      ["app/[id]/page.tsx", "app/i/page.tsx"],
+      ["app/id/page.tsx", "app/[slug]/page.tsx", "app/x/page.tsx"],
+    ],
+    ["app/[[...slug]]/*.tsx", ["app/[[...slug]]/page.tsx"], ["app/slug/page.tsx"]],
+    ["pages/[id].*", ["pages/[id].tsx", "pages/d.tsx"], ["pages/[id]", "pages/id.tsx"]],
+    ["v[0-9]/[id]/a", ["v1/[id]/a", "v1/d/a"], ["v10/[id]/a", "v1/id/a"]],
+    ["app/{[id],[slug]}/a", ["app/[id]/a", "app/[slug]/a"], ["app/id/a"]],
+    ["app/\\[id\\]/a", ["app/[id]/a"], ["app/i/a"]],
     ["{auth,billing}/**", ["auth/a.ts", "billing/b.ts"], ["infra/a.ts"]],
     ["src/{a,b/{c,d}}.ts", ["src/a.ts", "src/b/c.ts", "src/b/d.ts"], ["src/b.ts", "src/c.ts"]],
     ["{single}/x", ["{single}/x"], ["single/x"]],

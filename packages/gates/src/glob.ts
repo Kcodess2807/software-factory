@@ -7,6 +7,7 @@
  * - `**` as a whole segment matches any number of segments: `a/**` is everything under `a`,
  *   and a leading or middle `**` + `/` also matches no segment at all (`**` + `/x` matches `x`).
  * - `[abc]`, `[a-z]` and `[!abc]` match one character; `{a,b}` matches either alternative.
+ * - Brackets also match themselves, so `app/[id]/**` covers a folder named `[id]` (Next.js routes).
  * - `\` makes the next character literal.
  * - A pattern that matches a directory matches everything inside it, so `auth` and `auth/`
  *   mean the same as `auth/**`.
@@ -24,8 +25,8 @@ type Token =
   | { kind: "star" }
   | { kind: "class"; negated: boolean; ranges: ReadonlyArray<readonly [number, number]> };
 
-/** One pattern segment: "**" for any number of path segments, or tokens for exactly one. */
-type Segment = "**" | Token[];
+/** One pattern segment: "**" for any number of path segments, or the readings of exactly one. */
+type Segment = "**" | Token[][];
 
 export type Glob = {
   /** The pattern as written. */
@@ -126,6 +127,13 @@ function parseClass(chars: string[], start: number): { token: Token; next: numbe
 
 function parseSegment(text: string): Segment {
   if (text === "**") return "**";
+  return text.includes("[")
+    ? [tokensOf(text, true), tokensOf(text, false)]
+    : [tokensOf(text, true)];
+}
+
+/** The tokens of one segment. Without `classes`, a "[" is a literal character. */
+function tokensOf(text: string, classes: boolean): Token[] {
   const chars = Array.from(text);
   const tokens: Token[] = [];
   for (let i = 0; i < chars.length; ) {
@@ -141,7 +149,7 @@ function parseSegment(text: string): Segment {
       tokens.push({ kind: "one" });
       i++;
     } else if (char === "[") {
-      const parsed = parseClass(chars, i);
+      const parsed = classes ? parseClass(chars, i) : undefined;
       if (parsed) {
         tokens.push(parsed.token);
         i = parsed.next;
@@ -216,7 +224,10 @@ function matchPath(pattern: readonly Segment[], path: readonly string[]): boolea
             s < path.length
           : go(p + 1, s) || (s < path.length && go(p, s + 1));
     } else {
-      result = s < path.length && matchSegment(segment, path[s] as string) && go(p + 1, s + 1);
+      result =
+        s < path.length &&
+        segment.some((tokens) => matchSegment(tokens, path[s] as string)) &&
+        go(p + 1, s + 1);
     }
     memo[at] = result ? 1 : -1;
     return result;
