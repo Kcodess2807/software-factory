@@ -318,6 +318,30 @@ describe("Azure DevOps effectors, git and repository", () => {
     expect(await auth(new URL("https://github.com/Tools/widget.git"), signal)).toBeUndefined();
   });
 
+  it("keeps the API, clone URL and git credential on a Server instance's own origin", async () => {
+    const origin = "https://tfs.example:8443";
+    const { fetch } = fakeAzure(recorded);
+    const origins: string[] = [];
+    const forge = await connect(recorded, {
+      origin,
+      fetch: (url, init) => {
+        origins.push(url.origin);
+        return fetch(new URL(url.pathname + url.search, ORIGIN), init);
+      },
+    }).forge;
+    const signal = AbortSignal.timeout(5_000);
+    const cloneUrl = `${origin}/contoso/Tools/_git/widget`;
+    expect(await forgeRepoResolver(forge)("Tools/widget", signal)).toEqual({
+      ok: true,
+      value: { cloneUrl, baseRef: "main", baseSha: TIP },
+    });
+    expect(origins.length).toBeGreaterThan(2);
+    expect(new Set(origins)).toEqual(new Set([origin]));
+    const auth = forgeGitAuth(forge);
+    expect(await auth(new URL(cloneUrl), signal)).toBeDefined();
+    expect(await auth(new URL(CLONE), signal)).toBeUndefined();
+  });
+
   it("resolves the bound repository's default branch and tip, by ID", async () => {
     const resolve = forgeRepoResolver(await connect().forge);
     const signal = AbortSignal.timeout(5_000);
