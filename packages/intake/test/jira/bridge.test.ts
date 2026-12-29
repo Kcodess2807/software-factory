@@ -820,13 +820,15 @@ describe("Jira intake", () => {
     writeFileSync(journalPath, JSON.stringify(journal));
 
     // Replaying the first delivery (duplicate) fails its own pending audit retry once,
-    // still retries and clears the other pending audit, and preserves its duplicate result.
-    expect(await open().receive(first)).toEqual({
+    // still retries and clears the other pending audit, and preserves its duplicate result
+    // without falsely claiming audited: true.
+    const dupResult = await open().receive(first);
+    expect(dupResult).toEqual({
       ok: true,
       outcome: "ignored",
       reason: "when_false",
-      audited: true,
     });
+    expect("audited" in dupResult && dupResult.audited).toBe(false);
     expect(attempts.filter((id) => id === firstAuditId)).toHaveLength(2);
     expect(attempts.filter((id) => id === otherAuditId)).toHaveLength(1);
     expect(recorded).toEqual([otherAuditId]);
@@ -840,6 +842,42 @@ describe("Jira intake", () => {
     expect(after.deliveries["sha256:other-pending"]?.audit).toEqual({
       outcome: "ignored",
       reason: "stale",
+    });
+  });
+
+  it("does not persist pendingAudit when makeAudit is set without recordAudit", async () => {
+    const { open, options, submissions } = fixture();
+    options.condition = () => "ignore";
+    options.makeAudit = ({ bodyDigest, outcome, reason }) => ({
+      deliveryId: `jira-audit:${bodyDigest}`,
+      sourceId: "jira_issues",
+      sourceType: "jira.issue",
+      outcome: outcome === "rejected" ? "rejected" : "ignored",
+      reason,
+    });
+    delete options.recordAudit;
+
+    const first = webhook(1);
+    const firstDigest = createHash("sha256").update(first.body).digest("hex");
+    expect(await open().receive(first)).toEqual({
+      ok: true,
+      outcome: "ignored",
+      reason: "when_false",
+    });
+    expect(submissions).toHaveLength(0);
+
+    const siteDir = join(options.directory, readdirSync(options.directory)[0] as string);
+    const journalPath = join(siteDir, `${issueId}.json`);
+    const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+      deliveries: Record<string, { pendingAudit?: unknown; audit?: unknown }>;
+    };
+    expect(journal.deliveries[`sha256:${firstDigest}`]?.pendingAudit).toBeUndefined();
+    expect(journal.deliveries[`sha256:${firstDigest}`]?.audit).toBeUndefined();
+
+    expect(await open().receive(first)).toEqual({
+      ok: true,
+      outcome: "duplicate",
+      reason: "already_processed",
     });
   });
 });

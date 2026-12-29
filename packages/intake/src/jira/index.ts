@@ -141,16 +141,21 @@ function isValidIntent(value: unknown): value is JiraSubmissionIntent {
   );
 }
 
-function resultForAudit(record: IntakeEventReceivedPayload): JiraIntakeResult {
+function resultForAudit(record: IntakeEventReceivedPayload, audited = true): JiraIntakeResult {
   if (record.outcome === "rejected")
     return {
       ok: false,
       code: record.reason === "when_error" ? "when_error" : "unavailable",
-      audited: true,
+      ...(audited ? { audited: true } : {}),
     };
   if (record.reason === "stale" || record.reason === "observed" || record.reason === "self_update")
-    return { ok: true, outcome: record.reason, audited: true };
-  return { ok: true, outcome: "ignored", reason: record.reason, audited: true };
+    return { ok: true, outcome: record.reason, ...(audited ? { audited: true } : {}) };
+  return {
+    ok: true,
+    outcome: "ignored",
+    reason: record.reason,
+    ...(audited ? { audited: true } : {}),
+  };
 }
 
 export function createJiraBridge(options: JiraBridgeOptions) {
@@ -204,7 +209,7 @@ export function createJiraBridge(options: JiraBridgeOptions) {
     info: JiraAuditInfo,
     save: () => void,
   ): Promise<JiraIntakeResult> {
-    if (makeAudit) entry.pendingAudit = makeAudit(info);
+    if (makeAudit && recordAudit) entry.pendingAudit = makeAudit(info);
     save();
     if (entry.pendingAudit && recordAudit) {
       const pending = structuredClone(entry.pendingAudit);
@@ -239,12 +244,16 @@ export function createJiraBridge(options: JiraBridgeOptions) {
     const { issueId } = hint;
     try {
       return await store.run(issueId, async (state, save): Promise<JiraIntakeResult> => {
+        let pendingPrior: JiraDeliveryEntry | undefined;
+        let pendingRecord: IntakeEventReceivedPayload | undefined;
         const result = await (async (): Promise<JiraIntakeResult> => {
           await finishAdmission(state.admission, save);
           const prior = state.deliveries[hint.digest];
           if (prior) {
             if (prior.pendingAudit && recordAudit) {
-              return resultForAudit(structuredClone(prior.pendingAudit));
+              pendingPrior = prior;
+              pendingRecord = structuredClone(prior.pendingAudit);
+              return resultForAudit(pendingRecord, false);
             }
             if (prior.audit)
               return prior.audit.outcome === "rejected"
@@ -356,6 +365,9 @@ export function createJiraBridge(options: JiraBridgeOptions) {
           return { ok: true, outcome: "submitted" };
         })();
         await retryPendingAudits(state.deliveries, save);
+        if (pendingPrior && pendingRecord) {
+          return resultForAudit(pendingRecord, !pendingPrior.pendingAudit);
+        }
         return result;
       });
     } catch (error) {
