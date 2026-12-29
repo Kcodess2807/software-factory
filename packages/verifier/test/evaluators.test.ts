@@ -2,7 +2,14 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExecResult } from "@agentrail/gates";
+import {
+  buildFeedback,
+  createMemoryGateCache,
+  type ExecResult,
+  failureFingerprint,
+  formatFeedback,
+  runGatePass,
+} from "@agentrail/gates";
 import { describe, expect, it, vi } from "vitest";
 import {
   createCommandEvaluator,
@@ -96,6 +103,268 @@ describe("command gate", () => {
     });
     expect(aborted).toBe(false);
     expect(outcome.result).toBe("pass");
+  });
+
+  const spec = { kind: "command", enforcement: "hard_mandatory", run: "npm test" } as const;
+  const run = (result: Partial<ExecResult>) => {
+    const workspace = fakeWorkspace();
+    workspace.exec.mockResolvedValue({ ...exit(1), stdout: "", stderr: "", ...result });
+    return createCommandEvaluator().evaluate(gateContext(spec, { workspace }));
+  };
+  const fingerprint = async (stdout: string, code = 1) => (await run({ stdout, code })).fingerprint;
+
+  it("gives different failures different fingerprints", async () => {
+    const outputs = [
+      "src/a.ts(4,7): error TS2304: Cannot find name 'tokens'.",
+      "src/a.ts(4,7): error TS2552: Cannot find name 'tokens'.",
+      "src/b.ts(4,7): error TS2304: Cannot find name 'tokens'.",
+      "FAIL test/export.test.ts > rounds totals",
+      "FAIL test/export.test.ts > adds totals",
+      "FAIL test/export.test.ts > rounds totals\nAssertionError: expected 10 to be 9",
+      "FAIL test/export.test.ts > rounds totals\nAssertionError: expected 11 to be 9",
+      "AssertionError: expected 1000000 to be 9",
+      "AssertionError: expected 2000000 to be 9",
+      "",
+    ];
+    const prints = await Promise.all([
+      ...outputs.map((output) => fingerprint(output)),
+      fingerprint("", 2),
+    ]);
+    expect(new Set(prints).size).toBe(prints.length);
+  });
+
+  it("fingerprints a failure that printed nothing", async () => {
+    const outcome = await run({});
+    expect(outcome.fingerprint).toMatch(/^[0-9a-f]{32}$/);
+    expect(outcome).not.toHaveProperty("detail");
+    expect((await run({})).fingerprint).toBe(outcome.fingerprint);
+  });
+
+  const reruns: Record<string, [string, string]> = {
+    "timings, temp paths and line numbers together": [
+      "FAIL /tmp/sf-a1/test/a.test.ts:41:7 > adds 12ms\nDuration 1.84s",
+      "FAIL /tmp/sf-b2/test/a.test.ts:52:9 > adds 3ms\nDuration 2.10s",
+    ],
+    "timings and line numbers": [
+      "FAIL test/a.test.ts > adds 12ms\n ❯ test/a.test.ts:41:7\n  41|   expect(sum).toBe(9)\nStart at 04:13:00\nDuration 1.84s",
+      "FAIL test/a.test.ts > adds 9ms\n ❯ test/a.test.ts:52:7\n  52|   expect(sum).toBe(9)\nStart at 09:27:41\nDuration 2.10s",
+    ],
+    "compiler and linter positions": [
+      "src/a.ts(4,7): error TS2304: no 'x'\n  4:7  error  no-undef\n  File \"a.py\", line 4",
+      "src/a.ts(19,3): error TS2304: no 'x'\n  19:3  error  no-undef\n  File \"a.py\", line 19",
+    ],
+    "temp paths": [
+      "ENOENT '/tmp/sf-a1/src/a.json' /var/folders/x1/y1/T/sf-a1/b C:\\Users\\me\\AppData\\Local\\Temp\\sf-a1\\c",
+      "ENOENT '/tmp/sf-b2/src/a.json' /var/folders/x2/y2/T/sf-b2/b C:\\Users\\me\\AppData\\Local\\Temp\\sf-b2\\c",
+    ],
+    "hex ids": [
+      "panic at 0xc000123 in 3f2a9b1c4d, request 0b9f6a52-1c1e-4b7a-9f0e-2d6c8e1a7b34",
+      "panic at 0xc000fff in 9e8d7c6b5a, request 7c3d1e90-52aa-4f0b-8b1d-e4f5a6b7c8d9",
+    ],
+    colors: ["\u001b[31mFAIL\u001b[39m test/a.test.ts", "FAIL test/a.test.ts"],
+    "the order of the lines": ["FAIL a.test.ts\nFAIL b.test.ts", "FAIL b.test.ts\nFAIL a.test.ts"],
+  };
+  for (const [what, [first, second]] of Object.entries(reruns))
+    it(`gives the same failure the same fingerprint whatever its ${what}`, async () => {
+      expect(await fingerprint(second)).toBe(await fingerprint(first));
+    });
+
+  it("gives a timeout the engine's timeout fingerprint, and the output so far", async () => {
+    const outcome = await run({ code: null, reason: "timeout", stdout: "waiting for port 80" });
+    expect(outcome.detail).toBe("waiting for port 80");
+    expect(outcome.fingerprint).toBe(await failureFingerprint("command", ["timeout"]));
+  });
+
+  it("gives two timeouts the same fingerprint when they printed different output", async () => {
+    const timeout = { code: null, reason: "timeout" } as const;
+    const first = await run({ ...timeout, stdout: "PASS a.test.ts" });
+    const second = await run({ ...timeout, stdout: "PASS a.test.ts\nFAIL b.test.ts" });
+    expect(second.detail).not.toBe(first.detail);
+    expect(second.fingerprint).toBe(first.fingerprint);
+  });
+
+  it("sets no detail or fingerprint on a pass", async () => {
+    const outcome = await run({ code: 0, stdout: "12 passed" });
+    expect(outcome).not.toHaveProperty("detail");
+    expect(outcome).not.toHaveProperty("fingerprint");
+  });
+
+  it("keeps the end of both streams when they are long", async () => {
+    const noise = "a line of log\n".repeat(4_000);
+    const { detail } = await run({ stdout: `${noise}FAIL adds`, stderr: `${noise}error TS2304` });
+    expect(detail).toContain("[earlier output omitted]");
+    expect(detail).toContain("FAIL adds");
+    expect(detail).toContain("error TS2304");
+    expect(detail?.length).toBeLessThan(8_000);
+  });
+
+  it("redacts credentials before cutting the output", async () => {
+    const secret = "testtoken0".repeat(4);
+    const key = `-----BEGIN PRIVATE KEY-----\n${`${secret}\n`.repeat(200)}-----END PRIVATE KEY-----`;
+    for (const text of [
+      `token ghp_${secret}`,
+      `token github_pat_${secret}`,
+      `Authorization: Bearer ${secret}`,
+      `https://user:${secret}@example.com/repo.git`,
+      key,
+      // The cut falls inside the token.
+      `${"x ".repeat(4_000)}ghp_${secret} ${"y".repeat(3_480)}`,
+      // The workspace cut the stream inside the token.
+      `${"FAIL adds\n".padEnd(64 * 1024 - 14, "z ")}ghp_testtoken0`,
+    ]) {
+      const { detail } = await run({ stdout: text, stderr: "failed" });
+      expect(detail).toContain("failed");
+      expect(detail).not.toContain("testtoken0");
+    }
+  });
+
+  it("keeps ordinary words after basic and bearer", async () => {
+    const lines = [
+      "FAIL basic addition works",
+      "FAIL basic subtraction works",
+      "Bearer token is refreshed",
+      "basic internationalization",
+      "basic closeTo works",
+      "basic test",
+      "https://example.com?case:one",
+      "https://example.com?case:two",
+      "basic src/auth/token2.test.ts",
+      "basic add-2-numbers-and-check",
+      "basic ====================",
+    ];
+    for (const line of lines) expect((await run({ stdout: line })).detail).toBe(line);
+    const prints = await Promise.all(lines.map((line) => fingerprint(line)));
+    expect(new Set(prints).size).toBe(lines.length);
+  });
+
+  it("redacts authorization values, and bare ones that look like a credential", async () => {
+    const random = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY";
+    const redacted = {
+      "Authorization: Basic dXNlcjpwYXNz": "Authorization: [redacted]",
+      "authorization: bearer abc": "authorization: [redacted]",
+      '{"Authorization":"Bearer abc"}': '{"Authorization":"[redacted]"}',
+      "Authorization: token abc": "Authorization: [redacted]",
+      '{"authorization": "token abc"}': '{"authorization": "[redacted]"}',
+      '"{\\"authorization\\":\\"token abc\\"}"': '"{\\"authorization\\":\\"[redacted]\\"}"',
+      "authorization=abc": "authorization=[redacted]",
+      "Authorization: AWS key:abc/d=": "Authorization: [redacted]",
+      "Authorization: token abc\nFAIL adds": "Authorization: [redacted]\nFAIL adds",
+      "Authorization: abc\nFAIL adds": "Authorization: [redacted]\nFAIL adds",
+      "Authorization:\r\nFAIL adds": "Authorization:\r\nFAIL adds",
+      [`sent Bearer ${random} to the API`]: "sent [redacted] to the API",
+      "Bearer 0b9f6a52-1c1e-4b7a-9f0e-2d6c8e1a7b34": "[redacted]",
+      "Basic dXNlcjpwYXNzd29yZA==": "[redacted]",
+      "Basic dXNlcjpwYXNz": "[redacted]",
+      "Basic dTpw": "[redacted]",
+    };
+    for (const [stdout, detail] of Object.entries(redacted))
+      expect((await run({ stdout })).detail).toBe(detail);
+  });
+
+  it("redacts a URL's password that the end of the output cuts off", async () => {
+    const outputs = {
+      "clone https://user:secretpa": "clone https://***",
+      "clone https://user:12ab": "clone https://***",
+      "listening on http://localhost:3000": "listening on http://localhost:3000",
+      "is it on http://localhost:3000?": "is it on http://localhost:3000?",
+      "listening on http://[::1]:3000": "listening on http://[::1]:3000",
+      '{"url":"http://localhost:3000","ok":false}': '{"url":"http://localhost:3000","ok":false}',
+      "see https://example.com/a:b": "see https://example.com/a:b",
+    };
+    for (const [stdout, detail] of Object.entries(outputs))
+      expect((await run({ stdout })).detail).toBe(detail);
+  });
+
+  it("redacts a URL's password that has an @ in it", async () => {
+    const { detail } = await run({
+      stdout: "clone https://user:p@ss@example.com/a@b then https://example.com/@scope/pkg",
+    });
+    expect(detail).toBe("clone https://***@example.com/a@b then https://example.com/@scope/pkg");
+  });
+
+  it("keeps an @ in a URL's query or fragment", async () => {
+    const lines = [
+      "https://example.com?u=a@y.com",
+      "https://example.com?u=b@y.com",
+      "https://example.com#a@y.com",
+      "https://example.com#b@y.com",
+    ];
+    for (const line of lines) expect((await run({ stdout: line })).detail).toBe(line);
+    const prints = await Promise.all(lines.map((line) => fingerprint(line)));
+    expect(new Set(prints).size).toBe(lines.length);
+  });
+
+  it("redacts a URL's password that has an @ in it from a verifier error", async () => {
+    const workspace = fakeWorkspace();
+    workspace.exec.mockRejectedValueOnce(
+      new Error("clone https://user:p@ss@example.com/a failed, see https://example.com?u=a@y.com"),
+    );
+    const outcome = await createCommandEvaluator().evaluate(gateContext(spec, { workspace }));
+    expect(outcome).toMatchObject({
+      result: "error",
+      summary:
+        "Verifier operation failed: clone https://***@example.com/a failed, see https://example.com?u=a@y.com",
+    });
+  });
+
+  // A pattern that backtracks takes several seconds on these, and the test times out.
+  it("redacts one very long line quickly", async () => {
+    for (const filler of [" ", '"', "a", "a@", "a://b", "authorization: "]) {
+      const line = filler.repeat(60_000 / filler.length);
+      const { detail } = await run({ stdout: `https://u:${line}\nAuthorization: token abc` });
+      expect(detail).toMatch(/Authorization: \[redacted\]$/);
+    }
+  });
+
+  it("drops only the last word of a full stream that is one line", async () => {
+    const full = (start: string, end: string) => start.padEnd(64 * 1024 - end.length, "z ") + end;
+    const { detail } = await run({ stdout: full("", " FAIL adds ghp_testtoken0") });
+    expect(detail).toMatch(/ FAIL adds$/);
+    expect(await run({ stdout: "z".repeat(64 * 1024) })).not.toHaveProperty("detail");
+  });
+
+  it("redacts credentials in both streams", async () => {
+    const { detail } = await run({
+      stdout: `FAIL adds ghp_${"testtoken1".repeat(4)}`,
+      stderr: `error TS2304 https://user:testtoken2@example.com`,
+    });
+    expect(detail).toBe("FAIL adds [redacted]\nerror TS2304 https://***@example.com");
+  });
+
+  it("shows the agent the command's output", async () => {
+    const workspace = fakeWorkspace();
+    workspace.exec.mockResolvedValue({
+      ...exit(1),
+      stdout: "FAIL test/export.test.ts > rounds totals",
+      stderr: "error TS2304: Cannot find name 'tokens'.",
+    });
+    const pass = await runGatePass(
+      {
+        runId: "r_1",
+        stage: { id: "implement", attempt: 1 },
+        passId: "gp_1",
+        trigger: "submit",
+        change: fakeChange,
+        gates: [
+          { name: "tests", spec, definitionDigest: `sha256:${"d".repeat(64)}`, timeoutMs: 30_000 },
+        ],
+      },
+      {
+        evaluators: [createCommandEvaluator()],
+        verifier: async () => workspace,
+        reader: reader(),
+        evidence: evidenceRecorder().evidence,
+        cache: createMemoryGateCache(),
+        clock: { now: () => 0 },
+        emit: () => {},
+      },
+    );
+    if (!pass.ok) throw new Error(pass.error.message);
+    const feedback = buildFeedback(pass.summary);
+    if (!feedback) throw new Error("expected feedback");
+    const text = formatFeedback(feedback);
+    expect(text).toContain("FAIL test/export.test.ts > rounds totals");
+    expect(text).toContain("error TS2304: Cannot find name 'tokens'.");
   });
 });
 

@@ -217,15 +217,27 @@ except OSError:
     sys.exit(1)
 `;
 
+/**
+ * Redact before cutting text: half a credential matches no pattern. `authorization` matches a
+ * scheme and its value. The default takes any word after "Bearer" or "Basic" for a value.
+ */
+export function redactCredentials(
+  text: string,
+  authorization = /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi,
+): string {
+  return (
+    text
+      // Finds `://` first: starting at the scheme takes seconds on one long word of output.
+      // Goes up to the last `@`, for a password with one in it.
+      .replace(/(?<=[a-z][a-z0-9+.-]*):\/\/[^/?#\s]+@/gi, "://***@")
+      .replace(authorization, "[redacted]")
+      .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+|AKIA[0-9A-Z]{16})\b/g, "[redacted]")
+  );
+}
+
 function sanitizeVerifierError(error: unknown): string {
   if (!(error instanceof Error) || !error.message.trim()) return "Verifier operation failed";
-  const cleaned = error.message
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, "$1***@")
-    .replace(/\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "[redacted]")
-    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]+|AKIA[0-9A-Z]{16})\b/g, "[redacted]")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 240);
+  const cleaned = redactCredentials(error.message).replace(/\s+/g, " ").trim().slice(0, 240);
   return cleaned ? `Verifier operation failed: ${cleaned}` : "Verifier operation failed";
 }
 
