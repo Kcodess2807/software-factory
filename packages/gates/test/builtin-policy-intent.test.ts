@@ -320,6 +320,52 @@ describe("scopeFromText", () => {
     expect(scopeFromText("")).toBeNull();
   });
 
+  it("reads a list item that has a note after the path", () => {
+    expect(
+      scopeFromText("## Scope\n- `src/billing/**` — billing service\n- `docs/billing.md`\n"),
+    ).toEqual({
+      paths: ["src/billing/**", "docs/billing.md"],
+    });
+    expect(
+      scopeFromText("## Scope\n- src/billing/** (billing service)\n- docs/billing.md\n"),
+    ).toEqual({
+      paths: ["src/billing/**", "docs/billing.md"],
+    });
+    expect(scopeFromText("## Scope\n\n* `src/billing/**`: the service\n")).toEqual({
+      paths: ["src/billing/**"],
+    });
+    expect(
+      scopeFromText("## Scope\n- src/billing/**: the service\n- docs/*.md, the docs\n"),
+    ).toEqual({
+      paths: ["src/billing/**", "docs/*.md"],
+    });
+    expect(scopeFromText("## Scope\n1. `README.md` (intro only)\n")).toEqual({
+      paths: ["README.md"],
+    });
+  });
+
+  it("reads list items behind a task-list checkbox", () => {
+    expect(scopeFromText("## Scope\n- [ ] src/billing/**\n- [x] docs/billing.md\n")).toEqual({
+      paths: ["src/billing/**", "docs/billing.md"],
+    });
+    expect(
+      scopeFromText("## Scope\n- [X] `README.md` — intro\n- [ ] src/** (all of it)\n"),
+    ).toEqual({ paths: ["README.md", "src/**"] });
+    // A lone checkbox is not an entry.
+    expect(scopeFromText("## Scope\n- [ ]\n- [x] \n")).toBeNull();
+  });
+
+  it("still skips prose-only list items", () => {
+    expect(scopeFromText("## Scope\n- all of billing\n- [ ] the export page\n")).toBeNull();
+    expect(scopeFromText("## Scope\n- see the billing docs\n- [x] `billing/**`\n")).toEqual({
+      paths: ["billing/**"],
+    });
+    // A single word is still read as before (a file at the root), notes or not.
+    expect(scopeFromText("## Scope\n- Makefile\n- README notes here\n")).toEqual({
+      paths: ["Makefile"],
+    });
+  });
+
   it("removes duplicates and joins several sections", () => {
     expect(scopeFromText("Scope: src/**\nScope: src/**, test/**")).toEqual({
       paths: ["src/**", "test/**"],

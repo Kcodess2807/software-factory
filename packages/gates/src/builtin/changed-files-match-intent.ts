@@ -69,6 +69,22 @@ function entryOf(raw: string, needsPathShape: boolean): string | undefined {
 }
 
 /**
+ * One list item under a `Scope` label. A task-list checkbox (`[ ]`, `[x]`) in front is dropped,
+ * and so is a note after the path: a backtick span at the start is the entry and whatever
+ * follows it is ignored; otherwise the first word is the entry when the item has more words
+ * and that word looks like a path (`/` or `*`), so "- all of billing" stays prose.
+ */
+function listEntryOf(raw: string): string | undefined {
+  const text = raw.trim().replace(/^\[[ xX]\](?:\s+|$)/, "");
+  const ticked = /^`[^`]+`/.exec(text);
+  if (ticked) return entryOf(ticked[0], false);
+  const words = text.split(/\s+/);
+  if (words.length <= 1) return entryOf(text, false);
+  const first = (words[0] as string).replace(/[:,;]+$/, "");
+  return entryOf(first, true);
+}
+
+/**
  * Splits the `Scope:` line on commas outside `{...}`: `src/{api,web}/**` is one entry, in
  * backticks or not. Escapes and `[...]` classes follow the glob matcher (glob.ts): a brace
  * inside them is literal, and a class never spans a `/`. When grouping yields an entry the plain comma split wouldn't, and `entryOf`
@@ -112,8 +128,9 @@ function splitEntries(line: string): string[] {
  *
  * On the `Scope:` line itself, entries are separated by commas, and one that isn't in backticks
  * must contain a `/` or a `*` ("Scope: all customers" is prose, not a path). List items under
- * the label hold one entry each. Returns null when there is no such section or it lists no
- * path.
+ * the label hold one entry each, optionally behind a task-list checkbox and followed by a note
+ * (`- src/billing/** (billing service)`). Returns null when there is no such section or it
+ * lists no path.
  */
 export function scopeFromText(text: string): DeclaredScope | null {
   const lines = text.split(/\r?\n/);
@@ -138,7 +155,7 @@ export function scopeFromText(text: string): DeclaredScope | null {
       if ((lines[j] as string).trim() === "") continue;
       const item = LIST_ITEM.exec(lines[j] as string);
       if (!item) break;
-      const entry = entryOf(item[1] ?? "", false);
+      const entry = listEntryOf(item[1] ?? "");
       if (entry !== undefined) paths.push(entry);
     }
   }
