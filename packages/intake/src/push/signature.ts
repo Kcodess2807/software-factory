@@ -115,6 +115,7 @@ export type PushAdapter = Omit<IntakeAdapter, "verify"> & {
   verify(delivery: InboundDelivery, secrets: SourceSecrets, now: number): VerifyResult;
   authenticate(delivery: InboundDelivery, secrets: SourceSecrets): AuthenticationResult;
   readonly defaultMaxAgeMs?: number;
+  readonly signedWindowMs?: number;
   freshness(delivery: VerifiedDelivery, now: number, maxAgeMs?: number): Refusal | undefined;
 };
 
@@ -219,6 +220,7 @@ export function signedAdapter(options: AdapterOptions): PushAdapter {
     provider: options.provider,
     types: options.types,
     ...(options.maxAgeMs !== undefined && { defaultMaxAgeMs: options.maxAgeMs }),
+    ...(options.signedWindowMs !== undefined && { signedWindowMs: options.signedWindowMs }),
     authenticate,
     freshness,
     verify(delivery, secrets, now) {

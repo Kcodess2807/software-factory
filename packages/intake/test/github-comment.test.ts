@@ -233,6 +233,9 @@ describe("GitHub issue and PR comment adapter", () => {
         }),
       );
       expect(submitWorkItem).toHaveBeenCalledTimes(1);
+      // The run action binding outlives any maximum age, so a later retry reaches the same run.
+      store.prune(now + 10 * 365 * 86_400_000, () => 1);
+      expect(store.get(`${sourceId}:1235`)?.completed).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

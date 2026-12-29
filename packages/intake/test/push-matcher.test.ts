@@ -12,6 +12,7 @@ import {
   linearAdapter,
   openPushAdmissionStore,
   type PushIntakeOptions,
+  type PushMatch,
   type VerifiedDelivery,
   type WorkSourceConfig,
 } from "../src/index.ts";
@@ -354,6 +355,49 @@ it("prunes completed admissions past the configured age and retains pending work
     expect(result).toMatchObject({ ok: false, error: { code: "stale" } });
     expect(store.get(event.deliveryId)).toBeUndefined();
     expect([...store.pending()]).toEqual([pending]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps a source's admissions without a maximum age for twice its signed window and two days (#483)", async () => {
+  const intake = matcher([{ ...linearSource, workflow: "dev.issue-to-pr" }]);
+  const delivery = inbound("checkout_linear", linear, "linear");
+  const event = observation(intake, delivery);
+  const root = mkdtempSync(join(tmpdir(), "intake-window-"));
+  try {
+    const store = openPushAdmissionStore(root);
+    const { coordinator } = await setup();
+    expect((await intake.processDelivery(delivery, now, directory, coordinator, store)).ok).toBe(
+      true,
+    );
+    // Linear signs a 60 s window; the row is aged from its admission at `now`.
+    const expires = now + 2 * 60_000 + 2 * 86_400_000;
+    await intake.processDelivery(delivery, expires, directory, coordinator, store);
+    expect(store.get(event.deliveryId)?.completed).toBe(true);
+    await intake.processDelivery(delivery, expires + 1, directory, coordinator, store);
+    expect(store.get(event.deliveryId)).toBeUndefined();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps completed admissions saved without an event time, such as run actions", () => {
+  const root = mkdtempSync(join(tmpdir(), "intake-action-"));
+  try {
+    const store = openPushAdmissionStore(root);
+    const record = { deliveryId: "src:action", sourceId: "src" } as PushMatch["record"];
+    const action = { deliveryId: "src:action" } as NonNullable<PushMatch["action"]>;
+    store.commit({ record, action });
+    store.complete("src:action");
+    store.commit({ record: { ...record, deliveryId: "src:untimed" } });
+    store.complete("src:untimed");
+    store.commit({ record: { ...record, deliveryId: "src:timed" } }, now);
+    store.complete("src:timed");
+    store.prune(now + 10 * 365 * 86_400_000, () => 1);
+    expect(store.get("src:action")?.completed).toBe(true);
+    expect(store.get("src:untimed")?.completed).toBe(true);
+    expect(store.get("src:timed")).toBeUndefined();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

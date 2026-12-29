@@ -65,7 +65,7 @@ What one shape lets every provider be written once, tested on recorded deliverie
 ### Freshness applies only to new decisions
 
 - **A delivery that would make a new decision** is checked against the provider's signed time and the source's maximum age, and refused `stale` outside them.
-- **A signed redelivery of an event whose admission is already persisted** finishes that admission, however late it arrives, because the decision was made while the delivery was fresh.
+- **A signed redelivery of an event whose admission is already persisted** finishes that admission, however late it arrives, while the completed admission is kept (the source's maximum age, or twice the signed window plus two days for sources without one), because the decision was made while the delivery was fresh.
 - **Signature verification always runs,** for new and saved decisions alike.
 
 ### Secrets

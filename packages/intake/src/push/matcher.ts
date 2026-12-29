@@ -36,7 +36,13 @@ import {
 import { linearAdapter } from "./linear.ts";
 import { pagerDutyAdapter } from "./pagerduty.ts";
 import { sentryAdapter } from "./sentry.ts";
-import { type AuthenticationResult, type PushAdapter, refuse, string } from "./signature.ts";
+import {
+  type AuthenticationResult,
+  DAY_MS,
+  type PushAdapter,
+  refuse,
+  string,
+} from "./signature.ts";
 import { slackAdapter } from "./slack.ts";
 
 type RequesterDirectory = Pick<DirectoryView, "resolve" | "roles"> &
@@ -367,6 +373,16 @@ export function createPushIntake(options: PushIntakeOptions) {
     return source.adapter.authenticate(delivery, secrets);
   }
 
+  /** How long a completed admission is kept. Without a maximum age, a replay verifies until
+   * signedAt + window and admission is within the window of signedAt, so 2 x window from
+   * admission covers it. Two days on top cover provider retries, which are re-signed: Slack's
+   * Delayed Events retries hourly for 24 hours. */
+  function pruneAge(id: string) {
+    const source = byId.get(id);
+    const window = source?.adapter.signedWindowMs;
+    return source?.maxAgeMs ?? (window === undefined ? undefined : 2 * window + 2 * DAY_MS);
+  }
+
   function freshness(delivery: VerifiedDelivery, now: number) {
     const source = byId.get(delivery.sourceId);
     return source?.adapter.freshness(delivery, now, source.maxAgeMs);
@@ -653,7 +669,7 @@ export function createPushIntake(options: PushIntakeOptions) {
         ok: false,
         error: { code: "source_mismatch", message: "No GitHub comment poll source" },
       };
-    store.prune(now, (id) => byId.get(id)?.maxAgeMs);
+    store.prune(now, pruneAge);
     if (
       !store.get(observation.deliveryId) &&
       gitHubCommentFreshness(Date.parse(observation.occurredAt ?? ""), now, route.maxAgeMs)
@@ -685,7 +701,7 @@ export function createPushIntake(options: PushIntakeOptions) {
   ): Promise<DeliveryResult> {
     const verified = authenticate(delivery);
     if (!verified.ok) return refusedDelivery(verified, verified.authenticated === true);
-    store.prune(now, (id) => byId.get(id)?.maxAgeMs);
+    store.prune(now, pruneAge);
     const parsed = parse(verified.delivery);
     if (!parsed.ok) return refusedDelivery(parsed, true);
 
@@ -705,7 +721,10 @@ export function createPushIntake(options: PushIntakeOptions) {
         resolved,
         coordinator,
         store,
-        verified.delivery.occurredAt ?? verified.delivery.signedAt,
+        // Without a maximum age, a saved decision is kept from its admission time.
+        byId.get(verified.delivery.sourceId)?.maxAgeMs === undefined
+          ? now
+          : (verified.delivery.occurredAt ?? verified.delivery.signedAt),
       );
       if (!result.ok) return result;
       matches.push(result.value);
