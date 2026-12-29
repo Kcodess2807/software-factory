@@ -181,7 +181,12 @@ export function parseUpArgs(argv: readonly string[]): UpParsed {
       case "--repo": {
         const v = value();
         // Azure DevOps has a third part; which form fits is known once --forge is (repoError).
-        if (!v || !/^[\w.-]+(?:\/[\w.-]+){1,2}$/.test(v))
+        // A "." or ".." segment would move the forge requests, which carry the token.
+        if (
+          !v ||
+          !/^[\w.-]+(?:\/[\w.-]+){1,2}$/.test(v) ||
+          v.split("/").some((part) => part === "." || part === "..")
+        )
           return { ok: false, message: "--repo needs owner/name" };
         args.repos ??= [];
         args.repos.push(v);

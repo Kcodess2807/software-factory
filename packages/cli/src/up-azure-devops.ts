@@ -61,10 +61,12 @@ async function get(
     signal,
   });
   // Azure can answer a refused token with 203 and its sign-in page.
-  if (response.status !== 200)
+  if (response.status !== 200) {
+    await response.body?.cancel();
     throw Error(
       `Azure DevOps ${what}: HTTP ${response.status}${response.status === 203 ? " (the token was not accepted)" : ""}`,
     );
+  }
   try {
     return (await response.json()) as unknown;
   } catch {
@@ -73,15 +75,19 @@ async function get(
   }
 }
 
+function checkName(what: string, name: unknown): void {
+  if (typeof name !== "string" || !NAME.test(name))
+    throw Error(
+      `the ${what} name ${JSON.stringify(name)} is not supported: use letters, digits, ".", "_" and "-", not starting with "."`,
+    );
+}
+
 /** `project/name` as Azure spells them. */
 function pathOf(repo: Record<string, unknown>): string {
-  const names = [record(repo.project, "an Azure DevOps project").name, repo.name];
-  for (const name of names)
-    if (typeof name !== "string" || !NAME.test(name))
-      throw Error(
-        `the project or repository name ${JSON.stringify(name)} is not supported: use letters, digits, ".", "_" and "-"`,
-      );
-  return names.join("/");
+  const project = record(repo.project, "an Azure DevOps project").name;
+  checkName("project", project);
+  checkName("repository", repo.name);
+  return `${project}/${repo.name}`;
 }
 
 /** The repository and the token's user. Throws when either is unreadable. */
@@ -92,8 +98,17 @@ export async function connectAzureDevOps(input: {
   fetch: ForgeFetch;
   signal: AbortSignal;
 }): Promise<AzureDevOpsForge> {
-  const origin = new URL(input.origin).origin;
-  const [organization = "", project = "", name = ""] = input.repo.split("/");
+  // Every check before the first request: it carries the token, and a "." or ".." segment would
+  // send it outside the organization.
+  const url = new URL(input.origin);
+  const origin = url.origin;
+  if (url.protocol !== "https:" || url.href !== `${origin}/`)
+    throw Error("Azure DevOps needs an https:// origin");
+  const [organization = "", project = "", name = "", ...rest] = input.repo.split("/");
+  if (rest.length) throw Error("Azure DevOps needs organization/project/repository");
+  checkName("organization", organization);
+  checkName("project", project);
+  checkName("repository", name);
   const base = { origin, token: input.token, fetch: input.fetch };
   const connection = record(
     await get(base, "connection", `/${organization}/_apis/connectionData`, input.signal),

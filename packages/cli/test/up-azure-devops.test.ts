@@ -62,7 +62,7 @@ function fakeAzure(routes: Record<string, unknown>) {
 
 const connect = (
   routes: Record<string, unknown> = recorded,
-  extra: { token?: string; fetch?: ForgeFetch } = {},
+  extra: { origin?: string; repo?: string; token?: string; fetch?: ForgeFetch } = {},
 ) => {
   const fake = fakeAzure(routes);
   return {
@@ -112,6 +112,19 @@ describe("factory up --forge azure-devops arguments", () => {
       message: expect.stringContaining("AZURE_DEVOPS_TOKEN"),
     });
   });
+
+  it("refuses . and .. as any part of --repo, on every forge", () => {
+    for (const repo of ["org/../repo", "../evil/repo", "org/project/..", "./project/repo"])
+      expect(parseUpArgs([...args, repo])).toMatchObject({ ok: false });
+    for (const repo of ["../repo", "owner/..", "owner/."])
+      for (const forge of [["--forge", "gitlab"], ["--forge", "bitbucket"], []])
+        expect(parseUpArgs(["--agents", ...forge, "--repo", repo])).toMatchObject({
+          ok: false,
+          message: "--repo needs owner/name",
+        });
+    // Only whole segments: GitHub's own ".github" repositories stay valid.
+    expect(parseUpArgs(["--agents", "--repo", "owner/.github"])).toMatchObject({ ok: true });
+  });
 });
 
 describe("connectForge for Azure DevOps", () => {
@@ -127,6 +140,39 @@ describe("connectForge for Azure DevOps", () => {
     });
     expect(fake.calls.map((c) => c.path)).toEqual([CONNECTION, BY_NAME]);
     expect(fake.calls.every((c) => c.authorization === `Basic ${btoa(`:${TOKEN}`)}`)).toBe(true);
+  });
+
+  it("sends nothing, and so no token, for an invalid repository or origin", async () => {
+    for (const repo of [
+      "org/../repo",
+      "../evil/repo",
+      "org/project/..",
+      "./project/repo",
+      "org/project/.hidden",
+      "org/my project/repo",
+      "org/project/repo?x=1",
+      "org/%2e%2e/repo",
+      "org//repo",
+      "org/project",
+      "org/project/repo/extra",
+    ]) {
+      const { fake, forge } = connect(recorded, { repo });
+      await expect(forge, repo).rejects.toThrow(/not supported|organization\/project\/repository/);
+      expect(fake.calls, repo).toEqual([]);
+    }
+    for (const origin of [
+      "http://dev.azure.com",
+      "http://127.0.0.1:8080",
+      "ftp://dev.azure.com",
+      "https://dev.azure.com/tfs",
+      "https://dev.azure.com/?x=1",
+      "https://dev.azure.com/#x",
+      "https://user@dev.azure.com",
+    ]) {
+      const { fake, forge } = connect(recorded, { origin });
+      await expect(forge, origin).rejects.toThrow("needs an https:// origin");
+      expect(fake.calls, origin).toEqual([]);
+    }
   });
 
   it("refuses an anonymous connection and one with no user", async () => {
