@@ -60,6 +60,13 @@ describe("globs", () => {
     // A wildcard between the brackets is only itself; one outside them still works.
     ["src/[*]/a", ["src/[*]/a", "src/*/a"], ["src/[secrets]/a", "src/[]/a", "src/x/a"]],
     ["src/[?]/a", ["src/[?]/a", "src/?/a"], ["src/[x]/a", "src/x/a"]],
+    // An escaped "]" doesn't end the class, so the braces after it are still inside.
+    [
+      "src/[a\\]{b,c}]/a",
+      ["src/[a]{b,c}]/a", "src/a/a", "src/]/a", "src/b/a"],
+      ["src/[a]b]/a", "src/[a]c]/a"],
+    ],
+    ["src/[!]{a,b}]/a", ["src/x/a", "src/[!]{a,b}]/a"], ["src/a/a", "src/]/a", "src/[!]a]/a"]],
     ["src/[\\*]*/a", ["src/[*]b/a", "src/*b/a"], ["src/[x]b/a"]],
     ["{auth,billing}/**", ["auth/a.ts", "billing/b.ts"], ["infra/a.ts"]],
     ["src/{a,b/{c,d}}.ts", ["src/a.ts", "src/b/c.ts", "src/b/d.ts"], ["src/b.ts", "src/c.ts"]],

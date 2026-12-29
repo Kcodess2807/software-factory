@@ -50,14 +50,15 @@ function expandBraces(pattern: string): string[] | undefined {
   let depth = 0;
   let open = -1;
   const commas: number[] = [];
-  for (let i = 0; i < pattern.length; i++) {
-    const char = pattern[i];
+  const chars = pattern.split("");
+  for (let i = 0; i < chars.length; i++) {
+    const char = chars[i];
     if (char === "\\") {
       i++;
     } else if (char === "[") {
       // A class runs to its closing bracket; braces inside it are literal.
-      const close = pattern.indexOf("]", i + 2);
-      if (close !== -1) i = close;
+      const parsed = parseClass(chars, i);
+      if (parsed) i = parsed.next - 1;
     } else if (char === "{") {
       if (depth === 0) open = i;
       depth++;
