@@ -63,6 +63,22 @@ const read = (path: string): string => {
   }
 };
 
+/** Whether a tsconfig.json lists project references. It may hold comments and trailing commas;
+ * one that can't be read counts as having none. */
+function hasProjectReferences(path: string): boolean {
+  // Both patterns match strings first and keep them, so "https://x" and "src/**" survive.
+  const json = read(path)
+    .replace(/^\uFEFF/, "")
+    .replace(/("(?:\\.|[^"\\])*")|\/\/.*|\/\*[\s\S]*?\*\//g, "$1")
+    .replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, "$1");
+  try {
+    const references: unknown = JSON.parse(json)?.references;
+    return Array.isArray(references) && references.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 function detectNode(dir: string, evidence: string[]): Omit<Stack, "devcontainer" | "alsoFound"> {
   let pkg: Record<string, unknown> = {};
   try {
@@ -122,8 +138,13 @@ function detectNode(dir: string, evidence: string[]): Omit<Stack, "devcontainer"
     commands.typecheck = run(typecheck);
     evidence.push(`package.json scripts.${typecheck}`);
   } else if (existsSync(join(dir, "tsconfig.json")) && "typescript" in deps) {
-    commands.typecheck = `${exec} tsc --noEmit`;
-    evidence.push("tsconfig.json and a typescript dependency, no typecheck script");
+    // Plain `tsc` ignores references, so a root that only lists them would check no files. Not
+    // `-b --noEmit`: it fails (TS6310) when a referenced project has references of its own.
+    const references = hasProjectReferences(join(dir, "tsconfig.json"));
+    commands.typecheck = `${exec} tsc ${references ? "-b" : "--noEmit"}`;
+    evidence.push(
+      `tsconfig.json${references ? " with project references" : ""} and a typescript dependency, no typecheck script`,
+    );
   }
   const build = script(["build"]);
   if (build) commands.build = run(build);
