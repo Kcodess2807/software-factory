@@ -119,7 +119,7 @@ function parseSegment(text: string): Segment {
     : [tokensOf(text, true)];
 }
 
-/** The tokens of one segment. Without `classes`, a "[" is a literal character. */
+/** The tokens of one segment. Without `classes`, "[...]" is the text as written, wildcards too. */
 function tokensOf(text: string, classes: boolean): Token[] {
   const chars = Array.from(text);
   const tokens: Token[] = [];
@@ -135,8 +135,12 @@ function tokensOf(text: string, classes: boolean): Token[] {
       tokens.push({ kind: "set", set: ANY });
       i++;
     } else if (char === "[") {
-      const parsed = classes ? parseClass(chars, i) : undefined;
-      if (parsed) {
+      const parsed = parseClass(chars, i);
+      if (parsed && !classes) {
+        const written = chars.slice(i, parsed.next).join("").replace(/\\(.)/gsu, "$1");
+        for (const c of written) tokens.push(literal(c));
+        i = parsed.next;
+      } else if (parsed) {
         tokens.push({ kind: "set", set: parsed.set });
         i = parsed.next;
       } else {

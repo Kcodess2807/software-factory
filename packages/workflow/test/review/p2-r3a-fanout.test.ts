@@ -152,6 +152,9 @@ describe("R3a H7: a path belongs to one partition", () => {
     // A bracketed name matches itself as well as the class, as in the gates' matcher.
     expect(globsMayOverlap("app/[id]/**", "app/\\[id\\]/page.tsx")).toBe(true);
     expect(globsMayOverlap("app/[id]/**", "app/[slug]/**")).toBe(false);
+    expect(globsMayOverlap("app/[*]/a", "app/\\[*\\]/a")).toBe(true);
+    expect(globsMayOverlap("app/[*]/a", "app/\\[id\\]/a")).toBe(false);
+    expect(globsMayOverlap("app/[?]/a", "app/\\[x\\]/a")).toBe(false);
     // An escaped character can end a class range, as in the gates' matcher.
     expect(globsMayOverlap("[a-\\-]", "A")).toBe(true);
     expect(globsMayOverlap("[a-\\]]", "]")).toBe(true);

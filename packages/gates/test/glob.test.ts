@@ -57,6 +57,10 @@ describe("globs", () => {
     ["v[0-9]/[id]/a", ["v1/[id]/a", "v1/d/a"], ["v10/[id]/a", "v1/id/a"]],
     ["app/{[id],[slug]}/a", ["app/[id]/a", "app/[slug]/a"], ["app/id/a"]],
     ["app/\\[id\\]/a", ["app/[id]/a"], ["app/i/a"]],
+    // A wildcard between the brackets is only itself; one outside them still works.
+    ["src/[*]/a", ["src/[*]/a", "src/*/a"], ["src/[secrets]/a", "src/[]/a", "src/x/a"]],
+    ["src/[?]/a", ["src/[?]/a", "src/?/a"], ["src/[x]/a", "src/x/a"]],
+    ["src/[\\*]*/a", ["src/[*]b/a", "src/*b/a"], ["src/[x]b/a"]],
     ["{auth,billing}/**", ["auth/a.ts", "billing/b.ts"], ["infra/a.ts"]],
     ["src/{a,b/{c,d}}.ts", ["src/a.ts", "src/b/c.ts", "src/b/d.ts"], ["src/b.ts", "src/c.ts"]],
     ["{single}/x", ["{single}/x"], ["single/x"]],
