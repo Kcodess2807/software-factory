@@ -644,7 +644,7 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
           {tab === "router-form" && !routerForm && (
             <EmptyState
               title="No router to show here"
-              text="Open a router from the list or add one with + Router. A router with YAML errors or aliases can only be edited in the YAML tab."
+              text="Open a router from the list or add one with + Router. A router with YAML errors, aliases or merge keys can only be edited in the YAML tab."
             />
           )}
 

@@ -165,6 +165,7 @@ spec:
       "kind: ModelRouter\nspec: { default: gpt }\n",
       "kind: ModelRouter\nspec: { rules: [first] }\n",
       "kind: ModelRouter\nspec: { default: &d { model: a/b }, fallbacks: [*d] }\n",
+      "%YAML 1.1\n---\nkind: ModelRouter\n<<: { metadata: { name: a, description: b } }\n",
     ]) {
       expect(readRouterForm(content)).toBeUndefined();
       expect(setRouterDefaultModel(content, "a/b")).toBe(content);

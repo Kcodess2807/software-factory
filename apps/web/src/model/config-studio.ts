@@ -181,15 +181,17 @@ function routerDocument(content: string): Document | undefined {
   const doc = parseDocument(content);
   if (doc.errors.length > 0 || !isMap(doc.contents) || doc.get("kind") !== "ModelRouter")
     return undefined;
-  // Editing a value that an alias repeats would change the other places too.
-  let aliased = false;
+  // An alias or a merge key shares values between places, and an edit here would only see one.
+  let shared = false;
+  const stop = () => {
+    shared = true;
+    return visit.BREAK;
+  };
   visit(doc, {
-    Alias() {
-      aliased = true;
-      return visit.BREAK;
-    },
+    Alias: stop,
+    Pair: (_, { key }) => (isScalar(key) && key.source === "<<" ? stop() : undefined),
   });
-  if (aliased) return undefined;
+  if (shared) return undefined;
   const mapOrAbsent = (path: (string | number)[]) => !doc.hasIn(path) || isMap(doc.getIn(path));
   if (!["metadata", "spec"].every((key) => mapOrAbsent([key]))) return undefined;
   if (!["default", "classifier"].every((key) => mapOrAbsent(["spec", key]))) return undefined;
