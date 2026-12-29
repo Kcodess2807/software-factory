@@ -102,6 +102,16 @@ export type Integrations = {
     team: string;
   };
   /**
+   * One Jira Cloud site and project behind a jira.issue intake source. The admin webhook HMAC
+   * secret is intake.<source>.signing_secret. REST reads use jira.email and jira.api_token.
+   */
+  jira?: {
+    source: Identifier;
+    origin: string;
+    site_id: string;
+    project_id: string;
+  };
+  /**
    * The Linear app installation behind a Linear intake source. Its OAuth app actor token is the
    * secret linear.token.
    */

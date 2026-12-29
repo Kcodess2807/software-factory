@@ -40,6 +40,7 @@ export type JiraIssue = {
   statusId: string;
   title: string;
   url: string;
+  labels: string[];
   marker?: string;
 };
 
@@ -120,7 +121,7 @@ export function createJiraClient(config: JiraBinding, transport: JiraTransport) 
 
   return {
     async readIssue(issueId: string, signal?: AbortSignal): Promise<JiraIssue> {
-      const path = `${issuePath(issueId)}?fields=project,status,summary,updated&properties=${markerProperty}`;
+      const path = `${issuePath(issueId)}?fields=project,status,summary,updated,labels&properties=${markerProperty}`;
       const data = object(await (await send(path, signal)).json());
       const fields = object(data?.fields);
       if (jiraId(data?.id) !== issueId || jiraId(object(fields?.project)?.id) !== binding.projectId)
@@ -129,12 +130,15 @@ export function createJiraClient(config: JiraBinding, transport: JiraTransport) 
       const title = string(fields?.summary);
       const key = string(data?.key);
       const updatedAt = Date.parse(string(fields?.updated) ?? "");
+      const labels = fields?.labels;
       if (
         !statusId ||
         !title ||
         !key ||
         !/^[a-zA-Z][a-zA-Z0-9_]*-\d+$/.test(key) ||
-        !Number.isFinite(updatedAt)
+        !Number.isFinite(updatedAt) ||
+        !Array.isArray(labels) ||
+        !labels.every((label) => typeof label === "string")
       )
         throw Error("Invalid canonical Jira issue");
       const marker = string(object(data?.properties)?.[markerProperty]);
@@ -143,6 +147,7 @@ export function createJiraClient(config: JiraBinding, transport: JiraTransport) 
         statusId,
         title,
         updatedAt,
+        labels: [...labels],
         url: new URL(`/browse/${key}`, origin).href,
         ...(marker && { marker }),
       };

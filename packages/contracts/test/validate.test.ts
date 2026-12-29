@@ -70,6 +70,47 @@ describe("validate", () => {
     validate("Gate", doc);
     expect(doc).toEqual(gate);
   });
+
+  it("accepts additive integrations.jira and refuses unknown or missing fields", () => {
+    const factory = {
+      apiVersion: "factory/v1beta1",
+      kind: "Factory",
+      metadata: { name: "acme" },
+      spec: {
+        pools: { local: { providers: [{ type: "docker", isolation: "container" }] } },
+        routing: [{ default: "local" }],
+        integrations: {
+          jira: {
+            source: "jira_issues",
+            origin: "https://acme.atlassian.net",
+            site_id: "acme",
+            project_id: "10001",
+          },
+        },
+      },
+    };
+    expect(validate("Factory", factory).ok).toBe(true);
+    expect(
+      validate("Factory", {
+        ...factory,
+        spec: {
+          ...factory.spec,
+          integrations: { jira: { ...factory.spec.integrations.jira, extra: true } },
+        },
+      }).ok,
+    ).toBe(false);
+    expect(
+      validate("Factory", {
+        ...factory,
+        spec: {
+          ...factory.spec,
+          integrations: {
+            jira: { source: "jira_issues", origin: "https://acme.atlassian.net", site_id: "acme" },
+          },
+        },
+      }).ok,
+    ).toBe(false);
+  });
 });
 
 describe("validateRef", () => {

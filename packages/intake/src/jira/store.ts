@@ -20,6 +20,9 @@ export type JiraWorkItem = {
   issue: JiraIssueIdentity;
   source: { type: "jira.issue"; externalId: string; deliveryId: string; url: string };
   title: string;
+  labels: string[];
+  /** Hex SHA-256 of the webhook body that admitted this issue, for resume audit. */
+  bodyDigest: string;
   dedupeKey: string;
   /** This admission can only start work. Jira supplies no decision or approver. */
   approvalAuthority: "none";

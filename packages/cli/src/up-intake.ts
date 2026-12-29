@@ -1,15 +1,18 @@
 import { createHash } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { IntakeEventReceivedPayload } from "@agentrail/contracts";
 import {
   type Connection,
   createGitHubCommentAdapter,
   createGitHubCommentPoller,
+  createJiraBridge,
   createPushIntake,
   GITHUB_ISSUE_COMMENT,
   type GitHubCommentCoordinator,
   githubCommentPermission,
   type InboundDelivery,
+  type JiraIntakeResult,
   openPushAdmissionStore,
   type PushAdapter,
   type PushIntakeOptions,
@@ -31,6 +34,13 @@ import type { Serve } from "@agentrail/server";
 import { serveHooks } from "@agentrail/server";
 import { type Coordinator, type DirectoryView, durationMs } from "@agentrail/workflow";
 import { intakeCursor } from "./up-intake-cursor.ts";
+import {
+  admitJira,
+  type JiraIntakeSettings,
+  jiraAuditRecord,
+  jiraBodyDigestHex,
+  jiraDirectTransport,
+} from "./up-jira.ts";
 
 type IntakeOptions = Omit<PushIntakeOptions, "adapters"> & {
   stateDir: string;
@@ -40,6 +50,8 @@ type IntakeOptions = Omit<PushIntakeOptions, "adapters"> & {
   github?: Connection & { repos: readonly string[]; botLogin?: string };
   /** `integrations.slack.team`. Webhook Slack sources accept only this workspace. */
   slackTeam?: string;
+  /** One Jira Cloud site. Kept beside `createPushIntake`: webhook hint, REST read, journal. */
+  jira?: JiraIntakeSettings;
   now?: () => number;
   onWarning?: (message: string) => void;
 };
@@ -163,6 +175,28 @@ export function wireIntake(options: IntakeOptions) {
     )
       throw Error(`No signing credentials for intake source ${id}`);
   }
+  const jira = options.jira;
+  let active: IntakeCoordinator | undefined;
+  let jiraBridge: ReturnType<typeof createJiraBridge> | undefined;
+  if (jira) {
+    if (hookSources.has(jira.source.id) || routeTypes.has(jira.source.id))
+      throw Error(`Intake source ${jira.source.id} has multiple webhook routes`);
+    const directory = join(stateDir, "jira");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    jiraBridge = createJiraBridge({
+      binding: { siteId: jira.siteId, projectId: jira.projectId, origin: jira.origin },
+      auth: { hmacSecret: jira.hmacSecret },
+      transport: jira.transport ?? jiraDirectTransport(jira.email, jira.apiToken),
+      directory,
+      transitions: {},
+      labels: jira.source.labels,
+      async submit(item) {
+        if (!active) throw Error("Jira intake is not started");
+        await admitJira(active, item, jira.source);
+      },
+    });
+    hookSources.add(jira.source.id);
+  }
   const effectors = linear ? createLinearEffectors(linear.client, linear) : [];
   const relaySources = new Set<string>();
   const relayEndpoints = new Set<string>();
@@ -201,6 +235,15 @@ export function wireIntake(options: IntakeOptions) {
     const store = openPushAdmissionStore(join(stateDir, "push-admission"));
     const replayed = await intake.resumePending(replay ?? coordinator, store);
     if (!replayed.ok) throw Error("Could not replay pending push intake");
+    if (jiraBridge) {
+      active = replay ?? coordinator;
+      try {
+        await jiraBridge.resumeIntake();
+      } catch {
+        throw Error("Could not replay pending Jira intake");
+      }
+      active = coordinator;
+    }
 
     // One entry per configured source. Keep diagnostics local to this process.
     const refusals = new Map<string, { count: number; reported: number; reportedAt: number }>();
@@ -216,7 +259,55 @@ export function wireIntake(options: IntakeOptions) {
       }
     }
 
+    async function receiveJira(delivery: InboundDelivery) {
+      if (!jira || !jiraBridge) return { outcome: "rejected" as const };
+      const result: JiraIntakeResult = await jiraBridge.receive({
+        method: "POST",
+        url: new URL(`https://jira.invalid/hooks/v1/${delivery.sourceId}`),
+        headers: new Headers(delivery.headers),
+        body: delivery.body,
+      });
+      if (!result.ok && (result.code === "missing_signature" || result.code === "bad_signature")) {
+        const { sourceId } = delivery;
+        const stats = refusals.get(sourceId) ?? { count: 0, reported: 0, reportedAt: -Infinity };
+        stats.count = Math.min(stats.count + 1, Number.MAX_SAFE_INTEGER);
+        refusals.set(sourceId, stats);
+        return { outcome: "unauthorized" as const };
+      }
+      if (!result.ok && result.code === "unavailable") return { outcome: "unavailable" as const };
+      if (result.ok && result.outcome === "submitted") return { outcome: "accepted" as const };
+      const digestHex = jiraBodyDigestHex(delivery.body);
+      const record = result.ok
+        ? jiraAuditRecord(digestHex, jira.source, {
+            outcome:
+              result.outcome === "duplicate"
+                ? "duplicate"
+                : result.outcome === "ignored" ||
+                    result.outcome === "stale" ||
+                    result.outcome === "observed" ||
+                    result.outcome === "self_update"
+                  ? "ignored"
+                  : "rejected",
+            reason:
+              result.outcome === "duplicate"
+                ? "already_submitted"
+                : result.outcome === "ignored"
+                  ? "label_missing"
+                  : result.outcome,
+          })
+        : jiraAuditRecord(digestHex, jira.source, {
+            outcome: "rejected",
+            reason: result.code,
+          });
+      const written = await coordinator.recordIntake(record);
+      if (!written.ok) return { outcome: "unavailable" as const };
+      return {
+        outcome: result.ok ? ("accepted" as const) : ("rejected" as const),
+      };
+    }
+
     async function receive(delivery: InboundDelivery) {
+      if (jira && delivery.sourceId === jira.source.id) return receiveJira(delivery);
       const sourceType = routeTypes.get(delivery.sourceId);
       if (!sourceType) return { outcome: "rejected" as const };
       const at = now();

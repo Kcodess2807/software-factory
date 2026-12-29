@@ -658,3 +658,282 @@ describe("Slack webhook intake", () => {
     ).toThrow(/share one id/);
   });
 });
+
+describe("factory Jira intake", () => {
+  const jiraSecret = "test-token-jira-sign";
+  const jiraBinding = {
+    siteId: "acme",
+    projectId: "10001",
+    origin: "https://jira.example.com",
+  };
+  const jiraIssueId = "12500";
+
+  function jiraTransport(state: { labels: string[]; revision: number; project?: string }) {
+    return {
+      kind: "byo_worker_relay" as const,
+      async send({ path }: { path: string }) {
+        if (path.endsWith("/transitions")) return Response.json({ transitions: [] });
+        return Response.json({
+          id: jiraIssueId,
+          key: "FACTORY-1",
+          fields: {
+            project: { id: state.project ?? jiraBinding.projectId },
+            summary: "Canonical title",
+            status: { id: "1" },
+            updated: `2026-01-01T00:00:0${state.revision}.000+0000`,
+            labels: state.labels,
+          },
+        });
+      },
+    };
+  }
+
+  function jiraSettings(
+    transport: ReturnType<typeof jiraTransport>,
+    workflowName = "triage",
+  ): {
+    source: {
+      id: string;
+      workflow: string;
+      workflowName: string;
+      labels: string[];
+      repo: string;
+    };
+    origin: string;
+    siteId: string;
+    projectId: string;
+    hmacSecret: string;
+    email: string;
+    apiToken: string;
+    transport: ReturnType<typeof jiraTransport>;
+  } {
+    return {
+      source: {
+        id: "jira_issues",
+        workflow: workflowName,
+        workflowName,
+        labels: ["factory"],
+        repo: "acme/app",
+      },
+      origin: jiraBinding.origin,
+      siteId: jiraBinding.siteId,
+      projectId: jiraBinding.projectId,
+      hmacSecret: jiraSecret,
+      email: "jira@example.test",
+      apiToken: "test-token-jira-api",
+      transport,
+    };
+  }
+
+  function signedJira(revision: number, secret = jiraSecret) {
+    const body = JSON.stringify({
+      webhookEvent: "jira:issue_updated",
+      timestamp: revision,
+      issue: {
+        id: jiraIssueId,
+        self: `${jiraBinding.origin}/rest/api/3/issue/${jiraIssueId}`,
+        fields: { project: { id: jiraBinding.projectId } },
+      },
+    });
+    return {
+      method: "POST",
+      body,
+      headers: {
+        "x-hub-signature": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`,
+      },
+    };
+  }
+
+  it("submits a labeled issue as system:jira and records matched, ignored, duplicate and rejected", async () => {
+    const { serve, send } = listener();
+    const db = recorder();
+    const issue: { labels: string[]; revision: number; project?: string } = {
+      labels: ["factory"],
+      revision: 1,
+    };
+    const runtime = await wireIntake({
+      stateDir: stateDir(),
+      sources: [],
+      hooks: { serve, port: 0 },
+      jira: jiraSettings(jiraTransport(issue)),
+    }).start({ coordinator: db.coordinator, directory: () => directory });
+    try {
+      expect((await send("jira_issues", signedJira(1))).status).toBe(200);
+      expect([...db.work.values()][0]).toMatchObject({
+        title: "Canonical title",
+        requester: { kind: "system", id: "jira" },
+        repo: "acme/app",
+        labels: ["factory"],
+        workflow: "triage",
+      });
+      expect([...db.work.values()][0]).not.toHaveProperty("body");
+      expect((await send("jira_issues", signedJira(1))).status).toBe(200);
+      expect(db.work.size).toBe(1);
+      expect((await send("jira_issues", signedJira(1, "test-token-wrong"))).status).toBe(401);
+      issue.project = "10002";
+      issue.revision = 2;
+      expect((await send("jira_issues", signedJira(2))).status).toBe(400);
+      expect([...db.records.values()].map(({ outcome, reason }) => [outcome, reason])).toEqual([
+        ["matched", "label_matched"],
+        ["duplicate", "already_submitted"],
+        ["rejected", "scope_mismatch"],
+      ]);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("records label_missing without submitting, then admits the issue after it is labeled", async () => {
+    const { serve, send } = listener();
+    const db = recorder();
+    const issue = { labels: [] as string[], revision: 1 };
+    const runtime = await wireIntake({
+      stateDir: stateDir(),
+      sources: [],
+      hooks: { serve, port: 0 },
+      jira: jiraSettings(jiraTransport(issue)),
+    }).start({ coordinator: db.coordinator, directory: () => directory });
+    try {
+      expect((await send("jira_issues", signedJira(1))).status).toBe(200);
+      expect(db.work.size).toBe(0);
+      expect([...db.records.values()].map(({ outcome, reason }) => [outcome, reason])).toEqual([
+        ["ignored", "label_missing"],
+      ]);
+      issue.labels = ["factory"];
+      issue.revision = 2;
+      expect((await send("jira_issues", signedJira(2))).status).toBe(200);
+      expect(db.work.size).toBe(1);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("returns 200 twice for the same signed body with real recordIntake key-conflict behaviour", async () => {
+    const serve = process.versions.bun
+      ? (await import("@agentrail/server/serve-bun")).serveBun
+      : serveNode;
+    const state = stateDir();
+    const issue = { labels: ["factory"], revision: 1 };
+    const wiring = wireIntake({
+      stateDir: state,
+      sources: [],
+      hooks: { serve, port: 0 },
+      jira: jiraSettings(jiraTransport(issue), "dev.issue-to-pr"),
+    });
+    const factory = await compileWith();
+    const { open } = process.versions.bun
+      ? await import("@agentrail/store/sqlite-bun")
+      : await import("@agentrail/store/sqlite-node");
+    const store = await openSqlite(open, join(state, "engine.sqlite"));
+    const owner = { kind: "user", id: "owner" } as const;
+    const engine = workflowEngine({
+      store,
+      node: "test",
+      clock: () => time,
+      blobs: memoryBlobStore(),
+      approvals: simpleApprovalPolicies(),
+      budget: simpleBudgetPolicy(),
+      effectors: wiring.effectors,
+      identity: { owner, agent: { kind: "bot", id: "test" }, overrideActors: [owner] },
+    });
+    const coordinator = createCoordinator({
+      engine,
+      factory,
+      estimator: {
+        estimate() {
+          throw Error("Unexpected estimate");
+        },
+      },
+    });
+    const runtime = await wiring.start({ coordinator, directory: () => directory });
+    const send = (request: RequestInit) =>
+      fetch(`http://127.0.0.1:${runtime.hooks?.port}/hooks/v1/jira_issues`, request);
+    try {
+      expect((await send(signedJira(1))).status).toBe(200);
+      expect((await send(signedJira(1))).status).toBe(200);
+      const history = await store.transaction((tx) => tx.history());
+      const records = history
+        .filter((event) => event.type === "intake.event_received")
+        .map((event) => event.payload as IntakeEventReceivedPayload);
+      expect(records.map(({ outcome, reason }) => [outcome, reason])).toEqual([
+        ["matched", "label_matched"],
+        ["duplicate", "already_submitted"],
+      ]);
+      const items = history.filter((event) => event.type === "work_item.created");
+      expect(items).toHaveLength(1);
+      expect((items[0]?.payload as WorkItemCreatedPayload | undefined)?.workItem.requester).toEqual(
+        {
+          kind: "system",
+          id: "jira",
+        },
+      );
+    } finally {
+      await runtime.close();
+      await store.close();
+    }
+  });
+
+  it("replays a pending admission through replay, then sends live deliveries to the coordinator", async () => {
+    const { serve, send } = listener();
+    const state = stateDir();
+    const issue = { labels: ["factory"], revision: 1 };
+    const first = recorder();
+    first.failSubmission(true);
+    const started = await wireIntake({
+      stateDir: state,
+      sources: [],
+      hooks: { serve, port: 0 },
+      jira: jiraSettings(jiraTransport(issue)),
+    }).start({ coordinator: first.coordinator, directory: () => directory });
+    expect((await send("jira_issues", signedJira(1))).status).toBe(503);
+    await started.close();
+
+    const live = recorder();
+    const replay = recorder();
+    const gated = {
+      ...live.coordinator,
+      async submitWorkItem() {
+        return { ok: false, error: { code: "gated", message: "startup gate closed" } } as const;
+      },
+    };
+    const runtime = await wireIntake({
+      stateDir: state,
+      sources: [],
+      hooks: { serve, port: 0 },
+      jira: jiraSettings(jiraTransport(issue)),
+    }).start({
+      coordinator: gated,
+      replay: replay.coordinator,
+      directory: () => directory,
+    });
+    try {
+      expect(replay.work.size).toBe(1);
+      expect(live.work.size).toBe(0);
+      issue.revision = 2;
+      expect((await send("jira_issues", signedJira(2))).status).toBe(200);
+      expect(live.work.size).toBe(0);
+    } finally {
+      await runtime.close();
+    }
+
+    const after = recorder();
+    const replayAfter = recorder();
+    const liveRuntime = await wireIntake({
+      stateDir: stateDir(),
+      sources: [],
+      hooks: { serve, port: 0 },
+      jira: jiraSettings(jiraTransport({ labels: ["factory"], revision: 1 })),
+    }).start({
+      coordinator: after.coordinator,
+      replay: replayAfter.coordinator,
+      directory: () => directory,
+    });
+    try {
+      expect((await send("jira_issues", signedJira(1))).status).toBe(200);
+      expect(after.work.size).toBe(1);
+      expect(replayAfter.work.size).toBe(0);
+    } finally {
+      await liveRuntime.close();
+    }
+  });
+});

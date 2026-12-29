@@ -25,7 +25,10 @@ export type { JiraIssueIdentity, JiraTransitionRule, JiraWorkItem } from "./stor
 export type JiraIntakeResult =
   | JiraWebhookFailure
   | { ok: false; code: "unavailable" }
-  | { ok: true; outcome: "submitted" | "duplicate" | "stale" | "self_update" | "observed" };
+  | {
+      ok: true;
+      outcome: "submitted" | "duplicate" | "stale" | "self_update" | "observed" | "ignored";
+    };
 
 export type JiraRunTransition = {
   /** Resolve from the coordinator's persisted work-item link. */
@@ -50,6 +53,11 @@ export type JiraBridgeOptions = {
   /** Existing private state directory, owned by the coordinator's exclusive writer. */
   directory: string;
   transitions: Partial<Record<RunStatus, JiraTransitionRule>>;
+  /**
+   * When set, admit only an issue whose canonical labels include any of these (case-insensitive).
+   * An unlabeled issue does not set `state.admission`, so labelling it later can still admit.
+   */
+  labels?: readonly string[];
   /** Admission only, using the stable dedupe key and a configured factory principal. */
   submit: (item: JiraWorkItem) => Promise<void>;
 };
@@ -60,6 +68,7 @@ export function createJiraBridge(options: JiraBridgeOptions) {
   const client = createJiraClient(binding, options.transport);
   const store = openJiraStore(options.directory, binding);
   const submit = options.submit;
+  const requiredLabels = options.labels?.map((label) => label.toLowerCase());
   const rules = new Map(
     Object.entries(options.transitions).map(([status, rule]) => {
       if (
@@ -119,6 +128,13 @@ export function createJiraBridge(options: JiraBridgeOptions) {
           save();
           return { ok: true, outcome: "observed" };
         }
+        if (
+          requiredLabels &&
+          !current.labels.some((label) => requiredLabels.includes(label.toLowerCase()))
+        ) {
+          save();
+          return { ok: true, outcome: "ignored" };
+        }
         const externalId = `jira:${digest(JSON.stringify([binding.siteId, binding.projectId, issueId])).slice(7)}`;
         state.admission = {
           completed: false,
@@ -126,6 +142,8 @@ export function createJiraBridge(options: JiraBridgeOptions) {
             issue: { ...binding, issueId },
             source: { type: "jira.issue", externalId, deliveryId: externalId, url: current.url },
             title: current.title,
+            labels: current.labels,
+            bodyDigest: hint.digest.slice(7),
             dedupeKey: externalId,
             approvalAuthority: "none",
           },

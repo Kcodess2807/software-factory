@@ -386,13 +386,14 @@ export async function loadAgentsConfig(
   const pushSettings = integrations.push;
   const linearSettings = pushSettings?.linear;
   const pushWiring =
-    pushSettings && connection
+    connection && (pushSettings || integrations.jira)
       ? wireIntake({
           stateDir: input.stateDir,
-          sources: pushSettings.sources,
-          github: { ...connection, repos, botLogin: bot.login },
-          sourceSecrets: pushSettings.sourceSecrets,
+          sources: pushSettings?.sources ?? [],
+          ...(pushSettings ? { github: { ...connection, repos, botLogin: bot.login } } : {}),
+          sourceSecrets: pushSettings?.sourceSecrets ?? [],
           ...(integrations.slack ? { slackTeam: integrations.slack.team } : {}),
+          ...(integrations.jira ? { jira: integrations.jira } : {}),
           ...(factoryDoc?.spec?.intake?.admission
             ? { admission: factoryDoc.spec.intake.admission }
             : {}),
@@ -400,7 +401,7 @@ export async function loadAgentsConfig(
           ...(args.hooksPort !== undefined && input.serve
             ? { hooks: { serve: input.serve, port: args.hooksPort } }
             : {}),
-          relays: pushSettings.relays.map((r) => ({
+          relays: (pushSettings?.relays ?? []).map((r) => ({
             connection: { origin: r.origin, ...(rt.relayFetch ? { fetch: rt.relayFetch } : {}) },
             endpoint: { sourceId: r.sourceId, endpointId: r.endpointId, privateKey: r.privateKey },
           })),

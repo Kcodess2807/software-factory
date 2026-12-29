@@ -31,6 +31,28 @@ async function jwt(claims: Record<string, unknown> = {}) {
 }
 
 describe("Jira webhook authentication", () => {
+  it("matches Atlassian's official HMAC test vector", async () => {
+    const officialSecret = "It's a Secret to Everybody";
+    const officialBody = new TextEncoder().encode("Hello World!");
+    const officialSignature =
+      "sha256=a4771c39fbe90f317c7824e83ddef3caae9cb3d976c214ace1f2937e133263c9";
+    expect(
+      `sha256=${createHmac("sha256", officialSecret).update(officialBody).digest("hex")}`,
+    ).toBe(officialSignature);
+    const official = createJiraWebhookVerifier(binding, { hmacSecret: officialSecret });
+    expect(
+      await official(
+        {
+          method: "POST",
+          url,
+          body: officialBody,
+          headers: new Headers({ "x-hub-signature": officialSignature }),
+        },
+        now,
+      ),
+    ).toMatchObject({ ok: false, code: "malformed" });
+  });
+
   it("verifies HMAC over the raw bytes", async () => {
     const inbound = (key: string, bytes = body) => ({
       method: "POST",

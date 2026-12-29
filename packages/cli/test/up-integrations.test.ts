@@ -402,6 +402,168 @@ describe("loadIntegrations", () => {
       "intake sources slack_app take Slack webhooks, and factory up listens for none: pass --hooks-port <n>",
     ]);
   });
+
+  const jira = {
+    source: "jira_issues",
+    origin: "https://acme.atlassian.net",
+    site_id: "acme",
+    project_id: "10001",
+  };
+  const jiraSources = [
+    {
+      id: "jira_issues",
+      type: "jira.issue",
+      filter: { label: "factory", repo: "acme/app" },
+    },
+  ];
+  const jiraSecrets = {
+    "intake.jira_issues.signing_secret": "test-token-jira-sign",
+    "jira.email": "jira@example.test",
+    "jira.api_token": "test-token-jira-api",
+  };
+
+  it("loads Jira webhook secrets and refuses a missing secret or an extra signing-secret line", async () => {
+    const loaded = await load({ jira }, { sources: jiraSources }, memorySecretStore(jiraSecrets));
+    expect(loaded.jira).toMatchObject({
+      origin: jira.origin,
+      siteId: "acme",
+      projectId: "10001",
+      hmacSecret: "test-token-jira-sign",
+      email: "jira@example.test",
+      source: { id: "jira_issues", labels: ["factory"], repo: "acme/app" },
+    });
+    await expect(load({ jira }, { sources: jiraSources }, memorySecretStore({}))).rejects.toThrow(
+      /intake\.jira_issues\.signing_secret/,
+    );
+    await expect(
+      load(
+        { jira },
+        { sources: jiraSources },
+        memorySecretStore({
+          ...jiraSecrets,
+          "intake.jira_issues.signing_secret": "test-token-jira-sign\ntest-token-jira-old",
+        }),
+      ),
+    ).rejects.toThrow(/must be one non-empty line/);
+    await expect(
+      load(
+        { jira },
+        { sources: [{ id: "alerts", type: "sentry.issue_alert" }] },
+        memorySecretStore(jiraSecrets),
+      ),
+    ).rejects.toThrow(/doesn't define/);
+  });
+
+  it("refuses a Jira source with a bad workflow, repo, label filter, or unknown field", async () => {
+    await expect(
+      load(
+        { jira },
+        { sources: [{ id: "jira_issues", type: "jira.issue", filter: { repo: "acme/app" } }] },
+        memorySecretStore(jiraSecrets),
+      ),
+    ).rejects.toThrow(/needs filter\.label or filter\.labels/);
+    await expect(
+      load(
+        { jira },
+        {
+          sources: [
+            {
+              id: "jira_issues",
+              type: "jira.issue",
+              filter: { label: "factory", labels: ["factory"] },
+            },
+          ],
+        },
+        memorySecretStore(jiraSecrets),
+      ),
+    ).rejects.toThrow(/set label or labels, not both/);
+    await expect(
+      load(
+        { jira },
+        {
+          sources: [
+            { id: "jira_issues", type: "jira.issue", filter: { label: "factory", repo: "nope" } },
+          ],
+        },
+        memorySecretStore(jiraSecrets),
+      ),
+    ).rejects.toThrow(/owner\/name/);
+    await expect(
+      load(
+        { jira },
+        {
+          sources: [
+            {
+              id: "jira_issues",
+              type: "jira.issue",
+              filter: { label: "factory", team: "TTEST01" },
+            },
+          ],
+        },
+        memorySecretStore(jiraSecrets),
+      ),
+    ).rejects.toThrow(/unknown filter fields \(team\)/);
+    await expect(
+      loadIntegrations({
+        integrations: { jira },
+        sources: [
+          {
+            id: "jira_issues",
+            type: "jira.issue",
+            workflow: "not a workflow",
+            filter: { label: "factory" },
+          },
+        ],
+        factory: await factoryWith(false),
+        name: "acme",
+        secrets: () => memorySecretStore(jiraSecrets),
+        hooks: true,
+      }),
+    ).rejects.toThrow(/needs a workflow/);
+  });
+
+  it("warns that Jira needs --hooks-port and that --local and --forge receive nothing", async () => {
+    const noHooks = await load(
+      { jira },
+      { hooks: false, sources: jiraSources },
+      memorySecretStore(jiraSecrets),
+    );
+    expect(noHooks.jira).toBeUndefined();
+    expect(noHooks.warnings).toEqual([
+      "intake sources jira_issues take Jira webhooks, and factory up listens for none: pass --hooks-port <n>",
+    ]);
+    const local = await load(
+      { jira },
+      { pushIntake: false, sources: jiraSources },
+      memorySecretStore(jiraSecrets),
+    );
+    expect(local.jira).toBeUndefined();
+    expect(local.warnings).toEqual([
+      "intake sources jira_issues take Jira webhooks; --local and --forge receive nothing",
+    ]);
+    const withRelay = await load(
+      {
+        jira,
+        relay: {
+          origin: "https://relay.example.test",
+          endpoints: { alerts: "0123456789abcdef0123456789abcdef" },
+        },
+      },
+      {
+        hooks: false,
+        sources: [...jiraSources, { id: "alerts", type: "sentry.issue_alert" }],
+      },
+      memorySecretStore({
+        ...jiraSecrets,
+        "intake.alerts.signing_secret": "test-token-sentry",
+        "relay.alerts.private_key":
+          "-----BEGIN PRIVATE KEY-----\ntest-token-relay\n-----END PRIVATE KEY-----\n",
+      }),
+    );
+    expect(withRelay.warnings).toContain(
+      "intake sources jira_issues take Jira webhooks, and factory up listens for none: pass --hooks-port <n>",
+    );
+  });
 });
 
 describe("two first starts sharing one credential store (P2-R3a H10)", () => {

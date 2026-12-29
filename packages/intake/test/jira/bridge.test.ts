@@ -52,6 +52,7 @@ function jira() {
   let project = binding.projectId;
   let status = "1";
   let revision = 1;
+  let labels: string[] = [];
   let posts = 0;
   let mode: "ok" | "rate_limit" | "lost" | "unknown" = "ok";
   let to = "2";
@@ -85,6 +86,7 @@ function jira() {
           summary: "Canonical title",
           status: { id: status },
           updated: `2026-01-01T00:00:0${revision}.000+0000`,
+          labels,
         },
         properties: { "agentrail.transition": marker },
       });
@@ -110,6 +112,10 @@ function jira() {
     },
     update(value: string, version: number) {
       status = value;
+      revision = version;
+    },
+    setLabels(value: string[], version: number) {
+      labels = value;
       revision = version;
     },
   };
@@ -221,6 +227,24 @@ describe("Jira intake", () => {
       },
     );
     expect(await pinned.readIssue(issueId)).toMatchObject({ issueId });
+  });
+
+  it("does not admit an unlabeled issue, and admits it once the label is added", async () => {
+    const { open, provider, options, submissions } = fixture();
+    options.labels = ["Factory"];
+    const bridge = open();
+    expect(await bridge.receive(webhook(1))).toMatchObject({ ok: true, outcome: "ignored" });
+    expect(submissions).toHaveLength(0);
+    await open().resumeIntake();
+    expect(submissions).toHaveLength(0);
+    expect(await open().receive(webhook(1))).toMatchObject({ ok: true, outcome: "duplicate" });
+    provider.setLabels(["factory"], 2);
+    expect(await open().receive(webhook(2))).toMatchObject({ ok: true, outcome: "submitted" });
+    expect(submissions).toHaveLength(1);
+    expect(submissions[0]?.labels).toEqual(["factory"]);
+    expect(submissions[0]?.bodyDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(await open().receive(webhook(2))).toMatchObject({ ok: true, outcome: "duplicate" });
+    expect(submissions).toHaveLength(1);
   });
 });
 
