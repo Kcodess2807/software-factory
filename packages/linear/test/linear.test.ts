@@ -511,6 +511,40 @@ describe("Linear app sessions through the push intake", () => {
     ]);
     expect(requests[0]).toMatchObject({ body: created.promptContext });
   });
+
+  it("keeps a session admission without a maximum age for twice the signed window and two days (#490)", async () => {
+    const compiled = createPushIntake({
+      sources: [{ id: sourceId, type: LINEAR_SESSION_CREATED, workflow: "dev.fix" }],
+      sourceSecrets: [{ sourceId, secrets: [secret] }],
+      adapters: { [sourceId]: createLinearSessionAdapter(installation) },
+    });
+    if (!compiled.ok) throw Error(compiled.error.join(", "));
+    const directory: Pick<DirectoryView, "resolve" | "roles"> = {
+      resolve: () => ({ kind: "user", id: "test.user" }),
+      roles: () => ["requester"],
+    };
+    const coordinator = {
+      recordIntake: async () => ({ ok: true as const, value: undefined }),
+      submitWorkItem: async () => ({
+        ok: true as const,
+        value: { workItemId: "item", runId: "run", duplicate: false },
+      }),
+    };
+    const root = mkdtempSync(join(tmpdir(), "sf-490-"));
+    cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+    const store = openPushAdmissionStore(join(root, "admissions"));
+    const delivery = signed(created);
+    const { deliveryId } = observation(delivery);
+    expect(
+      await compiled.value.processDelivery(delivery, start, directory, coordinator, store),
+    ).toMatchObject({ ok: true });
+    // Linear signs a 60 s window; the row is aged from its admission at `start`.
+    const expires = start + 2 * 60_000 + 2 * 86_400_000;
+    await compiled.value.processDelivery(delivery, expires, directory, coordinator, store);
+    expect(store.get(deliveryId)?.completed).toBe(true);
+    await compiled.value.processDelivery(delivery, expires + 1, directory, coordinator, store);
+    expect(store.get(deliveryId)).toBeUndefined();
+  });
 });
 
 describe("Linear app progress effects", () => {

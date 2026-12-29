@@ -182,9 +182,14 @@ export function createLinearSessionAdapter(installation: LinearSessionAdapterOpt
       : malformed("Invalid Linear session ID");
   }
 
-  const adapter: IntakeAdapter & Pick<typeof linearAdapter, "authenticate" | "freshness"> = {
+  const adapter: IntakeAdapter &
+    Pick<typeof linearAdapter, "authenticate" | "freshness" | "signedWindowMs"> = {
     provider: "linear",
     types: [LINEAR_SESSION_CREATED, LINEAR_SESSION_PROMPTED],
+    // The intake keeps completed admissions without a maximum age for a span based on this window.
+    ...(linearAdapter.signedWindowMs !== undefined && {
+      signedWindowMs: linearAdapter.signedWindowMs,
+    }),
     authenticate(delivery, secrets) {
       const verified = linearAdapter.authenticate(delivery, secrets);
       if (!verified.ok) return verified;
