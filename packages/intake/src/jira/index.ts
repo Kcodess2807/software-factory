@@ -218,124 +218,145 @@ export function createJiraBridge(options: JiraBridgeOptions) {
       : { ok: true, outcome: info.outcome };
   }
 
+  async function retryPendingAudits(
+    deliveries: Record<string, JiraDeliveryEntry>,
+    save: () => void,
+  ) {
+    if (!recordAudit) return;
+    for (const entry of Object.values(deliveries)) {
+      if (!entry.pendingAudit) continue;
+      try {
+        await finishAudit(entry, save);
+      } catch {
+        // Keep failed pending audits intact for a later delivery or startup recovery.
+      }
+    }
+  }
+
   async function receive(webhook: JiraWebhook, signal?: AbortSignal): Promise<JiraIntakeResult> {
     const hint = await verify(webhook);
     if (!hint.ok) return hint;
     const { issueId } = hint;
     try {
       return await store.run(issueId, async (state, save): Promise<JiraIntakeResult> => {
-        await finishAdmission(state.admission, save);
-        const prior = state.deliveries[hint.digest];
-        if (prior) {
-          if (prior.pendingAudit && recordAudit) {
-            const pending = structuredClone(prior.pendingAudit);
-            await finishAudit(prior, save);
-            return resultForAudit(pending);
+        const result = await (async (): Promise<JiraIntakeResult> => {
+          await finishAdmission(state.admission, save);
+          const prior = state.deliveries[hint.digest];
+          if (prior) {
+            if (prior.pendingAudit && recordAudit) {
+              return resultForAudit(structuredClone(prior.pendingAudit));
+            }
+            if (prior.audit)
+              return prior.audit.outcome === "rejected"
+                ? {
+                    ok: false,
+                    code: prior.audit.reason === "when_error" ? "when_error" : "unavailable",
+                    audited: true,
+                  }
+                : { ok: true, outcome: "duplicate", reason: prior.audit.reason, audited: true };
+            return state.admission
+              ? { ok: true, outcome: "duplicate" }
+              : { ok: true, outcome: "duplicate", reason: "already_processed" };
           }
-          if (prior.audit)
-            return prior.audit.outcome === "rejected"
-              ? {
-                  ok: false,
-                  code: prior.audit.reason === "when_error" ? "when_error" : "unavailable",
-                  audited: true,
-                }
-              : { ok: true, outcome: "duplicate", reason: prior.audit.reason, audited: true };
-          return state.admission
-            ? { ok: true, outcome: "duplicate" }
-            : { ok: true, outcome: "duplicate", reason: "already_processed" };
-        }
-        const current = await client.readIssue(issueId, signal);
-        const receipts = Object.values(state.receipts);
-        const ownEffect = receipts.some(
-          (receipt) =>
-            receipt.marker &&
-            (receipt.state === "applied" || receipt.state === "uncertain") &&
-            (receipt.marker === hint.trace ||
-              (receipt.marker === current.marker && receipt.targetStatusId === current.statusId)),
-        );
-        const bodyDigest = hint.digest.slice(7);
-        const entry: JiraDeliveryEntry = {
-          ...(hint.deliveryId && { deliveryId: hint.deliveryId }),
-        };
-        if (ownEffect) {
-          state.deliveries[hint.digest] = entry;
-          // A delayed trace can arrive after a human changes the issue again.
-          return await settleAudit(
-            entry,
-            { bodyDigest, outcome: "self_update", reason: "self_update" },
-            save,
+          const current = await client.readIssue(issueId, signal);
+          const receipts = Object.values(state.receipts);
+          const ownEffect = receipts.some(
+            (receipt) =>
+              receipt.marker &&
+              (receipt.state === "applied" || receipt.state === "uncertain") &&
+              (receipt.marker === hint.trace ||
+                (receipt.marker === current.marker && receipt.targetStatusId === current.statusId)),
           );
-        }
-        if (state.updatedAt !== undefined && current.updatedAt <= state.updatedAt) {
-          state.deliveries[hint.digest] = entry;
-          return await settleAudit(entry, { bodyDigest, outcome: "stale", reason: "stale" }, save);
-        }
-        // A return receipt also proves the factory already has a linked run. A bare,
-        // delayed webhook cannot start work even if its trace was omitted or overwritten.
-        if (state.admission || receipts.length) {
-          state.deliveries[hint.digest] = entry;
-          state.updatedAt = current.updatedAt;
-          return await settleAudit(
-            entry,
-            { bodyDigest, outcome: "observed", reason: "observed" },
-            save,
-          );
-        }
-        if (
-          requiredLabels &&
-          !current.labels.some((label) => requiredLabels.includes(label.toLowerCase()))
-        ) {
-          state.deliveries[hint.digest] = entry;
-          state.updatedAt = current.updatedAt;
-          return await settleAudit(
-            entry,
-            { bodyDigest, outcome: "ignored", reason: "label_missing" },
-            save,
-          );
-        }
-        const externalId = `jira:${digest(JSON.stringify([binding.siteId, binding.projectId, issueId])).slice(7)}`;
-        if (condition) {
-          let decision: "admit" | "ignore" | "error";
-          try {
-            decision = condition(current, externalId);
-          } catch {
-            decision = "error";
+          const bodyDigest = hint.digest.slice(7);
+          const entry: JiraDeliveryEntry = {
+            ...(hint.deliveryId && { deliveryId: hint.deliveryId }),
+          };
+          if (ownEffect) {
+            state.deliveries[hint.digest] = entry;
+            // A delayed trace can arrive after a human changes the issue again.
+            return await settleAudit(
+              entry,
+              { bodyDigest, outcome: "self_update", reason: "self_update" },
+              save,
+            );
           }
-          if (decision === "error") {
-            return { ok: false, code: "when_error" };
+          if (state.updatedAt !== undefined && current.updatedAt <= state.updatedAt) {
+            state.deliveries[hint.digest] = entry;
+            return await settleAudit(
+              entry,
+              { bodyDigest, outcome: "stale", reason: "stale" },
+              save,
+            );
           }
-          if (decision === "ignore") {
+          // A return receipt also proves the factory already has a linked run. A bare,
+          // delayed webhook cannot start work even if its trace was omitted or overwritten.
+          if (state.admission || receipts.length) {
             state.deliveries[hint.digest] = entry;
             state.updatedAt = current.updatedAt;
             return await settleAudit(
               entry,
-              { bodyDigest, outcome: "ignored", reason: "when_false" },
+              { bodyDigest, outcome: "observed", reason: "observed" },
               save,
             );
           }
-        }
-        const item: JiraWorkItem = {
-          issue: { ...binding, issueId },
-          source: { type: "jira.issue", externalId, deliveryId: externalId, url: current.url },
-          title: current.title,
-          labels: current.labels,
-          bodyDigest,
-          dedupeKey: externalId,
-          approvalAuthority: "none",
-        };
-        const intent = prepare ? structuredClone(prepare(item)) : undefined;
-        if (prepare && !isValidIntent(intent))
-          throw Error("Compiled Jira submission intent is invalid");
-        state.deliveries[hint.digest] = entry;
-        state.updatedAt = current.updatedAt;
-        state.admission = {
-          completed: false,
-          item,
-          ...(intent !== undefined ? { intent } : {}),
-        };
-        save();
-        await finishAdmission(state.admission, save);
-        return { ok: true, outcome: "submitted" };
+          if (
+            requiredLabels &&
+            !current.labels.some((label) => requiredLabels.includes(label.toLowerCase()))
+          ) {
+            state.deliveries[hint.digest] = entry;
+            state.updatedAt = current.updatedAt;
+            return await settleAudit(
+              entry,
+              { bodyDigest, outcome: "ignored", reason: "label_missing" },
+              save,
+            );
+          }
+          const externalId = `jira:${digest(JSON.stringify([binding.siteId, binding.projectId, issueId])).slice(7)}`;
+          if (condition) {
+            let decision: "admit" | "ignore" | "error";
+            try {
+              decision = condition(current, externalId);
+            } catch {
+              decision = "error";
+            }
+            if (decision === "error") {
+              return { ok: false, code: "when_error" };
+            }
+            if (decision === "ignore") {
+              state.deliveries[hint.digest] = entry;
+              state.updatedAt = current.updatedAt;
+              return await settleAudit(
+                entry,
+                { bodyDigest, outcome: "ignored", reason: "when_false" },
+                save,
+              );
+            }
+          }
+          const item: JiraWorkItem = {
+            issue: { ...binding, issueId },
+            source: { type: "jira.issue", externalId, deliveryId: externalId, url: current.url },
+            title: current.title,
+            labels: current.labels,
+            bodyDigest,
+            dedupeKey: externalId,
+            approvalAuthority: "none",
+          };
+          const intent = prepare ? structuredClone(prepare(item)) : undefined;
+          if (prepare && !isValidIntent(intent))
+            throw Error("Compiled Jira submission intent is invalid");
+          state.deliveries[hint.digest] = entry;
+          state.updatedAt = current.updatedAt;
+          state.admission = {
+            completed: false,
+            item,
+            ...(intent !== undefined ? { intent } : {}),
+          };
+          save();
+          await finishAdmission(state.admission, save);
+          return { ok: true, outcome: "submitted" };
+        })();
+        await retryPendingAudits(state.deliveries, save);
+        return result;
       });
     } catch (error) {
       return {

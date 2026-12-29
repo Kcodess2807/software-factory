@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -690,6 +690,157 @@ describe("Jira intake", () => {
     provider.setLabels(["ready"], 2);
     expect(await open().receive(webhook(2))).toMatchObject({ ok: true, outcome: "submitted" });
     expect(submissions).toHaveLength(1);
+  });
+
+  it("retries pending audits on subsequent deliveries without altering the current result", async () => {
+    const { open, provider, options, submissions } = fixture();
+    const recorded: string[] = [];
+    const attempts: string[] = [];
+    const failingIds = new Set<string>();
+    options.condition = (issue) => (issue.labels.includes("ready") ? "admit" : "ignore");
+    options.makeAudit = ({ bodyDigest, outcome, reason }) => ({
+      deliveryId: `jira-audit:${bodyDigest}`,
+      sourceId: "jira_issues",
+      sourceType: "jira.issue",
+      outcome: outcome === "rejected" ? "rejected" : "ignored",
+      reason,
+    });
+    options.recordAudit = async (record) => {
+      attempts.push(record.deliveryId);
+      if (failingIds.has(record.deliveryId)) throw Error("audit outage");
+      recorded.push(record.deliveryId);
+    };
+
+    // First delivery fails while writing its pending audit.
+    failingIds.add("jira-audit:placeholder");
+    const first = webhook(1);
+    const firstDigest = createHash("sha256").update(first.body).digest("hex");
+    const firstAuditId = `jira-audit:${firstDigest}`;
+    failingIds.add(firstAuditId);
+    expect(await open().receive(first)).toMatchObject({ ok: false, code: "unavailable" });
+    expect(submissions).toHaveLength(0);
+    expect(recorded).toEqual([]);
+
+    // Inject a second pending audit that will keep failing while the first succeeds on retry.
+    const siteDir = join(options.directory, readdirSync(options.directory)[0] as string);
+    const journalPath = join(siteDir, `${issueId}.json`);
+    const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+      deliveries: Record<string, { pendingAudit?: unknown; audit?: unknown }>;
+    };
+    const stickyAuditId = "jira-audit:sticky-failure";
+    const stickyPayload = {
+      deliveryId: stickyAuditId,
+      sourceId: "jira_issues",
+      sourceType: "jira.issue",
+      outcome: "ignored",
+      reason: "stale",
+    };
+    journal.deliveries["sha256:sticky-failure"] = { pendingAudit: stickyPayload };
+    writeFileSync(journalPath, JSON.stringify(journal));
+    failingIds.delete(firstAuditId);
+    failingIds.add(stickyAuditId);
+
+    // Subsequent delivery is admitted; it retries both pending audits independently.
+    // The first succeeds and is cleared; the sticky one fails without altering "submitted".
+    provider.setLabels(["ready"], 2);
+    expect(await open().receive(webhook(2))).toMatchObject({ ok: true, outcome: "submitted" });
+    expect(submissions).toHaveLength(1);
+    expect(recorded).toEqual([firstAuditId]);
+    expect(attempts.filter((id) => id === firstAuditId)).toHaveLength(2);
+    expect(attempts.filter((id) => id === stickyAuditId)).toHaveLength(1);
+
+    const after = JSON.parse(readFileSync(journalPath, "utf8")) as {
+      deliveries: Record<string, { pendingAudit?: unknown; audit?: unknown }>;
+    };
+    const firstEntry = after.deliveries[`sha256:${firstDigest}`];
+    expect(firstEntry?.pendingAudit).toBeUndefined();
+    expect(firstEntry?.audit).toEqual({ outcome: "ignored", reason: "when_false" });
+    expect(after.deliveries["sha256:sticky-failure"]?.pendingAudit).toEqual(stickyPayload);
+    expect(after.deliveries["sha256:sticky-failure"]?.audit).toBeUndefined();
+
+    // A third delivery (observed) does not re-record the already-settled first audit,
+    // retries the sticky one, and still returns its own audited result.
+    provider.update("2", 3);
+    const third = webhook(3);
+    const thirdDigest = createHash("sha256").update(third.body).digest("hex");
+    const thirdAuditId = `jira-audit:${thirdDigest}`;
+    expect(await open().receive(third)).toMatchObject({
+      ok: true,
+      outcome: "observed",
+      audited: true,
+    });
+    expect(recorded).toEqual([firstAuditId, thirdAuditId]);
+    expect(attempts.filter((id) => id === firstAuditId)).toHaveLength(2);
+    expect(attempts.filter((id) => id === stickyAuditId)).toHaveLength(2);
+    expect(attempts.filter((id) => id === thirdAuditId)).toHaveLength(1);
+  });
+
+  it("retries other pending audits when a duplicate delivery's own pending audit fails", async () => {
+    const { open, options, submissions } = fixture();
+    const recorded: string[] = [];
+    const attempts: string[] = [];
+    const failingIds = new Set<string>();
+    options.condition = () => "ignore";
+    options.makeAudit = ({ bodyDigest, outcome, reason }) => ({
+      deliveryId: `jira-audit:${bodyDigest}`,
+      sourceId: "jira_issues",
+      sourceType: "jira.issue",
+      outcome: outcome === "rejected" ? "rejected" : "ignored",
+      reason,
+    });
+    options.recordAudit = async (record) => {
+      attempts.push(record.deliveryId);
+      if (failingIds.has(record.deliveryId)) throw Error("audit outage");
+      recorded.push(record.deliveryId);
+    };
+
+    const first = webhook(1);
+    const firstDigest = createHash("sha256").update(first.body).digest("hex");
+    const firstAuditId = `jira-audit:${firstDigest}`;
+    failingIds.add(firstAuditId);
+    expect(await open().receive(first)).toMatchObject({ ok: false, code: "unavailable" });
+    expect(submissions).toHaveLength(0);
+
+    // Add a second pending audit that will succeed when retried by the duplicate delivery.
+    const siteDir = join(options.directory, readdirSync(options.directory)[0] as string);
+    const journalPath = join(siteDir, `${issueId}.json`);
+    const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+      deliveries: Record<string, { pendingAudit?: unknown; audit?: unknown }>;
+    };
+    const otherAuditId = "jira-audit:other-pending";
+    journal.deliveries["sha256:other-pending"] = {
+      pendingAudit: {
+        deliveryId: otherAuditId,
+        sourceId: "jira_issues",
+        sourceType: "jira.issue",
+        outcome: "ignored",
+        reason: "stale",
+      },
+    };
+    writeFileSync(journalPath, JSON.stringify(journal));
+
+    // Replaying the first delivery (duplicate) fails its own pending audit retry once,
+    // still retries and clears the other pending audit, and preserves its duplicate result.
+    expect(await open().receive(first)).toEqual({
+      ok: true,
+      outcome: "ignored",
+      reason: "when_false",
+      audited: true,
+    });
+    expect(attempts.filter((id) => id === firstAuditId)).toHaveLength(2);
+    expect(attempts.filter((id) => id === otherAuditId)).toHaveLength(1);
+    expect(recorded).toEqual([otherAuditId]);
+
+    const after = JSON.parse(readFileSync(journalPath, "utf8")) as {
+      deliveries: Record<string, { pendingAudit?: unknown; audit?: unknown }>;
+    };
+    expect(after.deliveries[`sha256:${firstDigest}`]?.pendingAudit).toBeDefined();
+    expect(after.deliveries[`sha256:${firstDigest}`]?.audit).toBeUndefined();
+    expect(after.deliveries["sha256:other-pending"]?.pendingAudit).toBeUndefined();
+    expect(after.deliveries["sha256:other-pending"]?.audit).toEqual({
+      outcome: "ignored",
+      reason: "stale",
+    });
   });
 });
 
