@@ -136,6 +136,17 @@ func validCredential(c Credential) bool {
 	return c.Token != "" && len(c.Token) <= 8192 && !strings.ContainsAny(c.Token, "\r\n\x00") && c.ExpiresAt > time.Now().UnixMilli()
 }
 
+// validUpstreamPath reports whether path serves owner/repo: /owner/repo, with or
+// without .git, or Azure DevOps's /organization/owner/_git/repo, where owner is the
+// project. Azure adds no .git, so the suffix there would name another repository.
+func validUpstreamPath(path, owner, repo string) bool {
+	if path == "/"+owner+"/"+repo || path == "/"+owner+"/"+repo+".git" {
+		return true
+	}
+	organization, ok := strings.CutSuffix(path, "/"+owner+"/_git/"+repo)
+	return ok && strings.HasPrefix(organization, "/") && component.MatchString(organization[1:])
+}
+
 func validRequest(r Request) bool {
 	owner, repo, ok := strings.Cut(r.Repo, "/")
 	if !ok || !component.MatchString(owner) || !component.MatchString(repo) || !component.MatchString(r.RunID) || !component.MatchString(r.Stage.ID) || r.Stage.Attempt < 1 || r.Stage.Iteration < 0 ||
@@ -143,7 +154,7 @@ func validRequest(r Request) bool {
 		return false
 	}
 	u, err := url.Parse(r.Upstream)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || (u.Path != "/"+r.Repo+".git" && u.Path != "/"+r.Repo) {
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || !validUpstreamPath(u.Path, owner, repo) {
 		return false
 	}
 	ip, _ := netip.ParseAddr(u.Hostname())
