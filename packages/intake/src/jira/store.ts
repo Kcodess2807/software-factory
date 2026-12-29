@@ -12,6 +12,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import type { IntakeEventReceivedPayload } from "@agentrail/contracts";
+import type { WorkItemRequest } from "@agentrail/workflow";
 import { digest } from "../push/signature.ts";
 import type { JiraBinding } from "./auth.ts";
 
@@ -27,6 +29,16 @@ export type JiraWorkItem = {
   /** This admission can only start work. Jira supplies no decision or approver. */
   approvalAuthority: "none";
 };
+export type JiraSubmissionIntent = {
+  record: IntakeEventReceivedPayload;
+  request: WorkItemRequest;
+};
+export type JiraAdmission = {
+  item: JiraWorkItem;
+  completed: boolean;
+  /** Frozen audit record and work item request captured before the first submission attempt. */
+  intent?: JiraSubmissionIntent;
+};
 
 export type JiraTransitionRule = {
   jiraTransitionId: string;
@@ -41,12 +53,19 @@ export type TransitionReceipt = JiraTransitionRule & {
   state: "uncertain" | "retryable" | "applied" | "already_at_target" | "rejected";
 };
 
+export type JiraDeliveryEntry = {
+  deliveryId?: string;
+  pendingAudit?: IntakeEventReceivedPayload;
+  /** Outcome/reason of a non-submitted audit already persisted to the event log. */
+  audit?: { outcome: "ignored" | "rejected"; reason: string };
+};
+
 type IssueState = {
   version: 1;
   origin: string;
   updatedAt?: number;
-  deliveries: Record<string, { deliveryId?: string }>;
-  admission?: { item: JiraWorkItem; completed: boolean };
+  deliveries: Record<string, JiraDeliveryEntry>;
+  admission?: JiraAdmission;
   receipts: Record<string, TransitionReceipt>;
 };
 

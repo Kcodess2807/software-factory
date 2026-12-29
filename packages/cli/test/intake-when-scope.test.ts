@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { type ScopeWorld, scopeAt } from "../src/checks/cel-scope.ts";
 import { run } from "../src/main.ts";
 import type { ValidationReport } from "../src/validate.ts";
+import type { DocEntry } from "../src/workspace.ts";
 import { type TempRepo, tempRepo } from "./repos.ts";
 
 /** `factory validate` declares what verify intake binds for a `github.pull_request` source's `when`. */
@@ -51,5 +53,149 @@ ${source}
         filter: { label: factory }
         when: "pr.isFork"`),
     ).toEqual([expect.stringMatching(/^cel-error: .*undeclared reference to 'pr'/)]);
+  });
+
+  it("sees the runtime Jira event and work fields on a jira.issue source", () => {
+    expect(
+      problems(`      - id: jira_issues
+        type: jira.issue
+        filter: { repo: acme/app, label: factory }
+        when: "event.type == 'jira.issue' && event.source == 'jira_issues' && event.externalId != '' && event.issueId != '' && event.statusId != '' && event.title != '' && event.url != '' && 'urgent' in event.labels && work.repo == 'acme/app'"`),
+    ).toEqual([]);
+  });
+
+  it("rejects unknown fields, pr, and non-boolean expressions on a jira.issue source", () => {
+    expect(
+      problems(`      - id: jira_issues
+        type: jira.issue
+        filter: { repo: acme/app, label: factory }
+        when: "event.unknown == 'x'"`),
+    ).toEqual([expect.stringMatching(/^cel-error: .*undefined field 'unknown'/)]);
+    expect(
+      problems(`      - id: jira_issues
+        type: jira.issue
+        filter: { repo: acme/app, label: factory }
+        when: "pr.isFork"`),
+    ).toEqual([expect.stringMatching(/^cel-error: .*undeclared reference to 'pr'/)]);
+    expect(
+      problems(`      - id: jira_issues
+        type: jira.issue
+        filter: { repo: acme/app, label: factory }
+        when: "event.title"`),
+    ).toEqual([expect.stringMatching(/^cel-error: .*bool/)]);
+  });
+
+  it("validates all supported Jira event bindings on a WorkflowTemplate intake source", () => {
+    const repo = tempRepo({
+      ".factory/factory.yaml": `apiVersion: factory/v1beta1
+kind: Factory
+metadata: { name: demo }
+spec:
+  pools:
+    laptop: { providers: [{ type: docker, isolation: container }] }
+  routing:
+    - { default: laptop }
+`,
+      ".factory/workflows/jira.yaml": `apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: demo.jira, version: 1 }
+spec:
+  intake:
+    sources:
+      - type: jira.issue
+        when: "event.type == 'jira.issue' && event.source == 'jira_issues' && event.externalId != '' && event.issueId != '' && event.statusId != '' && event.title != '' && event.url != '' && 'urgent' in event.labels && work.repo == 'acme/app'"
+  stages:
+    - { id: plan, kind: agent, prompt: "plan" }
+`,
+    });
+    repos.push(repo);
+    const out = run(["validate", ".factory/workflows/jira.yaml", "--json"], { cwd: repo.dir });
+    const celProblems = (JSON.parse(out.stdout) as ValidationReport).problems
+      .filter((p) => p.code.startsWith("cel-"))
+      .map((p) => `${p.code}: ${p.message}`);
+    expect(celProblems).toEqual([]);
+  });
+
+  it("indexes raw spec.intake.sources on a WorkflowTemplate even when extends shifts effective source indexes", () => {
+    const makeEntry = (rawSources: unknown[]): DocEntry =>
+      ({
+        file: ".factory/workflows/child.yaml",
+        abs: "/tmp/.factory/workflows/child.yaml",
+        dirKind: "WorkflowTemplate",
+        kind: "WorkflowTemplate",
+        data: {
+          apiVersion: "factory/v1beta1",
+          kind: "WorkflowTemplate",
+          metadata: { name: "demo.child", version: 1 },
+          spec: {
+            extends: "demo.base@1",
+            intake: { sources: rawSources },
+          },
+        },
+        typed: {
+          spec: {
+            extends: "demo.base@1",
+            intake: { sources: rawSources },
+          },
+        },
+        index: 0,
+        name: "demo.child",
+        parsed: true,
+      }) as unknown as DocEntry;
+
+    const makeWorld = (entry: DocEntry, effectiveSources: unknown[]): ScopeWorld => {
+      const effective = new Map();
+      effective.set(entry, {
+        spec: { intake: { sources: effectiveSources } },
+        typed: { intake: { sources: effectiveSources } },
+      });
+      return {
+        ws: {
+          root: "/tmp/.factory",
+          rootDisplay: ".factory",
+          entries: [entry],
+          otherFiles: new Set(),
+          problems: [],
+          single: true,
+        },
+        effective,
+      };
+    };
+
+    const jiraAtRaw0 = makeEntry([{ type: "jira.issue", when: "event.issueId != ''" }]);
+    const jiraWorld = makeWorld(jiraAtRaw0, [
+      { type: "github.issue_labeled", when: "event.type == 'github.issue_labeled'" },
+      { type: "jira.issue", when: "event.issueId != ''" },
+    ]);
+    const jiraScope = scopeAt(jiraWorld, jiraAtRaw0, "WorkflowTemplate", [
+      "spec",
+      "intake",
+      "sources",
+      0,
+      "when",
+    ]);
+    expect(jiraScope.variables.event).toEqual({
+      type: "string",
+      source: "string",
+      externalId: "string",
+      issueId: "string",
+      statusId: "string",
+      title: "string",
+      url: "string",
+      labels: ["string"],
+    });
+    expect(jiraScope.variables.work).toBeDefined();
+
+    const ghAtRaw0 = makeEntry([{ type: "github.issue_labeled", when: "event.type != ''" }]);
+    const ghWorld = makeWorld(ghAtRaw0, [{ type: "jira.issue", when: "event.issueId != ''" }]);
+    const ghScope = scopeAt(ghWorld, ghAtRaw0, "WorkflowTemplate", [
+      "spec",
+      "intake",
+      "sources",
+      0,
+      "when",
+    ]);
+    expect(ghScope.variables.event).not.toHaveProperty("issueId");
+    expect(ghScope.variables.work).toBeDefined();
   });
 });

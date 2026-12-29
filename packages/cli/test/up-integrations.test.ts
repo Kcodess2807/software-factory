@@ -148,7 +148,7 @@ describe("loadIntegrations", () => {
     integrations: Integrations | undefined,
     options: {
       profile?: boolean;
-      sources?: { id?: string; type: string; filter?: object }[];
+      sources?: { id?: string; type: string; filter?: object; when?: string }[];
       pushIntake?: boolean;
       hooks?: boolean;
     } = {},
@@ -458,6 +458,13 @@ describe("loadIntegrations", () => {
     await expect(
       load(
         { jira },
+        { sources: [{ id: "jira_issues", type: "jira.issue", filter: { label: "factory" } }] },
+        memorySecretStore(jiraSecrets),
+      ),
+    ).rejects.toThrow(/needs filter\.repo/);
+    await expect(
+      load(
+        { jira },
         { sources: [{ id: "jira_issues", type: "jira.issue", filter: { repo: "acme/app" } }] },
         memorySecretStore(jiraSecrets),
       ),
@@ -470,7 +477,7 @@ describe("loadIntegrations", () => {
             {
               id: "jira_issues",
               type: "jira.issue",
-              filter: { label: "factory", labels: ["factory"] },
+              filter: { repo: "acme/app", label: "factory", labels: ["factory"] },
             },
           ],
         },
@@ -496,7 +503,7 @@ describe("loadIntegrations", () => {
             {
               id: "jira_issues",
               type: "jira.issue",
-              filter: { label: "factory", team: "TTEST01" },
+              filter: { repo: "acme/app", label: "factory", team: "TTEST01" },
             },
           ],
         },
@@ -511,7 +518,7 @@ describe("loadIntegrations", () => {
             id: "jira_issues",
             type: "jira.issue",
             workflow: "not a workflow",
-            filter: { label: "factory" },
+            filter: { repo: "acme/app", label: "factory" },
           },
         ],
         factory: await factoryWith(false),
@@ -520,6 +527,37 @@ describe("loadIntegrations", () => {
         hooks: true,
       }),
     ).rejects.toThrow(/needs a workflow/);
+    const withWhen = await load(
+      { jira },
+      {
+        sources: [
+          {
+            id: "jira_issues",
+            type: "jira.issue",
+            filter: { label: "factory", repo: "acme/app" },
+            when: "'urgent' in work.labels",
+          },
+        ],
+      },
+      memorySecretStore(jiraSecrets),
+    );
+    expect(withWhen.jira?.source.when).toBe("'urgent' in work.labels");
+    await expect(
+      load(
+        { jira },
+        {
+          sources: [
+            {
+              id: "jira_issues",
+              type: "jira.issue",
+              filter: { label: "factory", repo: "acme/app" },
+              when: 123 as unknown as string,
+            },
+          ],
+        },
+        memorySecretStore(jiraSecrets),
+      ),
+    ).rejects.toThrow(/when must be a string/);
   });
 
   it("warns that Jira needs --hooks-port and that --local and --forge receive nothing", async () => {

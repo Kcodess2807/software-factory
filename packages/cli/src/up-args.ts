@@ -489,9 +489,10 @@ up options:
                      store as intake.<source id>.signing_secret (see factory.yaml's
                      spec.integrations for Slack, Linear, Jira, the relay, MCP servers and web push).
                      Jira Cloud admin webhooks need integrations.jira, a jira.issue source with
-                     filter.label or filter.labels, jira.email and jira.api_token, and one line in
-                     intake.<source id>.signing_secret. The public HTTPS URL Jira calls must use
-                     one of Atlassian's allowed ports; --hooks-port stays the loopback listener.
+                     filter.repo and filter.label or filter.labels, jira.email and jira.api_token,
+                     and one line in intake.<source id>.signing_secret. The public HTTPS URL Jira
+                     calls must use one of Atlassian's allowed ports; --hooks-port stays the
+                     loopback listener.
                      Slack webhook intake needs a second Slack app in the same workspace with
                      Socket Mode off. Its signing secret is intake.<source id>.signing_secret,
                      and its request URLs point at /hooks/v1/<source id>. It must use its own

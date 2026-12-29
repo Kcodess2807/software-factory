@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import type { IntakeEventReceivedPayload } from "@agentrail/contracts";
 import {
+  type JiraSubmissionIntent,
   type JiraTransport,
   type JiraWorkItem,
   repository,
@@ -20,7 +21,8 @@ export type CompiledJiraSource = {
   workflow: string;
   workflowName: string;
   labels: string[];
-  repo: string | undefined;
+  repo: string;
+  when?: string;
 };
 
 export type JiraIntakeSettings = {
@@ -59,12 +61,17 @@ export function compileJiraSource(source: WorkSourceConfig): CompiledJiraSource 
     if (!labels) throw Error(`${name}: label(s) must be strings`);
   }
   if (!labels?.length) throw Error(`${name}: needs filter.label or filter.labels`);
+  if (filter.repo === undefined) throw Error(`${name}: needs filter.repo`);
+  const repo = repository(filter.repo);
+  if (source.when !== undefined && typeof source.when !== "string")
+    throw Error(`${name}: when must be a string`);
   return {
     id: source.id,
     workflow: source.workflow,
     workflowName,
     labels,
-    repo: filter.repo === undefined ? undefined : repository(filter.repo),
+    repo,
+    ...(source.when !== undefined ? { when: source.when } : {}),
   };
 }
 
@@ -107,7 +114,7 @@ export function jiraWorkItemRequest(
     },
     title: item.title,
     requester: { kind: "system", id: "jira" },
-    ...(source.repo === undefined ? {} : { repo: source.repo }),
+    repo: source.repo,
     ...(item.labels.length ? { labels: item.labels } : {}),
     workflow: source.workflow,
     dedupeKey: item.dedupeKey,
@@ -127,22 +134,26 @@ export function jiraAuditRecord(
   return { ...record, deliveryId: jiraAuditId(bodyDigestHex, record) };
 }
 
-export async function admitJira(
-  coordinator: IntakeCoordinator,
+export function jiraSubmissionIntent(
   item: JiraWorkItem,
   source: CompiledJiraSource,
-) {
-  const recorded = await coordinator.recordIntake(
-    jiraAuditRecord(item.bodyDigest, source, {
+): JiraSubmissionIntent {
+  return {
+    record: jiraAuditRecord(item.bodyDigest, source, {
       ...(item.source.externalId ? { externalId: item.source.externalId } : {}),
       outcome: "matched",
       reason: "label_matched",
       workflow: source.workflowName,
       workItemId: workItemIdFor(item.dedupeKey),
     }),
-  );
+    request: jiraWorkItemRequest(item, source),
+  };
+}
+
+export async function admitJira(coordinator: IntakeCoordinator, intent: JiraSubmissionIntent) {
+  const recorded = await coordinator.recordIntake(intent.record);
   if (!recorded.ok) throw Error("Jira intake record failed");
-  const submitted = await coordinator.submitWorkItem(jiraWorkItemRequest(item, source));
+  const submitted = await coordinator.submitWorkItem(intent.request);
   if (!submitted.ok) throw Error("Jira intake submission failed");
 }
 

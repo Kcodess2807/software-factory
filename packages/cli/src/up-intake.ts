@@ -40,6 +40,7 @@ import {
   jiraAuditRecord,
   jiraBodyDigestHex,
   jiraDirectTransport,
+  jiraSubmissionIntent,
 } from "./up-jira.ts";
 
 type IntakeOptions = Omit<PushIntakeOptions, "adapters"> & {
@@ -181,6 +182,9 @@ export function wireIntake(options: IntakeOptions) {
   if (jira) {
     if (hookSources.has(jira.source.id) || routeTypes.has(jira.source.id))
       throw Error(`Intake source ${jira.source.id} has multiple webhook routes`);
+    if (jira.source.when !== undefined && !options.cel)
+      throw Error(`source ${jira.source.id}: when needs a CEL evaluator`);
+    const when = jira.source.when;
     const directory = join(stateDir, "jira");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     jiraBridge = createJiraBridge({
@@ -190,9 +194,53 @@ export function wireIntake(options: IntakeOptions) {
       directory,
       transitions: {},
       labels: jira.source.labels,
-      async submit(item) {
+      ...(when !== undefined && {
+        condition(issue, externalId) {
+          try {
+            const evaluated = options.cel?.(when, {
+              event: {
+                type: "jira.issue",
+                source: jira.source.id,
+                externalId,
+                issueId: issue.issueId,
+                statusId: issue.statusId,
+                title: issue.title,
+                url: issue.url,
+                labels: issue.labels,
+              },
+              work: {
+                source: "jira.issue",
+                requester: "jira",
+                repo: jira.source.repo,
+                labels: issue.labels,
+                params: {},
+              },
+            });
+            if (!evaluated?.ok) return "error";
+            return evaluated.value === true ? "admit" : "ignore";
+          } catch {
+            return "error";
+          }
+        },
+      }),
+      prepare: (item) => jiraSubmissionIntent(item, jira.source),
+      makeAudit: ({ bodyDigest, outcome, reason }) =>
+        jiraAuditRecord(bodyDigest, jira.source, {
+          outcome: outcome === "rejected" ? "rejected" : "ignored",
+          reason,
+        }),
+      async recordAudit(record) {
         if (!active) throw Error("Jira intake is not started");
-        await admitJira(active, item, jira.source);
+        const written = await active.recordIntake(record);
+        if (!written.ok) throw Error("Jira intake record failed");
+      },
+      async submit(_item, intent) {
+        if (!active) throw Error("Jira intake is not started");
+        if (!intent)
+          throw Error(
+            "Pending Jira admission is missing saved submission intent; refusing to replay with current configuration",
+          );
+        await admitJira(active, intent);
       },
     });
     hookSources.add(jira.source.id);
@@ -239,8 +287,14 @@ export function wireIntake(options: IntakeOptions) {
       active = replay ?? coordinator;
       try {
         await jiraBridge.resumeIntake();
-      } catch {
-        throw Error("Could not replay pending Jira intake");
+      } catch (error) {
+        const message =
+          error instanceof Error &&
+          (error.message.includes("saved submission intent") ||
+            error.message.includes("Could not replay pending Jira intake"))
+            ? error.message
+            : "Could not replay pending Jira intake";
+        throw Error(message, { cause: error });
       }
       active = coordinator;
     }
@@ -275,7 +329,10 @@ export function wireIntake(options: IntakeOptions) {
         return { outcome: "unauthorized" as const };
       }
       if (!result.ok && result.code === "unavailable") return { outcome: "unavailable" as const };
-      if (result.ok && result.outcome === "submitted") return { outcome: "accepted" as const };
+      if (result.ok && (result.outcome === "submitted" || result.audited))
+        return { outcome: "accepted" as const };
+      if (!result.ok && "audited" in result && result.audited)
+        return { outcome: "rejected" as const };
       const digestHex = jiraBodyDigestHex(delivery.body);
       const record = result.ok
         ? jiraAuditRecord(digestHex, jira.source, {
@@ -290,9 +347,9 @@ export function wireIntake(options: IntakeOptions) {
                   : "rejected",
             reason:
               result.outcome === "duplicate"
-                ? "already_submitted"
+                ? (result.reason ?? "already_submitted")
                 : result.outcome === "ignored"
-                  ? "label_missing"
+                  ? (result.reason ?? "label_missing")
                   : result.outcome,
           })
         : jiraAuditRecord(digestHex, jira.source, {

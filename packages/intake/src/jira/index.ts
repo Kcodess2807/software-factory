@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { RunStatus } from "@agentrail/contracts";
+import type { IntakeEventReceivedPayload, RunStatus } from "@agentrail/contracts";
+import { repository } from "../github.ts";
 import { digest } from "../push/signature.ts";
 import {
   createJiraWebhookVerifier,
@@ -10,8 +11,17 @@ import {
   type JiraWebhookFailure,
   jiraOrigin,
 } from "./auth.ts";
-import { createJiraClient, JiraHttpError, JiraScopeError, type JiraTransport } from "./client.ts";
 import {
+  createJiraClient,
+  JiraHttpError,
+  type JiraIssue,
+  JiraScopeError,
+  type JiraTransport,
+} from "./client.ts";
+import {
+  type JiraAdmission,
+  type JiraDeliveryEntry,
+  type JiraSubmissionIntent,
   type JiraTransitionRule,
   type JiraWorkItem,
   openJiraStore,
@@ -19,15 +29,23 @@ import {
 } from "./store.ts";
 
 export type { JiraBinding, JiraWebhook, JiraWebhookAuth } from "./auth.ts";
-export type { JiraRelayRequest, JiraTransport } from "./client.ts";
-export type { JiraIssueIdentity, JiraTransitionRule, JiraWorkItem } from "./store.ts";
+export type { JiraIssue, JiraRelayRequest, JiraTransport } from "./client.ts";
+export type {
+  JiraAdmission,
+  JiraIssueIdentity,
+  JiraSubmissionIntent,
+  JiraTransitionRule,
+  JiraWorkItem,
+} from "./store.ts";
 
 export type JiraIntakeResult =
   | JiraWebhookFailure
-  | { ok: false; code: "unavailable" }
+  | { ok: false; code: "unavailable" | "when_error"; audited?: boolean }
   | {
       ok: true;
       outcome: "submitted" | "duplicate" | "stale" | "self_update" | "observed" | "ignored";
+      reason?: string;
+      audited?: boolean;
     };
 
 export type JiraRunTransition = {
@@ -46,6 +64,12 @@ export type JiraReturnResult =
       code: "unpermitted" | "conflict" | "scope_mismatch" | "retryable" | "rejected" | "unknown";
     };
 
+export type JiraAuditInfo = {
+  bodyDigest: string;
+  outcome: "ignored" | "stale" | "observed" | "self_update" | "rejected";
+  reason: string;
+};
+
 export type JiraBridgeOptions = {
   binding: JiraBinding;
   auth: JiraWebhookAuth;
@@ -58,16 +82,83 @@ export type JiraBridgeOptions = {
    * An unlabeled issue does not set `state.admission`, so labelling it later can still admit.
    */
   labels?: readonly string[];
+  /** Optional condition checked against the canonical issue before persisting an admission. */
+  condition?: (issue: JiraIssue, externalId: string) => "admit" | "ignore" | "error";
+  /**
+   * Build the immutable submission intent snapshot persisted with the admission before the first
+   * submission attempt. When set, pending admissions missing a saved intent are refused rather
+   * than rebuilt from current configuration.
+   */
+  prepare?: (item: JiraWorkItem) => JiraSubmissionIntent;
+  /** Build a durable audit record for non-submitted outcomes so retries preserve the decision. */
+  makeAudit?: (info: JiraAuditInfo) => IntakeEventReceivedPayload;
+  /** Persist a durable audit record built by `makeAudit`. Throw on failure to keep it pending. */
+  recordAudit?: (record: IntakeEventReceivedPayload) => Promise<void>;
   /** Admission only, using the stable dedupe key and a configured factory principal. */
-  submit: (item: JiraWorkItem) => Promise<void>;
+  submit: (item: JiraWorkItem, intent?: JiraSubmissionIntent) => Promise<void>;
 };
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null;
+const nonEmpty = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+const optionalNonEmpty = (value: unknown) => value === undefined || nonEmpty(value);
+const requesterKinds = new Set(["system", "user", "bot"]);
+
+function isRepo(value: unknown): boolean {
+  try {
+    return typeof value === "string" && repository(value) === value.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function isValidIntent(value: unknown): value is JiraSubmissionIntent {
+  if (!isRecord(value) || !isRecord(value.record) || !isRecord(value.request)) return false;
+  const { record, request } = value;
+  const { source, requester, labels } = request;
+  if (!isRecord(source) || !isRecord(requester)) return false;
+  return (
+    nonEmpty(record.deliveryId) &&
+    nonEmpty(record.sourceId) &&
+    record.sourceType === "jira.issue" &&
+    optionalNonEmpty(record.externalId) &&
+    record.outcome === "matched" &&
+    nonEmpty(record.reason) &&
+    nonEmpty(record.workflow) &&
+    nonEmpty(record.workItemId) &&
+    source.type === "jira.issue" &&
+    nonEmpty(source.deliveryId) &&
+    optionalNonEmpty(source.externalId) &&
+    optionalNonEmpty(source.url) &&
+    nonEmpty(request.title) &&
+    typeof requester.kind === "string" &&
+    requesterKinds.has(requester.kind) &&
+    nonEmpty(requester.id) &&
+    isRepo(request.repo) &&
+    (labels === undefined || (Array.isArray(labels) && labels.every(nonEmpty))) &&
+    nonEmpty(request.workflow) &&
+    nonEmpty(request.dedupeKey)
+  );
+}
+
+function resultForAudit(record: IntakeEventReceivedPayload): JiraIntakeResult {
+  if (record.outcome === "rejected")
+    return {
+      ok: false,
+      code: record.reason === "when_error" ? "when_error" : "unavailable",
+      audited: true,
+    };
+  if (record.reason === "stale" || record.reason === "observed" || record.reason === "self_update")
+    return { ok: true, outcome: record.reason, audited: true };
+  return { ok: true, outcome: "ignored", reason: record.reason, audited: true };
+}
 
 export function createJiraBridge(options: JiraBridgeOptions) {
   const binding = Object.freeze({ ...options.binding, origin: jiraOrigin(options.binding).origin });
   const verify = createJiraWebhookVerifier(binding, options.auth);
   const client = createJiraClient(binding, options.transport);
   const store = openJiraStore(options.directory, binding);
-  const submit = options.submit;
+  const { condition, prepare, makeAudit, recordAudit, submit } = options;
   const requiredLabels = options.labels?.map((label) => label.toLowerCase());
   const rules = new Map(
     Object.entries(options.transitions).map(([status, rule]) => {
@@ -83,15 +174,48 @@ export function createJiraBridge(options: JiraBridgeOptions) {
     }),
   );
 
-  async function finishAdmission(
-    admission: { item: JiraWorkItem; completed: boolean } | undefined,
+  async function finishAdmission(admission: JiraAdmission | undefined, save: () => void) {
+    if (!admission || admission.completed) return;
+    if (prepare && !isValidIntent(admission.intent))
+      throw Error(
+        "Pending Jira admission is missing a valid saved submission intent; refusing to replay with current configuration",
+      );
+    await submit(
+      structuredClone(admission.item),
+      admission.intent ? structuredClone(admission.intent) : undefined,
+    );
+    admission.completed = true;
+    save();
+  }
+
+  async function finishAudit(entry: JiraDeliveryEntry, save: () => void) {
+    if (!entry.pendingAudit || !recordAudit) return;
+    await recordAudit(structuredClone(entry.pendingAudit));
+    entry.audit = {
+      outcome: entry.pendingAudit.outcome === "rejected" ? "rejected" : "ignored",
+      reason: entry.pendingAudit.reason,
+    };
+    delete entry.pendingAudit;
+    save();
+  }
+
+  async function settleAudit(
+    entry: JiraDeliveryEntry,
+    info: JiraAuditInfo,
     save: () => void,
-  ) {
-    if (admission && !admission.completed) {
-      await submit(structuredClone(admission.item));
-      admission.completed = true;
-      save();
+  ): Promise<JiraIntakeResult> {
+    if (makeAudit) entry.pendingAudit = makeAudit(info);
+    save();
+    if (entry.pendingAudit && recordAudit) {
+      const pending = structuredClone(entry.pendingAudit);
+      await finishAudit(entry, save);
+      return resultForAudit(pending);
     }
+    if (info.outcome === "rejected")
+      return { ok: false, code: info.reason === "when_error" ? "when_error" : "unavailable" };
+    return info.outcome === "ignored"
+      ? { ok: true, outcome: "ignored", reason: info.reason }
+      : { ok: true, outcome: info.outcome };
   }
 
   async function receive(webhook: JiraWebhook, signal?: AbortSignal): Promise<JiraIntakeResult> {
@@ -101,7 +225,25 @@ export function createJiraBridge(options: JiraBridgeOptions) {
     try {
       return await store.run(issueId, async (state, save): Promise<JiraIntakeResult> => {
         await finishAdmission(state.admission, save);
-        if (state.deliveries[hint.digest]) return { ok: true, outcome: "duplicate" };
+        const prior = state.deliveries[hint.digest];
+        if (prior) {
+          if (prior.pendingAudit && recordAudit) {
+            const pending = structuredClone(prior.pendingAudit);
+            await finishAudit(prior, save);
+            return resultForAudit(pending);
+          }
+          if (prior.audit)
+            return prior.audit.outcome === "rejected"
+              ? {
+                  ok: false,
+                  code: prior.audit.reason === "when_error" ? "when_error" : "unavailable",
+                  audited: true,
+                }
+              : { ok: true, outcome: "duplicate", reason: prior.audit.reason, audited: true };
+          return state.admission
+            ? { ok: true, outcome: "duplicate" }
+            : { ok: true, outcome: "duplicate", reason: "already_processed" };
+        }
         const current = await client.readIssue(issueId, signal);
         const receipts = Object.values(state.receipts);
         const ownEffect = receipts.some(
@@ -111,42 +253,85 @@ export function createJiraBridge(options: JiraBridgeOptions) {
             (receipt.marker === hint.trace ||
               (receipt.marker === current.marker && receipt.targetStatusId === current.statusId)),
         );
-        state.deliveries[hint.digest] = { ...(hint.deliveryId && { deliveryId: hint.deliveryId }) };
+        const bodyDigest = hint.digest.slice(7);
+        const entry: JiraDeliveryEntry = {
+          ...(hint.deliveryId && { deliveryId: hint.deliveryId }),
+        };
         if (ownEffect) {
+          state.deliveries[hint.digest] = entry;
           // A delayed trace can arrive after a human changes the issue again.
-          save();
-          return { ok: true, outcome: "self_update" };
+          return await settleAudit(
+            entry,
+            { bodyDigest, outcome: "self_update", reason: "self_update" },
+            save,
+          );
         }
         if (state.updatedAt !== undefined && current.updatedAt <= state.updatedAt) {
-          save();
-          return { ok: true, outcome: "stale" };
+          state.deliveries[hint.digest] = entry;
+          return await settleAudit(entry, { bodyDigest, outcome: "stale", reason: "stale" }, save);
         }
-        state.updatedAt = current.updatedAt;
         // A return receipt also proves the factory already has a linked run. A bare,
         // delayed webhook cannot start work even if its trace was omitted or overwritten.
         if (state.admission || receipts.length) {
-          save();
-          return { ok: true, outcome: "observed" };
+          state.deliveries[hint.digest] = entry;
+          state.updatedAt = current.updatedAt;
+          return await settleAudit(
+            entry,
+            { bodyDigest, outcome: "observed", reason: "observed" },
+            save,
+          );
         }
         if (
           requiredLabels &&
           !current.labels.some((label) => requiredLabels.includes(label.toLowerCase()))
         ) {
-          save();
-          return { ok: true, outcome: "ignored" };
+          state.deliveries[hint.digest] = entry;
+          state.updatedAt = current.updatedAt;
+          return await settleAudit(
+            entry,
+            { bodyDigest, outcome: "ignored", reason: "label_missing" },
+            save,
+          );
         }
         const externalId = `jira:${digest(JSON.stringify([binding.siteId, binding.projectId, issueId])).slice(7)}`;
+        if (condition) {
+          let decision: "admit" | "ignore" | "error";
+          try {
+            decision = condition(current, externalId);
+          } catch {
+            decision = "error";
+          }
+          if (decision === "error") {
+            return { ok: false, code: "when_error" };
+          }
+          if (decision === "ignore") {
+            state.deliveries[hint.digest] = entry;
+            state.updatedAt = current.updatedAt;
+            return await settleAudit(
+              entry,
+              { bodyDigest, outcome: "ignored", reason: "when_false" },
+              save,
+            );
+          }
+        }
+        const item: JiraWorkItem = {
+          issue: { ...binding, issueId },
+          source: { type: "jira.issue", externalId, deliveryId: externalId, url: current.url },
+          title: current.title,
+          labels: current.labels,
+          bodyDigest,
+          dedupeKey: externalId,
+          approvalAuthority: "none",
+        };
+        const intent = prepare ? structuredClone(prepare(item)) : undefined;
+        if (prepare && !isValidIntent(intent))
+          throw Error("Compiled Jira submission intent is invalid");
+        state.deliveries[hint.digest] = entry;
+        state.updatedAt = current.updatedAt;
         state.admission = {
           completed: false,
-          item: {
-            issue: { ...binding, issueId },
-            source: { type: "jira.issue", externalId, deliveryId: externalId, url: current.url },
-            title: current.title,
-            labels: current.labels,
-            bodyDigest: hint.digest.slice(7),
-            dedupeKey: externalId,
-            approvalAuthority: "none",
-          },
+          item,
+          ...(intent !== undefined ? { intent } : {}),
         };
         save();
         await finishAdmission(state.admission, save);
@@ -161,8 +346,73 @@ export function createJiraBridge(options: JiraBridgeOptions) {
   }
 
   async function resumeIntake() {
+    type ReplayFailure = {
+      issueId: string;
+      kind: "admission" | "audit" | "issue";
+      missingIntent: boolean;
+      error: unknown;
+    };
+    const isMissingIntent = (error: unknown) =>
+      error instanceof Error && error.message.includes("saved submission intent");
+    const failures: ReplayFailure[] = [];
     for (const issueId of store.issueIds()) {
-      await store.run(issueId, (state, save) => finishAdmission(state.admission, save));
+      try {
+        await store.run(issueId, async (state, save) => {
+          try {
+            await finishAdmission(state.admission, save);
+          } catch (error) {
+            failures.push({
+              issueId,
+              kind: "admission",
+              missingIntent: isMissingIntent(error),
+              error,
+            });
+          }
+          for (const entry of Object.values(state.deliveries)) {
+            try {
+              await finishAudit(entry, save);
+            } catch (error) {
+              failures.push({
+                issueId,
+                kind: "audit",
+                missingIntent: false,
+                error,
+              });
+            }
+          }
+        });
+      } catch (error) {
+        failures.push({
+          issueId,
+          kind: "issue",
+          missingIntent: false,
+          error,
+        });
+      }
+    }
+    if (failures.length) {
+      const missing = failures.filter((f) => f.missingIntent);
+      const other = failures.filter((f) => !f.missingIntent);
+      const parts: string[] = [];
+      if (missing.length)
+        parts.push(
+          `missing a valid saved submission intent for issue(s): ${[...new Set(missing.map((f) => f.issueId))].join(", ")}`,
+        );
+      if (other.length)
+        parts.push(
+          `replay failed for ${other.map((f) => `issue ${f.issueId} (${f.kind})`).join(", ")}`,
+        );
+      throw new AggregateError(
+        failures.map((f) =>
+          Error(
+            `Jira intake replay failed for issue ${f.issueId} (${f.kind}${f.missingIntent ? ": missing saved submission intent" : ""})`,
+            { cause: f.error },
+          ),
+        ),
+        missing.length && !other.length
+          ? `Pending Jira admission is ${parts[0]}; refusing to replay with current configuration`
+          : `Could not replay pending Jira intake: ${parts.join("; ")}`,
+      );
     }
   }
 

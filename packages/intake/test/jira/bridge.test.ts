@@ -1,5 +1,5 @@
 import { createHmac } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -244,6 +244,451 @@ describe("Jira intake", () => {
     expect(submissions[0]?.labels).toEqual(["factory"]);
     expect(submissions[0]?.bodyDigest).toMatch(/^[0-9a-f]{64}$/);
     expect(await open().receive(webhook(2))).toMatchObject({ ok: true, outcome: "duplicate" });
+    expect(submissions).toHaveLength(1);
+  });
+
+  it("persists and replays the saved submission intent even when prepare changes", async () => {
+    const { open, options } = fixture();
+    const replayed: unknown[] = [];
+    let workflow = "triage";
+    let repo = "acme/app";
+    let fail = true;
+    options.prepare = (item) => ({
+      record: {
+        deliveryId: `jira-audit:${item.bodyDigest}`,
+        sourceId: "jira_issues",
+        sourceType: "jira.issue",
+        externalId: item.source.externalId,
+        outcome: "matched",
+        reason: "label_matched",
+        workflow,
+        workItemId: "w_test",
+      },
+      request: {
+        source: item.source,
+        title: item.title,
+        requester: { kind: "system", id: "jira" },
+        repo,
+        workflow,
+        dedupeKey: item.dedupeKey,
+      },
+    });
+    options.submit = async (_item, intent) => {
+      if (fail) throw Error("temporary outage");
+      replayed.push(intent);
+    };
+    expect(await open().receive(webhook(1))).toMatchObject({ ok: false, code: "unavailable" });
+    workflow = "other";
+    repo = "acme/other";
+    fail = false;
+    await open().resumeIntake();
+    expect(replayed).toEqual([
+      expect.objectContaining({
+        record: expect.objectContaining({ workflow: "triage", sourceId: "jira_issues" }),
+        request: expect.objectContaining({ workflow: "triage", repo: "acme/app" }),
+      }),
+    ]);
+  });
+
+  it("refuses to replay a pending legacy admission without saved intent", async () => {
+    const { open, options } = fixture();
+    const submit = options.submit;
+    options.submit = async () => {
+      throw Error("temporary outage");
+    };
+    expect(await open().receive(webhook(1))).toMatchObject({ ok: false, code: "unavailable" });
+    let prepared = 0;
+    let submitted = 0;
+    options.prepare = () => {
+      prepared++;
+      throw Error("must not rebuild legacy intent");
+    };
+    options.submit = async (item) => {
+      submitted++;
+      await submit(item);
+    };
+    await expect(open().resumeIntake()).rejects.toThrow(/missing a valid saved submission intent/);
+    expect(await open().receive(webhook(2))).toMatchObject({ ok: false, code: "unavailable" });
+    expect(prepared).toBe(0);
+    expect(submitted).toBe(0);
+  });
+
+  it("rejects malformed persisted submission intents without falling back to current config", async () => {
+    let fail = true;
+    const validPrepare: NonNullable<JiraBridgeOptions["prepare"]> = (item) => ({
+      record: {
+        deliveryId: `jira-audit:${item.bodyDigest}`,
+        sourceId: "jira_issues",
+        sourceType: "jira.issue",
+        externalId: item.source.externalId,
+        outcome: "matched",
+        reason: "label_matched",
+        workflow: "triage",
+        workItemId: "w_test",
+      },
+      request: {
+        source: item.source,
+        title: item.title,
+        requester: { kind: "system", id: "jira" },
+        repo: "acme/app",
+        workflow: "triage",
+        dedupeKey: item.dedupeKey,
+      },
+    });
+    type MutableIntent = {
+      record: Record<string, unknown>;
+      request: Record<string, unknown>;
+    };
+    const mutateCases: ((intent: MutableIntent) => void)[] = [
+      (intent) => {
+        intent.record.workflow = "";
+      },
+      (intent) => {
+        intent.request.requester = { kind: "system", id: "" };
+      },
+      (intent) => {
+        intent.request.repo = "not-a-repo";
+      },
+      (intent) => {
+        (intent.request.source as Record<string, unknown>).type = "github.issue";
+      },
+      (intent) => {
+        (intent.request.source as Record<string, unknown>).deliveryId = "";
+      },
+    ];
+    for (const mutate of mutateCases) {
+      const dir = mkdtempSync(join(tmpdir(), "sf-jira-intent-"));
+      dirs.push(dir);
+      const localProvider = jira();
+      const base: JiraBridgeOptions = {
+        binding,
+        directory: dir,
+        auth: { hmacSecret: secret },
+        transport: localProvider.transport,
+        transitions: {},
+        prepare: validPrepare,
+        submit: async () => {
+          if (fail) throw Error("temporary outage");
+        },
+      };
+      fail = true;
+      expect(await createJiraBridge(base).receive(webhook(1))).toMatchObject({
+        ok: false,
+        code: "unavailable",
+      });
+      const siteDir = join(dir, readdirSync(dir)[0] as string);
+      const journalPath = join(siteDir, `${issueId}.json`);
+      const journal = JSON.parse(readFileSync(journalPath, "utf8")) as {
+        admission: { intent: MutableIntent };
+      };
+      mutate(journal.admission.intent);
+      writeFileSync(journalPath, JSON.stringify(journal));
+      fail = false;
+      let prepared = 0;
+      let submitted = 0;
+      await expect(
+        createJiraBridge({
+          ...base,
+          prepare: (item) => {
+            prepared++;
+            return validPrepare(item);
+          },
+          submit: async () => {
+            submitted++;
+          },
+        }).resumeIntake(),
+      ).rejects.toThrow(/missing a valid saved submission intent/);
+      expect(prepared).toBe(0);
+      expect(submitted).toBe(0);
+    }
+  });
+
+  it("does not consume a delivery or advance updatedAt when condition errors", async () => {
+    const { open, provider, options, submissions } = fixture();
+    let mode: "error" | "throw" | "admit" = "error";
+    options.condition = () => {
+      if (mode === "throw") throw Error("boom");
+      return mode;
+    };
+    expect(await open().receive(webhook(1))).toEqual({ ok: false, code: "when_error" });
+    expect(submissions).toHaveLength(0);
+    mode = "throw";
+    expect(await open().receive(webhook(1))).toEqual({ ok: false, code: "when_error" });
+    expect(submissions).toHaveLength(0);
+    mode = "admit";
+    // Same webhook digest and same Jira updatedAt must still evaluate and admit.
+    expect(await open().receive(webhook(1))).toMatchObject({ ok: true, outcome: "submitted" });
+    expect(submissions).toHaveLength(1);
+    provider.update("2", 2);
+    expect(await open().receive(webhook(2))).toMatchObject({ ok: true, outcome: "observed" });
+  });
+
+  it("continues replaying independent issues when one fails in resumeIntake", async () => {
+    const { options } = fixture();
+    const firstWebhook = webhook(1);
+    const secondIssueId = "12501";
+    const secondBody = new TextEncoder().encode(
+      JSON.stringify({
+        webhookEvent: "jira:issue_updated",
+        timestamp: 1,
+        issue: {
+          id: secondIssueId,
+          self: `${binding.origin}/rest/api/3/issue/${secondIssueId}`,
+          fields: { project: { id: binding.projectId } },
+        },
+      }),
+    );
+    const secondWebhook = {
+      method: "POST",
+      url: firstWebhook.url,
+      body: secondBody,
+      headers: new Headers({
+        "x-hub-signature": `sha256=${createHmac("sha256", secret).update(secondBody).digest("hex")}`,
+      }),
+    };
+    const transport: JiraBridgeOptions["transport"] = {
+      kind: "byo_worker_relay",
+      async send({ path }) {
+        const id = path.includes(secondIssueId) ? secondIssueId : issueId;
+        return Response.json({
+          id,
+          key: `FACTORY-${id}`,
+          fields: {
+            project: { id: binding.projectId },
+            summary: `Issue ${id}`,
+            status: { id: "1" },
+            updated: "2026-01-01T00:00:01.000+0000",
+            labels: ["factory"],
+          },
+        });
+      },
+    };
+    const prepare: NonNullable<JiraBridgeOptions["prepare"]> = (item) => ({
+      record: {
+        deliveryId: `jira-audit:${item.bodyDigest}`,
+        sourceId: "jira_issues",
+        sourceType: "jira.issue",
+        externalId: item.source.externalId,
+        outcome: "matched",
+        reason: "label_matched",
+        workflow: "triage",
+        workItemId: "w_test",
+      },
+      request: {
+        source: item.source,
+        title: item.title,
+        requester: { kind: "system", id: "jira" },
+        repo: "acme/app",
+        workflow: "triage",
+        dedupeKey: item.dedupeKey,
+      },
+    });
+    const base: JiraBridgeOptions = {
+      ...options,
+      transport,
+      prepare,
+      submit: async () => {
+        throw Error("outage");
+      },
+    };
+    expect(await createJiraBridge(base).receive(firstWebhook)).toMatchObject({
+      ok: false,
+      code: "unavailable",
+    });
+    expect(await createJiraBridge(base).receive(secondWebhook)).toMatchObject({
+      ok: false,
+      code: "unavailable",
+    });
+    // Strip saved intent from issue 12500 only.
+    const siteDir = join(options.directory, readdirSync(options.directory)[0] as string);
+    const firstJournalPath = join(siteDir, `${issueId}.json`);
+    const firstJournal = JSON.parse(readFileSync(firstJournalPath, "utf8")) as {
+      admission?: { intent?: unknown };
+    };
+    delete firstJournal.admission?.intent;
+    writeFileSync(firstJournalPath, JSON.stringify(firstJournal));
+
+    const replayed: string[] = [];
+    const error = await createJiraBridge({
+      ...base,
+      submit: async (item) => {
+        replayed.push(item.issue.issueId);
+      },
+    })
+      .resumeIntake()
+      .catch((err: unknown) => err);
+    expect(replayed).toEqual([secondIssueId]);
+    expect(error).toBeInstanceOf(AggregateError);
+    expect((error as Error).message).toContain(issueId);
+    expect((error as Error).message).toMatch(/missing a valid saved submission intent/);
+  });
+
+  it("preserves multiple failures per issue and distinguishes mixed failure types across issues", async () => {
+    const { options } = fixture();
+    const firstWebhook = webhook(1);
+    const secondIssueId = "12501";
+    const secondBody = new TextEncoder().encode(
+      JSON.stringify({
+        webhookEvent: "jira:issue_updated",
+        timestamp: 1,
+        issue: {
+          id: secondIssueId,
+          self: `${binding.origin}/rest/api/3/issue/${secondIssueId}`,
+          fields: { project: { id: binding.projectId } },
+        },
+      }),
+    );
+    const secondWebhook = {
+      method: "POST",
+      url: firstWebhook.url,
+      body: secondBody,
+      headers: new Headers({
+        "x-hub-signature": `sha256=${createHmac("sha256", secret).update(secondBody).digest("hex")}`,
+      }),
+    };
+    const transport: JiraBridgeOptions["transport"] = {
+      kind: "byo_worker_relay",
+      async send({ path }) {
+        const id = path.includes(secondIssueId) ? secondIssueId : issueId;
+        return Response.json({
+          id,
+          key: `FACTORY-${id}`,
+          fields: {
+            project: { id: binding.projectId },
+            summary: `Issue ${id}`,
+            status: { id: "1" },
+            updated: "2026-01-01T00:00:01.000+0000",
+            labels: ["factory"],
+          },
+        });
+      },
+    };
+    const prepare: NonNullable<JiraBridgeOptions["prepare"]> = (item) => ({
+      record: {
+        deliveryId: `jira-audit:${item.bodyDigest}`,
+        sourceId: "jira_issues",
+        sourceType: "jira.issue",
+        externalId: item.source.externalId,
+        outcome: "matched",
+        reason: "label_matched",
+        workflow: "triage",
+        workItemId: "w_test",
+      },
+      request: {
+        source: item.source,
+        title: item.title,
+        requester: { kind: "system", id: "jira" },
+        repo: "acme/app",
+        workflow: "triage",
+        dedupeKey: item.dedupeKey,
+      },
+    });
+    const base: JiraBridgeOptions = {
+      ...options,
+      transport,
+      prepare,
+      makeAudit: ({ bodyDigest, outcome, reason }) => ({
+        deliveryId: `jira-audit:${bodyDigest}`,
+        sourceId: "jira_issues",
+        sourceType: "jira.issue",
+        outcome: outcome === "rejected" ? "rejected" : "ignored",
+        reason,
+      }),
+      recordAudit: async () => {
+        throw Error("audit outage");
+      },
+      submit: async () => {
+        throw Error("submission outage");
+      },
+    };
+    expect(await createJiraBridge(base).receive(firstWebhook)).toMatchObject({
+      ok: false,
+      code: "unavailable",
+    });
+    expect(await createJiraBridge(base).receive(secondWebhook)).toMatchObject({
+      ok: false,
+      code: "unavailable",
+    });
+    // Make issue 12500 missing saved intent AND also give it a pending audit failure.
+    const siteDir = join(options.directory, readdirSync(options.directory)[0] as string);
+    const firstJournalPath = join(siteDir, `${issueId}.json`);
+    const firstJournal = JSON.parse(readFileSync(firstJournalPath, "utf8")) as {
+      admission?: { intent?: unknown };
+      deliveries: Record<string, { pendingAudit?: unknown }>;
+    };
+    delete firstJournal.admission?.intent;
+    firstJournal.deliveries["sha256:pending-audit"] = {
+      pendingAudit: {
+        deliveryId: "jira-audit:pending",
+        sourceId: "jira_issues",
+        sourceType: "jira.issue",
+        outcome: "ignored",
+        reason: "label_missing",
+      },
+    };
+    writeFileSync(firstJournalPath, JSON.stringify(firstJournal));
+
+    const error = await createJiraBridge(base)
+      .resumeIntake()
+      .catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(AggregateError);
+    const agg = error as AggregateError;
+    expect(agg.message).toContain(
+      `missing a valid saved submission intent for issue(s): ${issueId}`,
+    );
+    expect(agg.message).toContain("replay failed for ");
+    expect(agg.message).toContain(`issue ${issueId} (audit)`);
+    expect(agg.message).toContain(`issue ${secondIssueId} (admission)`);
+    expect(agg.message).not.toMatch(
+      new RegExp(`missing a valid saved submission intent for issue\\(s\\): [^;]*${secondIssueId}`),
+    );
+    const messages = agg.errors.map((e) => (e instanceof Error ? e.message : String(e)));
+    expect(messages).toHaveLength(3);
+    expect(messages).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining(`issue ${issueId} (admission: missing saved submission intent)`),
+        expect.stringContaining(`issue ${issueId} (audit)`),
+        expect.stringContaining(`issue ${secondIssueId} (admission)`),
+      ]),
+    );
+  });
+
+  it("evaluates condition before admitting and preserves failed audit records for retry", async () => {
+    const { open, provider, options, submissions } = fixture();
+    const audits: string[] = [];
+    let failAudit = true;
+    options.condition = (issue) => (issue.labels.includes("ready") ? "admit" : "ignore");
+    options.makeAudit = ({ bodyDigest, outcome, reason }) => ({
+      deliveryId: `jira-audit:${bodyDigest}`,
+      sourceId: "jira_issues",
+      sourceType: "jira.issue",
+      outcome: outcome === "rejected" ? "rejected" : "ignored",
+      reason,
+    });
+    options.recordAudit = async (record) => {
+      if (failAudit) throw Error("audit outage");
+      audits.push(`${record.outcome}:${record.reason}`);
+    };
+    expect(await open().receive(webhook(1))).toMatchObject({ ok: false, code: "unavailable" });
+    expect(submissions).toHaveLength(0);
+    expect(audits).toEqual([]);
+    failAudit = false;
+    expect(await open().receive(webhook(1))).toMatchObject({
+      ok: true,
+      outcome: "ignored",
+      reason: "when_false",
+      audited: true,
+    });
+    expect(await open().receive(webhook(1))).toMatchObject({
+      ok: true,
+      outcome: "duplicate",
+      reason: "when_false",
+      audited: true,
+    });
+    expect(submissions).toHaveLength(0);
+    expect(audits).toEqual(["ignored:when_false"]);
+    provider.setLabels(["ready"], 2);
+    expect(await open().receive(webhook(2))).toMatchObject({ ok: true, outcome: "submitted" });
     expect(submissions).toHaveLength(1);
   });
 });
