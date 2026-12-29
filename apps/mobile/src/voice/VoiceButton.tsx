@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useFocusEffect } from "expo-router";
+import { useCallback, useRef, useState, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
 import { Button } from "../ui/components/index.ts";
 import { dynamicTypeProps, useMobileTheme } from "../ui/theme.ts";
@@ -19,8 +20,10 @@ export function VoiceButton({
     createVoiceController({ adapters, onTranscript: (text) => latest.current(text) }),
   );
   const state = useSyncExternalStore(voice.subscribe, voice.getSnapshot, voice.getSnapshot);
-  // Leaving the screen stops the microphone.
-  useEffect(() => () => voice.cancel(), [voice]);
+  // Leaving the screen stops the microphone — on blur as well as unmount. Pushing another route
+  // (a foreground notification or deep link onto the root Stack) blurs this screen without
+  // unmounting the button, so an unmount-only cleanup would leave the mic live behind it.
+  useFocusEffect(useCallback(() => () => voice.cancel(), [voice]));
 
   const listening = state.status === "listening";
   const line =
