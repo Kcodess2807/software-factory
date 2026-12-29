@@ -157,13 +157,16 @@ it("seals persisted bytes, rotates cached DEKs and opens old revisions after res
   expect((await f.fetch(f.ack(a))).status).toBe(204);
   expect(await (await f.pull(a)).json()).toMatchObject({
     deliveries: [{ seq: 2 }, { seq: 3 }, { seq: 4 }, { seq: 5 }],
-    missing: [],
+    missing: [{ from: 1, through: 1 }],
   });
   f.advance(retention.ageMs);
   expect(await (await f.pull(a)).json()).toMatchObject({
     deliveries: [],
     head: 5,
-    missing: [{ from: 2, through: 5 }],
+    missing: [
+      { from: 1, through: 1 },
+      { from: 2, through: 5 },
+    ],
     dropped: 4,
   });
   const db = open(f.path);
@@ -310,5 +313,8 @@ it("acks customer deliveries only after the existing relay client durably accept
       return true;
     }),
   ).toMatchObject({ through: 1 });
-  expect(await client.pull(0)).toMatchObject({ deliveries: [], missing: [] });
+  expect(await client.pull(0)).toMatchObject({
+    deliveries: [],
+    missing: [{ from: 1, through: 1 }],
+  });
 });

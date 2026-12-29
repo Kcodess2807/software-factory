@@ -43,7 +43,7 @@ async function roundTrip(origin: string, publicOrigin = origin) {
   });
   expect(page.deliveries[0]?.delivery.body.toString()).toBe(body);
   await client.ack(1);
-  expect(await client.pull(0)).toEqual({ deliveries: [], missing: [], dropped: 0 });
+  expect(await client.pull(1)).toEqual({ deliveries: [], missing: [], dropped: 0 });
   return endpoint;
 }
 

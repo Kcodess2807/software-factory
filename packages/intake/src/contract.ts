@@ -30,7 +30,7 @@
  * for both, and the route alone would pick the source (ADR-0016).
  *
  * A relay loss (ADR-0017: a range of relay sequence numbers evicted before the coordinator pulled
- * it) is recorded through `recordIntake` too: `outcome: "rejected"`, `reason: "relay_lost"`,
+ * it, or acknowledged before a cursor reset) is recorded through `recordIntake` too: `outcome: "rejected"`, `reason: "relay_lost"`,
  * `deliveryId: "<source id>:relay-lost:<from>-<through>"`, before the relay client moves past it.
  *
  * Adapters are pure: no I/O, no clock (the caller passes `now`), no secrets kept. Polling sources

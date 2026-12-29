@@ -170,7 +170,36 @@ for (const kind of ["memory", "sqlite"]) {
       );
       expect(calls).toEqual(["record loss", "commit 4"]);
       expect(result.through).toBe(4);
-      expect(await w.client.pull(0)).toEqual({ deliveries: [], dropped: 2, missing: [] });
+      expect(await w.client.pull(0)).toEqual({
+        deliveries: [],
+        dropped: 2,
+        missing: [{ from: 1, through: 4 }],
+      });
+    });
+    it("reports acked deliveries as lost when the durable cursor falls behind (#483)", async () => {
+      const w = await world();
+      for (let i = 0; i < 3; i++) await w.post("event");
+      expect((await w.client.process(0, async () => true)).through).toBe(3);
+      await w.post("after reset");
+      // A reset state dir restarts the coordinator's cursor at 0.
+      expect(await w.client.process(0, async () => true)).toMatchObject({ through: 0, gap: 1 });
+      const events: string[] = [];
+      const result = await w.client.process(
+        0,
+        async (_, seq) => {
+          events.push(`delivery ${seq}`);
+          return true;
+        },
+        {
+          commitLoss: async (loss) => {
+            events.push(`loss ${loss.from}-${loss.through}`);
+            return true;
+          },
+        },
+      );
+      expect(events).toEqual(["loss 1-3", "delivery 4"]);
+      expect(result).toMatchObject({ through: 4, gap: undefined });
+      expect(await w.client.pull(4)).toMatchObject({ deliveries: [], missing: [] });
     });
     it("records a middle loss separately before processing the next retained delivery", async () => {
       const w = await world();
@@ -230,7 +259,10 @@ for (const kind of ["memory", "sqlite"]) {
         deliveries: [],
         head: 1051,
         dropped: 51,
-        missing: [{ from: 1002, through: 1051 }],
+        missing: [
+          { from: 1, through: 1001 },
+          { from: 1002, through: 1051 },
+        ],
       });
     });
   });
@@ -285,7 +317,7 @@ it("SQLite keeps endpoint sequences, deliveries, drops and replay protection acr
     expect(next.pull(endpointId, 0, now())).toEqual({
       head: 2,
       deliveries: [],
-      missing: [],
+      missing: [{ from: 1, through: 2 }],
       dropped: 1,
     });
     next.append(endpointId, p);

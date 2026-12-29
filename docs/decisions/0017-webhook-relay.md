@@ -59,7 +59,7 @@ It promised more than it could keep (P2-R0 H11):
 
 - **Pull:** `GET /v1/endpoints/<id>/deliveries?after=<seq>&waitMs=<ms>`. It is a long-poll, and the answer is `{ deliveries: [{ seq, receivedAt, headers, body }], next, missing, dropped }`, bodies in base64:
   - `next` is the highest sequence number the page accounts for, delivered or missing;
-  - `missing` is a list of `{ from, through }` ranges, inclusive, of relay sequence numbers this endpoint lost to retention between the ack floor and the end of the page. The relay keeps its sequence counter, its ack floor and its retention deletions in one transaction, so every absent number between the floor and the counter is a known eviction, even after a relay restart (P2-05's SQLite store);
+  - `missing` is a list of `{ from, through }` ranges, inclusive, of relay sequence numbers this endpoint lost to retention between the ack floor and the end of the page. The relay keeps its sequence counter, its ack floor and its retention deletions in one transaction, so every absent number between the floor and the counter is a known eviction, even after a relay restart (P2-05's SQLite store). A pull whose `after` is below the ack floor (for example after the coordinator's state dir is reset) also gets `{ after + 1, ack floor }`: deliveries acknowledged earlier, whose rows the ack deleted;
   - `dropped` is the endpoint's total of evicted deliveries, for display only.
 - **Ack:** `POST /v1/endpoints/<id>/ack` with `{ through }`. It deletes everything up to that sequence number.
 - **Every pull and ack is signed** with the endpoint's Ed25519 key, over this text:
