@@ -2,7 +2,7 @@
 
 Thanks for your interest in contributing to Software Factory. The project is under active pre-1.0 development (current version `0.5.0`), and we welcome bug reports, design feedback, documentation improvements, and pull requests.
 
-Join our [Discord community](https://discord.gg/8jQhK2pZE) to ask questions, share ideas, and meet other contributors.
+Join our [Discord community](https://discord.gg/GCHUYwcBwK) to ask questions, share ideas, and meet other contributors.
 
 Please read our [Code of Conduct](CODE_OF_CONDUCT.md) before participating, and report security vulnerabilities privately via [SECURITY.md](SECURITY.md).
 

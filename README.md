@@ -10,7 +10,7 @@
 
 Zero install: the button opens a live demo run in your browser. [Quickstart in 3 steps](#quickstart-3-steps), [install the CLI](#install), or [download for macOS](#install).
 
-[**Download for macOS (.dmg, app v0.2.1)**](https://github.com/agentrail-co/software-factory/releases/download/v0.2.1/Agentrail-Factory-0.2.1-arm64.dmg) · [All releases](https://github.com/agentrail-co/software-factory/releases) · [**Join Discord**](https://discord.gg/8jQhK2pZE) · [**Good first issues**](https://github.com/agentrail-co/software-factory/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22) · [Contributor roadmap](docs/roadmap.md)
+[**Download for macOS (.dmg, app v0.2.1)**](https://github.com/agentrail-co/software-factory/releases/download/v0.2.1/Agentrail-Factory-0.2.1-arm64.dmg) · [All releases](https://github.com/agentrail-co/software-factory/releases) · [**Join Discord**](https://discord.gg/GCHUYwcBwK) · [**Good first issues**](https://github.com/agentrail-co/software-factory/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22) · [Contributor roadmap](docs/roadmap.md)
 
 Built by [AgentRail](https://agentrail.co/?utm_source=github&utm_medium=readme&utm_campaign=software-factory) (macOS app, iOS app, `factory` CLI, web app, and self-hosted server). One open-source codebase runs locally with SQLite, across a team over Tailscale/Headscale, or self-hosted with Postgres RLS.
 
@@ -153,7 +153,7 @@ To browse the local web UI (Approval Inbox, Runs, Gate Evidence, Config Studio),
 | CLI — Windows (PowerShell) | `irm https://get.agentrail.co/install.ps1 \| iex` |
 | CLI — npm (Node 18+, currently `0.2.1`) | `npm i -g agentrail-factory` (or `npx agentrail-factory@0.2.1 up --demo`) |
 | macOS Desktop App (Apple Silicon, macOS 14+, app `v0.2.1`) | [**Agentrail-Factory-0.2.1-arm64.dmg**](https://github.com/agentrail-co/software-factory/releases/download/v0.2.1/Agentrail-Factory-0.2.1-arm64.dmg) ([SHA-256](https://github.com/agentrail-co/software-factory/releases/download/v0.2.1/Agentrail-Factory-0.2.1-arm64.dmg.sha256)) |
-| iOS App (TestFlight) | Ping us in the [**AgentRail Discord**](https://discord.gg/8jQhK2pZE) for a TestFlight invite |
+| iOS App (TestFlight) | Ping us in the [**AgentRail Discord**](https://discord.gg/GCHUYwcBwK) for a TestFlight invite |
 | Release archives | [GitHub Releases](https://github.com/agentrail-co/software-factory/releases) with `SHA256SUMS` ([verify](docs/release.md#verify-downloaded-archives)) |
 
 Run `factory doctor` in your repository to check prerequisites, and `factory completion <bash|zsh|fish>` for shell completions (`0.5.0+`). See [Release & install channels](docs/release.md) for `--version`, enrollment, and service options.
@@ -174,7 +174,7 @@ The desktop app bundles the `factory` engine, the `factoryd` workspace daemon (p
 
 #### iOS (TestFlight)
 
-The native iOS app (`apps/mobile`) brings the Approval Inbox, inline diff comments, runs and insights, Home Screen and Lock Screen widgets, and opt-in Dynamic Island Live Activities to iPhone and iPad (with QR desktop pairing and live terminal streaming in preview). Join the [**AgentRail Discord**](https://discord.gg/8jQhK2pZE) for a **TestFlight invite**.
+The native iOS app (`apps/mobile`) brings the Approval Inbox, inline diff comments, runs and insights, Home Screen and Lock Screen widgets, and opt-in Dynamic Island Live Activities to iPhone and iPad (with QR desktop pairing and live terminal streaming in preview). Join the [**AgentRail Discord**](https://discord.gg/GCHUYwcBwK) for a **TestFlight invite**.
 
 </details>
 
@@ -268,7 +268,7 @@ Coming from Symphony, Attractor, or custom agent loops? Read [Moving from Sympho
 - **Team mode:** coordinator + peer workers over Tailscale/Headscale, team directory, CODEOWNERS & separation-of-duties approvals, Slack/Linear/Sentry/PagerDuty intake, team context records, and read-only replicas. See [Team Quickstart](docs/team-quickstart.md).
 - **Self-hosted:** run `apps/hosted` locally or deploy with the Render Blueprint (note: boots with the simulated executor unless you wire a pool driver). See [Deploy on Render](docs/deploy-render.md).
 - **Mac app:** multi-window desktop workspace + menu-bar presence for a local engine, team coordinator, or hosted server. [Download the signed macOS `.dmg`](https://github.com/agentrail-co/software-factory/releases/download/v0.2.1/Agentrail-Factory-0.2.1-arm64.dmg) or see [apps/mac](apps/mac/README.md).
-- **iOS app:** native approvals, inline diff comments, runs, insights, and widgets — ping us in the [AgentRail Discord](https://discord.gg/8jQhK2pZE) for a TestFlight invite.
+- **iOS app:** native approvals, inline diff comments, runs, insights, and widgets — ping us in the [AgentRail Discord](https://discord.gg/GCHUYwcBwK) for a TestFlight invite.
 
 ---
 

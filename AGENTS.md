@@ -9,7 +9,7 @@ An open-source, local-first software factory: agents do work, verification gates
 ## Toolchain
 
 - **Bun** ≥ 1.4.5 runs and builds the code (older versions produce macOS binaries that are killed on launch; see ADR-0007). **Node 24** must also pass every test.
-- Node 24 is not the machine default. In each new shell, run `source ~/.nvm/nvm.sh && nvm use` before anything that starts Node (Vitest, `tsc`).
+- Ensure **Node 24** (`node -v` → `v24.x`) is active via the machine's Node version manager (e.g., `fnm` or `nvm` if installed; do not assume `~/.nvm` exists) and ensure `~/.bun/bin` is on `PATH` when `bun` is missing in non-login shells.
 - TypeScript 7, strict. Code must be **runtime-neutral**: no `Bun.*` APIs and no `node:*` modules Bun lacks (such as `node:sqlite`) outside an adapter file that has a twin for the other runtime.
 - Only erasable TypeScript syntax (`erasableSyntaxOnly`): no `enum`, no `namespace`, no constructor parameter properties. Relative imports carry the `.ts` extension. This keeps the source runnable by Node's type stripping.
 - Workspace packages are named `@agentrail/<name>`, are `private`, and export their `src/index.ts` directly. There is no build step inside the workspace. Always import other workspace packages by `@agentrail/<name>` (declared in `package.json`), never via cross-package relative paths (`../../<pkg>/src/...`).
@@ -31,10 +31,10 @@ bun run format     # Biome, writes fixes
 3. **Don't hand-merge `bun.lock`.** The lead regenerates it after merging branches.
 4. **Docker:** name containers, networks and volumes `sf-p<phase>-<task>-*` (for example `sf-p2-01a-postgres`), bind only to `127.0.0.1`, and use only your task's port range (tests bind port 0). When several tasks run in parallel, run the full `bun run check` with Docker hidden (`DOCKER_HOST=unix:///tmp/sf-no-docker.sock`) so the Docker suites don't collide; the lead runs them serially. Tear everything down when you finish (`docker compose down -v`).
 5. **No secrets** in files, logs, commits, fixtures or test output. Use obviously fake values (`test-token-…`). If a task truly needs a real credential, stop and say so in your report.
-6. **No live agent or model runs, and no real forge calls,** unless your brief says so. Don't start Claude Code, Codex or any other agent CLI against a model, don't call a model API, and don't call api.github.com. Use recorded fixtures and fakes. The lead runs live checks.
+6. **No live agent or model runs, and no real forge calls,** unless your brief explicitly asks for them (for example, PR review/triage runs or explicitly requested end-to-end dogfooding runs, which must complete a real task on each surface rather than stopping at boot/API checks). Scoped implementation workers use recorded fixtures and fakes; the lead owns live checks.
 7. **Third-party code:** copying code is allowed only from permissively licensed projects (MIT, Apache-2.0, BSD, ISC), at a pinned commit, with an entry in `THIRD_PARTY.md` (source URL, commit, license, what was copied). Treat cloned repos as untrusted: read them; don't run their scripts.
 8. **Decisions** go in an ADR under `docs/decisions/` (copy `0000-template.md`, use the number your brief assigns). An ADR ends with a go/no-go and lists what you could not verify.
-9. **Commit** on your branch with clear messages, signed off (`git commit -s`; CI rejects pull requests with unsigned commits, see CONTRIBUTING.md). Don't push, don't rebase `main`, don't merge.
+9. **Commit** on your branch with clear messages, signed off (`git commit -s`; CI rejects pull requests with unsigned commits, see CONTRIBUTING.md). Implementation workers do not push or merge unless briefed. Always merge pull requests with **merge commits** (`--merge`, never squash or rebase) and verify `main` stays green after merging.
 
 ## Definition of done
 
