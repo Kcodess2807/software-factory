@@ -204,10 +204,13 @@ function detectPython(dir: string, evidence: string[]): Omit<Stack, "devcontaine
   const pyproject = read(join(dir, "pyproject.toml"));
   const setupCfg = read(join(dir, "setup.cfg"));
   const toxIni = read(join(dir, "tox.ini"));
-  const requirements = ["requirements.txt", "requirements-dev.txt", "dev-requirements.txt"]
-    .map((f) => read(join(dir, f)))
-    .join("\n");
   const has = (file: string) => existsSync(join(dir, file));
+  const requirementsFiles = [
+    "requirements.txt",
+    "requirements-dev.txt",
+    "dev-requirements.txt",
+  ].filter(has);
+  const requirements = requirementsFiles.map((f) => read(join(dir, f))).join("\n");
 
   let pm: string;
   if (has("uv.lock") || /^\[tool\.uv[\].]/m.test(pyproject)) pm = "uv";
@@ -233,12 +236,14 @@ function detectPython(dir: string, evidence: string[]): Omit<Stack, "devcontaine
     has("pytest.ini") ||
     has("conftest.py") ||
     /\bpytest\b/.test(everything);
+  const testDir = ["tests", "test"].find((name) => isDir(join(dir, name)));
   if (pytest) {
     commands.test = tool("pytest");
     evidence.push("pytest is configured or listed as a dependency");
-  } else if (isDir(join(dir, "tests")) || isDir(join(dir, "test"))) {
-    commands.test =
-      prefix === undefined ? "python -m unittest discover" : `${prefix}python -m unittest discover`;
+  } else if (testDir) {
+    // From the root, discovery skips a directory that is not a package and finds no tests.
+    const start = has(`${testDir}/__init__.py`) ? "" : ` -s ${testDir}`;
+    commands.test = `${prefix ?? ""}python -m unittest discover${start}`;
     evidence.push("a tests directory and no pytest: unittest discovery");
   }
   if (/^\[tool\.ruff/m.test(pyproject) || has("ruff.toml") || has(".ruff.toml")) {
@@ -262,7 +267,9 @@ function detectPython(dir: string, evidence: string[]): Omit<Stack, "devcontaine
     poetry: "poetry install --no-interaction",
     pdm: "pdm install --frozen-lockfile",
     pipenv: "pipenv install --dev --deploy",
-    pip: has("requirements.txt") ? "pip install -r requirements.txt" : undefined,
+    pip: requirementsFiles.length
+      ? `pip install ${requirementsFiles.map((f) => `-r ${f}`).join(" ")}`
+      : undefined,
   };
   const install = installs[pm];
   if (install) commands.install = install;
