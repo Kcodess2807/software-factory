@@ -181,6 +181,8 @@ function routerDocument(content: string): Document | undefined {
   const doc = parseDocument(content);
   if (doc.errors.length > 0 || !isMap(doc.contents) || doc.get("kind") !== "ModelRouter")
     return undefined;
+  // JSON, which additions in YAML style would break.
+  if (doc.contents.flow) return undefined;
   // An alias or a merge key shares values between places, and an edit here would only see one.
   let shared = false;
   const stop = () => {
@@ -294,11 +296,21 @@ export const addRouterRule = (content: string) =>
       when: "risk.tier == 'medium'",
       target: { model: "openai/gpt-5.1-codex", harness: "codex" },
     });
-    if (isSeq(rules) && items.length > 0) rules.add(rule);
-    else doc.setIn(path, doc.createNode([rule]));
+    if (!isSeq(rules)) return doc.setIn(path, doc.createNode([rule]));
+    if (items.length === 0) rules.flow = false;
+    rules.add(rule);
   });
 
-export const routerPath = (name: string) => `routers/${name.trim() || "custom-router"}.yaml`;
+/**
+ * The file applying a router writes. The server goes by the router's name, not by the path in the
+ * editor: it's the file that already holds that name, or a new one named after it.
+ */
+export function routerTarget(name: string, entries: readonly ConfigTreeEntry[]): string {
+  const holder = entries.findLast(
+    (e) => e.category === "routers" && e.format === "yaml" && e.name === name,
+  );
+  return holder?.path ?? `routers/${name.trim() || "custom-router"}.yaml`;
+}
 
 export function newAgentTemplate(name = "reviewer", router?: string): string {
   return `---

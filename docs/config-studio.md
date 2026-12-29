@@ -27,7 +27,7 @@ Paths are confined to `.factory/`: traversal (`..`), absolute paths, hidden segm
 The editor has three tabs:
 
 - **Code**: a plain text editor for the selected file. **+ Router**, **+ Agent** and **+ Benchmark** start a new file from a template.
-- **Router form**: a form for a `ModelRouter` (name, strategy `rules` or `classifier`, default model and harness, and rules with CEL `when` conditions). It shows the router that's open. A change edits only that field in the file's YAML and keeps the rest, comments included. Fallbacks and the classifier's model, prompt and routes are edited in the Code tab, and so is any router that uses YAML aliases or merge keys.
+- **Router form**: a form for a `ModelRouter` (name, strategy `rules` or `classifier`, default model and harness, and rules with CEL `when` conditions). It shows the router that's open. A change edits only that field in the file's YAML and keeps the rest, comments included. Fallbacks and the classifier's model, prompt and routes are edited in the Code tab, and so is any router in JSON or with YAML aliases or merge keys. Applying goes by the router's name: after a rename it writes the file that already holds the new name, or a new file, and leaves the one you opened. The page says which.
 - **Simulator**: the filter and router simulation described below.
 
 ## Validation

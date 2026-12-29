@@ -31,7 +31,7 @@ import {
   newAgentTemplate,
   newBenchmarkTemplate,
   readRouterForm,
-  routerPath,
+  routerTarget,
   serializeRouterDraft,
   setRouterDefaultHarness,
   setRouterDefaultModel,
@@ -287,8 +287,8 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
 
   const grouped = useMemo(() => groupConfigTree(tree?.entries ?? []), [tree]);
   const routerForm = useMemo(() => readRouterForm(content), [content]);
-  const replacesFile =
-    activePath !== openedPath && tree?.entries.some((entry) => entry.path === activePath);
+  const target = routerForm ? routerTarget(routerForm.name, tree?.entries ?? []) : openedPath;
+  const replaces = tree?.entries.some((entry) => entry.path === target);
 
   async function openFile(path: string) {
     if (!studio) return;
@@ -487,7 +487,7 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
     setOpenedPath("");
     if (kind === "router") {
       const draft = defaultRouterDraft("tiered-coding");
-      setActivePath(routerPath(draft.name));
+      setActivePath(routerTarget(draft.name, tree?.entries ?? []));
       setContent(serializeRouterDraft(draft));
       setDirty(true);
       setTab("router-form");
@@ -513,8 +513,7 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
 
   function renameRouter(name: string) {
     editRouterFile(setRouterName(content, name));
-    // A new router's file is named after it. An existing one stays where it is.
-    if (!openedPath) setActivePath(routerPath(name));
+    setActivePath(routerTarget(name, tree?.entries ?? []));
   }
 
   return (
@@ -635,16 +634,31 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
             </div>
           )}
 
-          {replacesFile && (
+          {target !== openedPath && (replaces || openedPath) && (
             <div className="sf-studio__diag">
-              <code>.factory/{activePath}</code> already exists. Applying replaces it.
+              {replaces ? (
+                <>
+                  <code>.factory/{target}</code> already holds a router with this name. Applying
+                  replaces it.
+                </>
+              ) : (
+                <>
+                  Applying creates <code>.factory/{target}</code>.
+                </>
+              )}
+              {openedPath && (
+                <>
+                  {" "}
+                  <code>.factory/{openedPath}</code> stays as it is.
+                </>
+              )}
             </div>
           )}
 
           {tab === "router-form" && !routerForm && (
             <EmptyState
               title="No router to show here"
-              text="Open a router from the list or add one with + Router. A router with YAML errors, aliases or merge keys can only be edited in the YAML tab."
+              text="Open a router from the list or add one with + Router. A router in JSON, or with YAML errors, aliases or merge keys, can only be edited in the YAML tab."
             />
           )}
 

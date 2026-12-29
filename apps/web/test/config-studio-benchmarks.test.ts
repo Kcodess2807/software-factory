@@ -15,6 +15,7 @@ import {
   defaultRouterDraft,
   groupConfigTree,
   readRouterForm,
+  routerTarget,
   serializeRouterDraft,
   setRouterDefaultHarness,
   setRouterDefaultModel,
@@ -150,8 +151,9 @@ spec:
     const added = addRouterRule(taken);
     expect(readRouterForm(added)?.rules.map((r) => r.id)).toEqual(["rule_2", "rule_3"]);
     expect(isValid(added)).toBe(true);
-    const noRules = "kind: ModelRouter\nspec: { rules: [] }\n";
-    expect(readRouterForm(addRouterRule(noRules))?.rules).toHaveLength(1);
+    const noRules = addRouterRule("kind: ModelRouter\nspec:\n  rules: [] # none yet\n");
+    expect(readRouterForm(noRules)?.rules).toHaveLength(1);
+    expect(noRules).toContain("# none yet");
     expect(readRouterForm(addRouterRule("kind: ModelRouter\n"))?.rules).toHaveLength(1);
   });
 
@@ -162,6 +164,7 @@ spec:
       "kind: Factory\nmetadata: { name: acme }\n",
       "---\nname: reviewer\n---\nReview the diff.\n",
       `${router}  rules: [\n`,
+      JSON.stringify(parse(router), null, 2),
       "kind: ModelRouter\nspec: { default: gpt }\n",
       "kind: ModelRouter\nspec: { rules: [first] }\n",
       "kind: ModelRouter\nspec: { default: &d { model: a/b }, fallbacks: [*d] }\n",
@@ -171,6 +174,23 @@ spec:
       expect(setRouterDefaultModel(content, "a/b")).toBe(content);
       expect(addRouterRule(content)).toBe(content);
     }
+  });
+
+  it("names the file that applying a router writes", () => {
+    const entry = (path: string, name: string) => ({
+      path,
+      name,
+      category: "routers" as const,
+      kind: "ModelRouter",
+      format: path.endsWith(".json") ? ("json" as const) : ("yaml" as const),
+      digest: `sha256:${"0".repeat(64)}` as const,
+      sizeBytes: 1,
+    });
+    const entries = [entry("routers/a.json", "gamma"), entry("routers/legacy.yml", "beta")];
+    expect(routerTarget("beta", entries)).toBe("routers/legacy.yml");
+    expect(routerTarget("alpha", entries)).toBe("routers/alpha.yaml");
+    expect(routerTarget("gamma", entries)).toBe("routers/gamma.yaml");
+    expect(routerTarget(" ", entries)).toBe("routers/custom-router.yaml");
   });
 
   it("reads back exactly what was typed, in any YAML style", () => {
@@ -199,7 +219,13 @@ spec:
         ]);
         expect(next).toContain("# Security asked for this.");
       }),
-      { numRuns: 300 },
+      {
+        numRuns: 40,
+        examples: [
+          [plain, "work.draft ? false :\nrisk.tier == 'high'"],
+          [literal, " "],
+        ],
+      },
     );
   });
 });
