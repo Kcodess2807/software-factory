@@ -39,8 +39,10 @@ export const ZERO_PRICE: ModelPrice = Object.freeze({ inputPerMTok: 0, outputPer
  * What the table cannot see is charged on the safe side or left as a known gap:
  * - Cache writes: Anthropic's usage gives one write count without its TTL (5m or 1h), so every
  *   write is charged the 1h rate, which overcharges 5m writes instead of undercounting 1h ones.
- *   OpenAI's entries carry the 12h write rate for the same reason, though the proxy reads no
- *   OpenAI write count today, so those writes are charged as input. Gemini has no write charge.
+ *   A request reserves its input at that write rate too, since any input token may be written.
+ *   OpenAI's entries leave out their write rate: the proxy reads no OpenAI write count, so those
+ *   writes settle as input, and a write rate would only make every OpenAI request over-reserve.
+ *   Gemini has no write charge.
  * - Long prompts: the rates are the standard-context ones. A request over the vendor's threshold
  *   (Claude Haiku 5.5 over 100k input tokens, OpenAI over 272k, Gemini Pro over 200k) is billed
  *   higher than this table charges it.
@@ -75,14 +77,14 @@ export const DEFAULT_PRICE_TABLE: PriceTable = Object.freeze({
   "anthropic/claude-sonnet-4*": listPrice(3, 15, 0.3, 6),
   "anthropic/claude-haiku-5-5*": listPrice(0.1, 0.5, 0.01, 0.2),
   "anthropic/claude-haiku-4-5*": listPrice(1, 5, 0.1, 2),
-  "openai/gpt-6.2-sol*": listPrice(2, 10, 0.1, 5),
-  "openai/gpt-6.2-astra*": listPrice(8, 40, 0.4, 20),
-  "openai/gpt-6.2-cyber*": listPrice(40, 200, 2, 100),
+  "openai/gpt-6.2-sol*": listPrice(2, 10, 0.1),
+  "openai/gpt-6.2-astra*": listPrice(8, 40, 0.4),
+  "openai/gpt-6.2-cyber*": listPrice(40, 200, 2),
   // `gpt-6.2` itself, the codex harness default: OpenAI lists no such alias, so it is charged
   // Astra's rates, the highest of the general GPT-6.2 models, rather than left without a dollar cap.
-  "openai/gpt-6.2*": listPrice(8, 40, 0.4, 20),
-  "openai/gpt-6.1-terra*": listPrice(1, 5, 0.05, 2.5),
-  "openai/gpt-6-luna*": listPrice(0.1, 0.5, 0.01, 0.25),
+  "openai/gpt-6.2*": listPrice(8, 40, 0.4),
+  "openai/gpt-6.1-terra*": listPrice(1, 5, 0.05),
+  "openai/gpt-6-luna*": listPrice(0.1, 0.5, 0.01),
   // Text, image and video input; audio input costs more. Gemini 3 Pro is no longer listed.
   "gemini/gemini-3.1-pro*": listPrice(2, 12, 0.2),
   "gemini/gemini-3-flash*": listPrice(0.5, 3, 0.05),
@@ -607,7 +609,9 @@ export function estimateReserveUsd(
   estInputTokens: number,
   maxOutputTokens: number,
 ): number {
-  return (estInputTokens * price.inputPerMTok + maxOutputTokens * price.outputPerMTok) / 1_000_000;
+  // Any input token can settle as a cache write, so reserve at the higher of the two rates.
+  const inputRate = Math.max(price.inputPerMTok, price.cacheWritePerMTok ?? 0);
+  return (estInputTokens * inputRate + maxOutputTokens * price.outputPerMTok) / 1_000_000;
 }
 
 /** USD cost for settled (or streaming) token usage, using cache rates when configured. */

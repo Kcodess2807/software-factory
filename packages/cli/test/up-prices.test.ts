@@ -470,6 +470,16 @@ describe("the built-in price table with --prices as overrides", () => {
     });
   });
 
+  it("lets a bare wildcard over a vendor prefix win over the built-in keys it matches", () => {
+    for (const key of ["anth*", "anthropic*"]) {
+      const price = charged({ [key]: MINE });
+      expect(price("anthropic/claude-opus-4-6"), key).toMatchObject(MINE);
+      expect(price("claude-opus-4-6", "anthropic"), key).toMatchObject(MINE);
+      expect(price("openai/gpt-6.2-sol"), key).toMatchObject({ inputPerMTok: 2 });
+    }
+    expect(charged({ "openai*": MINE })("openai/gpt-6.2")).toMatchObject(MINE);
+  });
+
   it("keeps an explicit file entry beside a broader one, in either order", () => {
     for (const file of [
       { "*": STRAY, "openai/gpt-6.2-sol": MINE },

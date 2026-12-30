@@ -403,10 +403,15 @@ function priceKey(key: string): PriceKey {
     : { vendor: body.slice(0, slash), name: body.slice(slash + 1), wildcard };
 }
 
-/** Whether operator key `o` prices every model built-in key `b` prices (`*` prices them all). */
+/**
+ * Whether operator key `o` prices every model built-in key `b` prices (`*` prices them all). A
+ * bare wildcard also matches the qualified id in `priceFor`, so `anth*` covers `anthropic/...`.
+ */
 function coversAll(o: PriceKey, b: PriceKey): boolean {
   if (o.vendor !== undefined && o.vendor !== b.vendor) return false;
-  return o.wildcard ? b.name.startsWith(o.name) : !b.wildcard && o.name === b.name;
+  if (!o.wildcard) return !b.wildcard && o.name === b.name;
+  const qualified = b.vendor === undefined ? b.name : `${b.vendor}/${b.name}`;
+  return b.name.startsWith(o.name) || (o.vendor === undefined && qualified.startsWith(o.name));
 }
 
 /** Loads and validates a `--prices <file>` JSON price table relative to `cwd`. */

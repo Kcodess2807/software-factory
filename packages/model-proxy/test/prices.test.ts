@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createModelProxy,
   DEFAULT_PRICE_TABLE,
+  estimateReserveUsd,
   loadPriceTableFile,
   type PriceTable,
   parsePriceTable,
@@ -499,6 +500,51 @@ describe("built-in default price table", () => {
         cacheWriteTokens: million,
       }),
     ).toBeCloseTo(0.1 + 4, 10);
+  });
+
+  it("reserves input at the cache-write rate, so a write cannot settle past maxUsd", async () => {
+    const sonnet = priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-sonnet-5-5");
+    if (!sonnet) throw new Error("expected built-in prices");
+    // 300k input tokens: $0.60 at the input rate, $1.20 if all are written to the cache.
+    expect(estimateReserveUsd(sonnet, 300_000, 0)).toBeCloseTo(1.2, 10);
+    // OpenAI entries carry no write rate (the proxy reads no OpenAI write count): input rate only.
+    const sol = priceFor(DEFAULT_PRICE_TABLE, "openai/gpt-6.2-sol");
+    if (!sol) throw new Error("expected built-in prices");
+    expect(sol.cacheWritePerMTok).toBeUndefined();
+    expect(estimateReserveUsd(sol, 300_000, 0)).toBeCloseTo(0.6, 10);
+
+    const registry = new RunRegistry({ now: () => 1, prices: DEFAULT_PRICE_TABLE });
+    const handler = createModelProxy({
+      registry,
+      upstreams: { anthropic: UPSTREAM },
+      now: () => 1,
+      fetch: (async () =>
+        Response.json({
+          usage: { input_tokens: 0, output_tokens: 1, cache_creation_input_tokens: 300_000 },
+        })) as unknown as typeof fetch,
+    });
+    const token = await registry.issue({
+      runId: "r-cache-write",
+      providers: ["anthropic"],
+      models: ["*"],
+      budget: { maxTokens: 10_000_000, maxUsd: 1 },
+      expiresAt: 10_000,
+    });
+    // ~300k estimated input tokens (3 bytes per token): $0.60 fits $1, the $1.20 write does not.
+    const body = JSON.stringify({
+      model: "claude-sonnet-5-5",
+      max_tokens: 1,
+      messages: [{ role: "user", content: "x".repeat(900_000) }],
+    });
+    const res = await handler(
+      new Request("https://proxy.test/anthropic/v1/messages", {
+        method: "POST",
+        headers: { "x-api-key": token },
+        body,
+      }),
+    );
+    expect(res.status).toBe(402);
+    expect(registry.summary("r-cache-write")?.usd ?? 0).toBe(0);
   });
 
   it("names no exact model, so it adds no model to the judge catalog", () => {
