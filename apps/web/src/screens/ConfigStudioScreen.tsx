@@ -24,13 +24,20 @@ import type {
 } from "../data/config-rehearse.ts";
 import { useFactory } from "../data/react.tsx";
 import {
+  addRouterRule,
   buildPromoteConfigPatch,
   defaultRouterDraft,
   groupConfigTree,
   newAgentTemplate,
   newBenchmarkTemplate,
-  type RouterFormDraft,
+  readRouterForm,
+  routerTarget,
   serializeRouterDraft,
+  setRouterDefaultHarness,
+  setRouterDefaultModel,
+  setRouterName,
+  setRouterRule,
+  setRouterStrategy,
 } from "../model/config-studio.ts";
 import "../styles/studio-benchmarks.css";
 
@@ -249,12 +256,11 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
   const [tree, setTree] = useState<ConfigTreeWithRevision | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [activePath, setActivePath] = useState<string>("");
+  /** The file the editor's text was read from; empty for a new one. */
+  const [openedPath, setOpenedPath] = useState<string>("");
   const [content, setContent] = useState<string>("");
   const [dirty, setDirty] = useState(false);
   const [tab, setTab] = useState<StudioTab>("code");
-  const [routerDraft, setRouterDraft] = useState<RouterFormDraft>(() =>
-    defaultRouterDraft("coding-tier"),
-  );
   const [validation, setValidation] = useState<ConfigValidateResponse | null>(null);
   const [saveMode, setSaveMode] = useState<ConfigSaveMode>("atomic");
   const [prBranch, setPrBranch] = useState("");
@@ -280,6 +286,9 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
   const [rehError, setRehError] = useState<string | null>(null);
 
   const grouped = useMemo(() => groupConfigTree(tree?.entries ?? []), [tree]);
+  const routerForm = useMemo(() => readRouterForm(content), [content]);
+  const target = routerForm ? routerTarget(routerForm.name, tree?.entries ?? []) : openedPath;
+  const replaces = tree?.entries.some((entry) => entry.path === target);
 
   async function openFile(path: string) {
     if (!studio) return;
@@ -289,6 +298,7 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
       return;
     }
     setActivePath(res.value.path);
+    setOpenedPath(res.value.path);
     setContent(res.value.content);
     setDirty(false);
     setValidation(null);
@@ -333,6 +343,7 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
           const loaded = await studio.readFile(preferred);
           if (!cancelled && loaded.ok) {
             setActivePath(loaded.value.path);
+            setOpenedPath(loaded.value.path);
             setContent(loaded.value.content);
             setDirty(false);
           }
@@ -473,10 +484,10 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
   }
 
   function createNewFile(kind: "router" | "agent" | "benchmark") {
+    setOpenedPath("");
     if (kind === "router") {
       const draft = defaultRouterDraft("tiered-coding");
-      setRouterDraft(draft);
-      setActivePath(`routers/${draft.name}.yaml`);
+      setActivePath(routerTarget(draft.name, tree?.entries ?? []));
       setContent(serializeRouterDraft(draft));
       setDirty(true);
       setTab("router-form");
@@ -495,11 +506,14 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
     setSaveResult(null);
   }
 
-  function syncRouterDraft(next: RouterFormDraft) {
-    setRouterDraft(next);
-    setActivePath(`routers/${next.name.trim() || "custom-router"}.yaml`);
-    setContent(serializeRouterDraft(next));
+  function editRouterFile(next: string) {
+    setContent(next);
     setDirty(true);
+  }
+
+  function renameRouter(name: string) {
+    editRouterFile(setRouterName(content, name));
+    setActivePath(routerTarget(name, tree?.entries ?? []));
   }
 
   return (
@@ -620,7 +634,35 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
             </div>
           )}
 
-          {tab === "router-form" && (
+          {target !== openedPath && (replaces || openedPath) && (
+            <div className="sf-studio__diag">
+              {replaces ? (
+                <>
+                  <code>.factory/{target}</code> already holds a router with this name. Applying
+                  replaces it.
+                </>
+              ) : (
+                <>
+                  Applying creates <code>.factory/{target}</code>.
+                </>
+              )}
+              {openedPath && (
+                <>
+                  {" "}
+                  <code>.factory/{openedPath}</code> stays as it is.
+                </>
+              )}
+            </div>
+          )}
+
+          {tab === "router-form" && !routerForm && (
+            <EmptyState
+              title="No router to show here"
+              text="Open a router from the list or add one with + Router. A router in JSON, or with YAML errors, aliases or merge keys, can only be edited in the YAML tab."
+            />
+          )}
+
+          {tab === "router-form" && routerForm && (
             <div className="sf-studio__form">
               <div className="sf-studio__grid2">
                 <div className="sf-studio__field">
@@ -628,8 +670,8 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
                   <input
                     id="rf-name"
                     className="sf-studio__input sf-mono"
-                    value={routerDraft.name}
-                    onChange={(e) => syncRouterDraft({ ...routerDraft, name: e.target.value })}
+                    value={routerForm.name}
+                    onChange={(e) => renameRouter(e.target.value)}
                   />
                 </div>
                 <div className="sf-studio__field">
@@ -637,12 +679,14 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
                   <select
                     id="rf-strategy"
                     className="sf-studio__select"
-                    value={routerDraft.strategy}
+                    value={routerForm.strategy}
                     onChange={(e) =>
-                      syncRouterDraft({
-                        ...routerDraft,
-                        strategy: e.target.value === "classifier" ? "classifier" : "rules",
-                      })
+                      editRouterFile(
+                        setRouterStrategy(
+                          content,
+                          e.target.value === "classifier" ? "classifier" : "rules",
+                        ),
+                      )
                     }
                   >
                     <option value="rules">Deterministic CEL rules (offline replayable)</option>
@@ -657,10 +701,8 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
                   <input
                     id="rf-default-model"
                     className="sf-studio__input sf-mono"
-                    value={routerDraft.defaultModel}
-                    onChange={(e) =>
-                      syncRouterDraft({ ...routerDraft, defaultModel: e.target.value })
-                    }
+                    value={routerForm.defaultModel}
+                    onChange={(e) => editRouterFile(setRouterDefaultModel(content, e.target.value))}
                   />
                 </div>
                 <div className="sf-studio__field">
@@ -669,9 +711,9 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
                     id="rf-default-harness"
                     className="sf-studio__input sf-mono"
                     placeholder="claude-code, codex, gemini-cli"
-                    value={routerDraft.defaultHarness}
+                    value={routerForm.defaultHarness}
                     onChange={(e) =>
-                      syncRouterDraft({ ...routerDraft, defaultHarness: e.target.value })
+                      editRouterFile(setRouterDefaultHarness(content, e.target.value))
                     }
                   />
                 </div>
@@ -683,68 +725,50 @@ export function ConfigStudioScreen({ promote }: ConfigStudioProps) {
                   <button
                     type="button"
                     className="sf-studio__btn"
-                    onClick={() =>
-                      syncRouterDraft({
-                        ...routerDraft,
-                        rules: [
-                          ...routerDraft.rules,
-                          {
-                            id: `rule_${routerDraft.rules.length + 1}`,
-                            description: "",
-                            when: "risk.tier == 'medium'",
-                            model: "openai/gpt-5.1-codex",
-                            harness: "codex",
-                          },
-                        ],
-                      })
-                    }
+                    onClick={() => editRouterFile(addRouterRule(content))}
                   >
                     + Add rule
                   </button>
                 </div>
-                {routerDraft.rules.map((rule, idx) => (
-                  <div key={rule.id || `rule-${rule.when}`} className="sf-studio__rule-card">
+                {routerForm.rules.map((rule, idx) => (
+                  // biome-ignore lint/suspicious/noArrayIndexKey: rules are positional, and their ids are edited here
+                  <div key={idx} className="sf-studio__rule-card">
                     <div className="sf-studio__grid2">
                       <div className="sf-studio__field">
-                        <label htmlFor={`rule-id-${rule.id}`}>Rule ID</label>
+                        <label htmlFor={`rule-id-${idx}`}>Rule ID</label>
                         <input
-                          id={`rule-id-${rule.id}`}
+                          id={`rule-id-${idx}`}
                           className="sf-studio__input sf-mono"
                           value={rule.id}
-                          onChange={(e) => {
-                            const rules = [...routerDraft.rules];
-                            rules[idx] = { ...rule, id: e.target.value };
-                            syncRouterDraft({ ...routerDraft, rules });
-                          }}
+                          onChange={(e) =>
+                            editRouterFile(setRouterRule(content, idx, "id", e.target.value))
+                          }
                         />
                       </div>
                       <div className="sf-studio__field">
-                        <label htmlFor={`rule-model-${rule.id}`}>Target model</label>
+                        <label htmlFor={`rule-model-${idx}`}>Target model</label>
                         <input
-                          id={`rule-model-${rule.id}`}
+                          id={`rule-model-${idx}`}
                           className="sf-studio__input sf-mono"
                           value={rule.model}
-                          onChange={(e) => {
-                            const rules = [...routerDraft.rules];
-                            rules[idx] = { ...rule, model: e.target.value };
-                            syncRouterDraft({ ...routerDraft, rules });
-                          }}
+                          onChange={(e) =>
+                            editRouterFile(setRouterRule(content, idx, "model", e.target.value))
+                          }
                         />
                       </div>
                     </div>
                     <div className="sf-studio__field">
-                      <label htmlFor={`rule-when-${rule.id}`}>
+                      <label htmlFor={`rule-when-${idx}`}>
                         When (CEL expression over work, risk, change, stage)
                       </label>
-                      <input
-                        id={`rule-when-${rule.id}`}
+                      <textarea
+                        id={`rule-when-${idx}`}
                         className="sf-studio__input sf-mono"
+                        rows={rule.when.split("\n").length}
                         value={rule.when}
-                        onChange={(e) => {
-                          const rules = [...routerDraft.rules];
-                          rules[idx] = { ...rule, when: e.target.value };
-                          syncRouterDraft({ ...routerDraft, rules });
-                        }}
+                        onChange={(e) =>
+                          editRouterFile(setRouterRule(content, idx, "when", e.target.value))
+                        }
                       />
                     </div>
                   </div>
