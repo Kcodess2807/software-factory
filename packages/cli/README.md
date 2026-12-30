@@ -500,7 +500,12 @@ Linear effectors are refused at startup. Git over HTTPS to the instance authenti
 keeps the repository identity startup verified. A state directory keeps the forge and project
 it was started with: reusing it with another forge, project, or GitHub mode is refused.
 
-Not yet covered in this mode: forge issue intake and status publishing, reviews, `--verify`,
+On Bitbucket and Azure DevOps, each gate pass is also published on the pull request's commit as a
+"Factory gates" status that links to the run. It is `passed` or `failed`: a pass that waits for a
+person's decision shows as failed until they clear it. A status that can't be sent is retried for a
+day and never fails the run.
+
+Not yet covered in this mode: forge issue intake, status publishing on GitLab and Forgejo, reviews, `--verify`,
 serving workers, and subgroups in `--repo` (GitLab). Merges and reverts refuse (`merge_policy`,
 `revert_unavailable`) until a merge policy and a revert backend are supplied, and push intake
 sources (Sentry, PagerDuty, Linear) are refused at startup.

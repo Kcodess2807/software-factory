@@ -166,11 +166,11 @@ export async function connectAzureDevOps(input: {
     fetch: input.fetch,
   };
   // Refuses a malformed ID now rather than at the first effect.
-  client(forge);
+  azureDevOpsClient(forge);
   return forge;
 }
 
-const client = (forge: AzureDevOpsForge) =>
+export const azureDevOpsClient = (forge: AzureDevOpsForge) =>
   createAzureDevOpsClient({
     binding: forge.binding,
     scope: forge.scope,
@@ -184,7 +184,7 @@ const client = (forge: AzureDevOpsForge) =>
  * with `merge_policy` and `azure_devops.revert` with `revert_unavailable`.
  */
 export const azureDevOpsEffectors = (forge: AzureDevOpsForge): Effector[] =>
-  createAzureDevOpsEffectors(client(forge), { bot: forge.identity });
+  createAzureDevOpsEffectors(azureDevOpsClient(forge), { bot: forge.identity });
 
 const NO_ID = "00000000-0000-0000-0000-000000000000";
 
@@ -281,7 +281,7 @@ export function azureDevOpsRepoResolver(forge: AzureDevOpsForge) {
         value: {
           cloneUrl: azureDevOpsCloneUrl(forge, slug),
           baseRef,
-          baseSha: await client(forge).readBranch(baseRef, signal),
+          baseSha: await azureDevOpsClient(forge).readBranch(baseRef, signal),
         },
       };
     } catch (error) {

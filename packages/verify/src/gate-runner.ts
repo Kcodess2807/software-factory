@@ -44,13 +44,14 @@ import {
 } from "@agentrail/gates";
 import type { GitHubClient } from "@agentrail/github";
 import type { AgentrailAccess } from "@agentrail/verifier";
-import type {
-  ArtifactPassRequest,
-  BlobStore,
-  GatePassRequest,
-  GatePassResult,
-  GatePassRunner,
-  Result,
+import {
+  type ArtifactPassRequest,
+  type BlobStore,
+  type GatePassRequest,
+  type GatePassResult,
+  type GatePassRunner,
+  isForgeEffect,
+  type Result,
 } from "@agentrail/workflow";
 import { blobEvidenceSink } from "./blobs.ts";
 import { buildEvidenceCard, conclusionOf, evidenceRows } from "./card.ts";
@@ -342,14 +343,14 @@ export interface AgentCheckPublisher {
   /**
    * Publishes the latest completed pass over the run's current change as the "Factory gates"
    * check run on its head commit, once the run has a pull request (`pull`, or the one an
-   * `effect.succeeded` of `github.open_pull_request` recorded). Idempotent: the check run's
+   * `effect.succeeded` of the forge's open effect recorded). Idempotent: the check run's
    * `external_id` is the pass id, so a second call finishes the same check run.
    */
   publish(
     runId: string,
     options: { pull?: PullRequestRef; workItem?: WorkItem },
     signal: AbortSignal,
-  ): Promise<Result<{ checkRunId?: number }>>;
+  ): Promise<Result<{ checkRunId?: number | string }>>;
 }
 
 export type AgentCheckPublisherDeps = {
@@ -410,7 +411,7 @@ export function agentRunFacts(events: readonly FactoryEvent[]) {
       case "effect.succeeded": {
         const r = p.result as { number?: unknown; url?: unknown } | undefined;
         if (
-          p.effect === "github.open_pull_request" &&
+          isForgeEffect(p.effect as string | undefined, "open_change") &&
           typeof r?.number === "number" &&
           typeof r.url === "string"
         )

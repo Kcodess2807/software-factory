@@ -10,7 +10,6 @@ import {
 import { privateState } from "./up-people-state.ts";
 
 const day = 24 * 60 * 60_000;
-const effect = "github.publish_check";
 type Job = {
   passId: string;
   runId: string;
@@ -28,11 +27,14 @@ type Publication = ReturnType<AgentCheckPublisher["publish"]>;
 export function wireChecks(
   options: AgentCheckPublisherDeps & {
     path: string;
+    /** Publishes in place of GitHub's check run, under this effect name (a `--forge`, #103). */
+    forge?: { effect: string; publisher: AgentCheckPublisher } | undefined;
     source: Pick<CoreSource, "append">;
     now: () => number;
     warn: (message: string) => void;
   },
 ) {
+  const effect = options.forge?.effect ?? "github.publish_check";
   const file = privateState<Job[]>(options.path, () => []);
   let pending = file.read();
   const active = new Map<string, Publication>();
@@ -84,12 +86,15 @@ export function wireChecks(
       const events = snapshot ?? (await options.runEvents(job.runId));
       const end = events.findIndex((e) => e.id === job.through);
       if (end < 0) throw Error("The recorded gate pass history is unavailable");
-      const publisher = createAgentCheckPublisher({
-        ...options,
-        runEvents: async () => events.slice(0, end + 1),
-      });
+      const publisher =
+        options.forge?.publisher ??
+        createAgentCheckPublisher({
+          ...options,
+          runEvents: async () => events.slice(0, end + 1),
+        });
       result = await publisher.publish(job.runId, job, signal);
-      if (result.ok && result.value.checkRunId === undefined)
+      // A forge publisher sends nothing for a pass that a newer change has replaced.
+      if (!options.forge && result.ok && result.value.checkRunId === undefined)
         throw Error("The recorded gate pass has no publishable check");
     } catch (error) {
       result = {

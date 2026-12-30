@@ -4,9 +4,11 @@ import { createEffectors, type EffectorsOptions } from "@agentrail/effectors";
 import { createGitHubClient, type GitHubClient } from "@agentrail/github";
 import type { CoreSource } from "@agentrail/server";
 import type { gitChangeSource } from "@agentrail/verify";
-import type { Effector } from "@agentrail/workflow";
+import { type Effector, isForgeEffect } from "@agentrail/workflow";
 import type { AgentsRuntime } from "./up-agents-types.ts";
 import { wireChecks } from "./up-checks.ts";
+import { type Forge, forgeEffectors, forgeStatusClient } from "./up-forge.ts";
+import { createForgeStatusPublisher } from "./up-forge-status.ts";
 import type { BotIdentity } from "./up-github.ts";
 import type { wireIntake } from "./up-intake.ts";
 
@@ -49,6 +51,8 @@ export function wireAgentEffectors(input: {
   stateDir: string;
   rt: AgentsRuntime;
   github: GitHubClient;
+  /** With a forge there is no GitHub connection, so only the forge's effectors are wired (#94). */
+  forge?: Forge | undefined;
   verifyMergeApproval: NonNullable<EffectorsOptions["verifyMergeApproval"]>;
   repoOwner: string;
   bot: BotIdentity;
@@ -58,7 +62,8 @@ export function wireAgentEffectors(input: {
   changes: ReturnType<typeof gitChangeSource>;
   pushWiring: ReturnType<typeof wireIntake> | undefined;
 }) {
-  const { stateDir, rt, github, repoOwner, bot, source, now, warn, changes, pushWiring } = input;
+  const { stateDir, rt, github, forge, repoOwner, bot, source, now, warn, changes, pushWiring } =
+    input;
   // 6. Effectors, built once the web app's URL is known.
   let baseUrl = "http://127.0.0.1";
   let built: Effector[] | undefined;
@@ -70,30 +75,34 @@ export function wireAgentEffectors(input: {
       botLogin: bot.login,
       runBaseUrl: baseUrl,
     }));
-  const checks = wireChecks({
-    path: join(stateDir, "check-publications.json"),
-    source,
-    now,
-    warn,
-    github,
-    runEvents: (runId) => runEvents(source, runId),
-    changes,
-    detailsUrl: (runId) => `${baseUrl}/runs/${encodeURIComponent(runId)}`,
-    isolation: rt.verifier?.isolation === "local" ? "direct" : "container",
-  });
-  const effectors: Effector[] = EFFECTOR_SHAPES.map((shape) => ({
-    ...shape,
+  const detailsUrl = (runId: string) => `${baseUrl}/runs/${encodeURIComponent(runId)}`;
+  const readEvents = (runId: string) => runEvents(source, runId);
+  const client = forge && forgeStatusClient(forge);
+  const checks =
+    forge && !client
+      ? undefined
+      : wireChecks({
+          path: join(stateDir, "check-publications.json"),
+          source,
+          now,
+          warn,
+          github,
+          runEvents: readEvents,
+          changes,
+          detailsUrl,
+          isolation: rt.verifier?.isolation === "local" ? "direct" : "container",
+          forge: forge &&
+            client && {
+              effect: `${forge.kind.replace("-", "_")}.publish_status`,
+              publisher: createForgeStatusPublisher({ client, runEvents: readEvents, detailsUrl }),
+            },
+        });
+  const publishing = (effector: Effector): Effector => ({
+    ...effector,
     async apply(request, signal) {
-      const effector = real().find((e) => e.name === shape.name);
-      if (!effector)
-        return {
-          ok: false,
-          error: { code: "unknown_effector", message: shape.name },
-          retryable: false,
-        };
       const result = await effector.apply(request, signal);
-      // The 1a check run attaches to the PR once it exists.
-      if (shape.name === "github.open_pull_request" && result.ok) {
+      // The gates' check run or status attaches to the PR once it exists.
+      if (checks && isForgeEffect(effector.name, "open_change") && result.ok) {
         const r = result.result as { number?: unknown; url?: unknown };
         // The PR is open whatever happens to the check run: never let it fail the effect.
         if (typeof r.number === "number" && typeof r.url === "string") {
@@ -112,8 +121,24 @@ export function wireAgentEffectors(input: {
       }
       return result;
     },
-  }));
-  effectors.push(...(pushWiring?.effectors ?? []));
+  });
+  const gitHubEffectors = EFFECTOR_SHAPES.map(
+    (shape): Effector => ({
+      ...shape,
+      async apply(request, signal) {
+        const effector = real().find((e) => e.name === shape.name);
+        if (!effector)
+          return {
+            ok: false,
+            error: { code: "unknown_effector", message: shape.name },
+            retryable: false,
+          };
+        return effector.apply(request, signal);
+      },
+    }),
+  );
+  const effectors = (forge ? forgeEffectors(forge) : gitHubEffectors).map(publishing);
+  if (!forge) effectors.push(...(pushWiring?.effectors ?? []));
 
   return {
     effectors,

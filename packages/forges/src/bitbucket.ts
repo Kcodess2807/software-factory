@@ -285,6 +285,8 @@ export function createBitbucketClient(options: ForgeConnection & { workspaceId: 
         name: [...status.name].slice(0, 255).join(""),
         url: status.url,
         description: [...(status.description ?? "")].slice(0, 255).join(""),
+        // Bitbucket ties a status to a pull request by its source branch.
+        ...(status.ref && { refname: status.ref.replace(/^refs\/heads\//, "") }),
       },
     });
     if (item.key !== key || item.state !== state)

@@ -164,11 +164,11 @@ export async function connectBitbucket(input: {
     fetch: input.fetch,
   };
   // Refuses a malformed repository or workspace UUID now rather than at the first effect.
-  client(forge);
+  bitbucketClient(forge);
   return forge;
 }
 
-const client = (forge: BitbucketForge) =>
+export const bitbucketClient = (forge: BitbucketForge) =>
   createBitbucketClient({
     binding: forge.binding,
     workspaceId: forge.workspaceId,
@@ -182,7 +182,7 @@ const client = (forge: BitbucketForge) =>
  * `bitbucket.revert` with `revert_unavailable` rather than act unchecked.
  */
 export const bitbucketEffectors = (forge: BitbucketForge): Effector[] =>
-  createBitbucketEffectors(client(forge), { bot: forge.identity });
+  createBitbucketEffectors(bitbucketClient(forge), { bot: forge.identity });
 
 const NO_ID = "{00000000-0000-0000-0000-000000000000}";
 
@@ -269,7 +269,7 @@ export function bitbucketRepoResolver(forge: BitbucketForge) {
         value: {
           cloneUrl: `${forge.origin}/${forge.binding.repo}.git`,
           baseRef: branch,
-          baseSha: await client(forge).readBranch(branch, signal),
+          baseSha: await bitbucketClient(forge).readBranch(branch, signal),
         },
       };
     } catch (error) {

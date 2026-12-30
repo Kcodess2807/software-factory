@@ -15,6 +15,7 @@ import {
   createGitLabClient,
   type ForgeBinding,
   type ForgeIdentity,
+  type ForgeStatusPublisher,
   gitLabIdentity,
 } from "@agentrail/forges";
 import type { GitAuth } from "@agentrail/verify";
@@ -24,6 +25,7 @@ import {
   AZURE_DEVOPS_TOKEN_ENV,
   AZURE_DEVOPS_URL,
   type AzureDevOpsForge,
+  azureDevOpsClient,
   azureDevOpsCloneUrl,
   azureDevOpsEffectors,
   azureDevOpsGitAuth,
@@ -35,6 +37,7 @@ import {
   BITBUCKET_TOKEN_ENV,
   BITBUCKET_URL,
   type BitbucketForge,
+  bitbucketClient,
   bitbucketEffectors,
   bitbucketGitAuth,
   bitbucketRepoResolver,
@@ -418,6 +421,17 @@ export const forgeEffectors = (forge: Forge): Effector[] =>
       : forge.kind === "bitbucket"
         ? bitbucketEffectors(forge)
         : azureDevOpsEffectors(forge);
+
+/**
+ * Writes gate results as commit statuses (#103). GitLab and Forgejo publish none yet: GitLab's
+ * statuses also need a pipeline ID.
+ */
+export const forgeStatusClient = (forge: Forge): ForgeStatusPublisher | undefined =>
+  forge.kind === "bitbucket"
+    ? bitbucketClient(forge)
+    : forge.kind === "azure-devops"
+      ? azureDevOpsClient(forge)
+      : undefined;
 
 export const forgeGitAuth = (forge: Forge): GitAuth =>
   forge.kind === "gitlab"
