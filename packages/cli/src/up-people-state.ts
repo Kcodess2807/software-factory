@@ -35,6 +35,9 @@ export function privateState<T>(path: string, initial: () => T) {
         const parent = openSync(dirname(path), "r");
         try {
           fsyncSync(parent);
+        } catch (error) {
+          // Windows can't sync a directory. The file itself was synced and is already in place.
+          if (process.platform !== "win32") throw error;
         } finally {
           closeSync(parent);
         }
