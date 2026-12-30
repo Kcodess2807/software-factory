@@ -165,9 +165,10 @@ export function scopeFromText(text: string): DeclaredScope | null {
 
 /** True when the work item's text comes from the pull/merge request itself (author-controlled). */
 export function isPullRequestSourceType(sourceType: string | undefined): boolean {
+  if (sourceType === undefined) return false;
   return (
-    sourceType !== undefined &&
-    /(?:^|[._-])(pull_request|merge_request)(?:$|[._-])/i.test(sourceType)
+    /(?:^|[._-])(pull_request|merge_request)(?:$|[._-])/i.test(sourceType) &&
+    !/(?:^|[._-])(comment|review)(?:$|[._-])/i.test(sourceType)
   );
 }
 

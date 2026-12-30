@@ -533,6 +533,10 @@ describe("builtin.changed_files_match_intent", () => {
       "",
       "github.issue",
       "github.issue_comment",
+      "github.pull_request_review",
+      "github.pull_request_review_comment",
+      "gitlab.merge_request_comment",
+      "bitbucket.pull_request_comment",
       "jira.issue",
       "linear.issue_assigned",
     ]) {

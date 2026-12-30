@@ -452,13 +452,14 @@ export function createPushIntake(options: PushIntakeOptions) {
         params: {},
       },
     };
-    const evaluate = (expression: string) => {
-      const result = options.cel?.(expression, bindings);
+    const evaluate = (expression: string, expect: "bool" | "any") => {
+      const result = options.cel?.(expression, bindings, expect);
       if (!result?.ok) throw Error("Intake CEL evaluation failed");
       return result.value;
     };
     try {
-      if (source.when !== undefined && evaluate(source.when) !== true) return ignore("when_false");
+      if (source.when !== undefined && evaluate(source.when, "bool") !== true)
+        return ignore("when_false");
     } catch {
       return reject("when_error");
     }
@@ -476,7 +477,7 @@ export function createPushIntake(options: PushIntakeOptions) {
     let dedupeKey = deliveryId;
     try {
       if (source.dedupeKey !== undefined)
-        dedupeKey = `${id}:_template:${renderDedupeKey(source.dedupeKey, evaluate)}`;
+        dedupeKey = `${id}:_template:${renderDedupeKey(source.dedupeKey, (expression) => evaluate(expression, "any"))}`;
     } catch {
       return reject("dedupe_key_error");
     }

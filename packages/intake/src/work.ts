@@ -68,6 +68,7 @@ const maxFailures = 3;
 export type CelEvaluator = (
   expression: string,
   bindings: Record<string, unknown>,
+  expect?: "bool" | "any",
 ) => { ok: true; value: unknown } | { ok: false; error: string };
 
 export type RejectionNotice = {
@@ -247,17 +248,21 @@ export function workIntake(deps: WorkIntakeDeps) {
     if (!result.ok) throw Error(`submitWorkItem: ${result.error.message}`);
     return result.value;
   }
-  function cel(expression: string, bindings: Record<string, unknown>): unknown {
+  function cel(
+    expression: string,
+    bindings: Record<string, unknown>,
+    expect: "bool" | "any",
+  ): unknown {
     if (!options.cel) throw Error("no CEL evaluator");
-    const result = options.cel(expression, bindings);
+    const result = options.cel(expression, bindings, expect);
     if (!result.ok) throw Error(`CEL ${JSON.stringify(expression)}: ${result.error}`);
     return result.value;
   }
   function render(template: string, bindings: Record<string, unknown>): string {
-    return renderDedupeKey(template, (expression) => cel(expression, bindings));
+    return renderDedupeKey(template, (expression) => cel(expression, bindings, "any"));
   }
   function passes(source: { when?: string }, bindings: Record<string, unknown>): boolean {
-    return source.when === undefined || cel(source.when, bindings) === true;
+    return source.when === undefined || cel(source.when, bindings, "bool") === true;
   }
   /**
    * Counts a failed attempt. `undefined` when it was not the item's fault (shutdown, a rate
