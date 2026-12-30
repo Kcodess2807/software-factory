@@ -436,6 +436,41 @@ describe("adding and updating an MCP server", () => {
       ]);
     });
 
+    it("changes one server's tools when another's are an alias of them", async () => {
+      // With the anchor name used once, and used again by the server that is edited.
+      for (const name of ["other", "tools"]) {
+        const { dir, save } = commented();
+        const path = join(dir, ".factory", "profiles", "triager.yaml");
+        const mcp = `  mcp:
+    - server: wiki
+      tools: &${name} [search_pages]
+    - server: tracker
+      tools: &tools [get_issue]
+    - server: chat
+      tools: *tools
+`;
+        for (const tools of [["list_issues"], []]) {
+          writeFileSync(path, profile("triager", mcp));
+          expect((await save("tracker", { allow: { triager: tools } })).status).toBe(200);
+          expect(parseYaml(read(dir, "profiles/triager.yaml")).spec.mcp).toEqual([
+            { server: "wiki", tools: ["search_pages"] },
+            ...(tools.length ? [{ server: "tracker", tools }] : []),
+            { server: "chat", tools: ["get_issue"] },
+          ]);
+        }
+      }
+    });
+
+    it("refuses an edit that would point another server's alias at an earlier anchor", async () => {
+      const { dir, save } = commented();
+      const text = COMMENTED.replace("name: acme", "name: &client acme")
+        .replace("client_id: https:", "client_id: &client https:")
+        .replace("client_id: wiki-client", "client_id: *client");
+      writeFileSync(join(dir, ".factory", "factory.yaml"), text);
+      expect((await save("tracker", { clientId: "another-client" })).status).toBe(422);
+      expect(read(dir, "factory.yaml")).toBe(text);
+    });
+
     it("removes a value the server inherits through a YAML 1.1 merge key", async () => {
       // Once inherited only, and once under a line of its own that says the same.
       for (const own of ["", "          revocation_cascades: false\n"]) {

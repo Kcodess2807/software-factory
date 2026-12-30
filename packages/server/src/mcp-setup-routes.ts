@@ -552,54 +552,88 @@ function serverEntry(put: McpServerPut): Record<string, unknown> {
 }
 
 /** What leaving a field out of a server's entry means (factory.schema.json). */
-const SERVER_DEFAULTS: Record<string, unknown> = { grant: "team", revocation_cascades: true };
+const SERVER_DEFAULTS = { grant: "team", revocation_cascades: true };
 
-/** The file after `edit`, which says whether it changed anything. If it didn't, the same text. */
-function editDocument(text: string, edit: (doc: Document) => boolean): string {
-  const doc = parseDocument(text);
-  if (doc.errors.length) throw new Error(doc.errors[0]?.message ?? "invalid YAML");
-  return edit(doc) ? doc.toString({ lineWidth: 0 }) : text;
+/** `data` with `value` at `path`; undefined removes it. */
+function withValue(data: unknown, path: readonly string[], value: unknown): unknown {
+  const [key, ...rest] = path;
+  if (key === undefined) return value;
+  const { [key]: old, ...others } = isRecord(data) ? data : {};
+  const next = withValue(old, rest, value);
+  return next === undefined ? others : { ...others, [key]: next };
 }
 
 /**
- * Changes one field of `map`. A list keeps the items that stay and a scalar keeps its place, so
- * their comments survive. An anchored value is replaced instead, since aliases may share it: the
- * document then refuses to print if one does.
+ * The file with the value at `path` changed to `change(value)`, or the same text if that is what
+ * it says already. `edit` makes the change to the parsed document and keeps the lines that stay.
+ * Its result counts only if the printed file holds exactly the wanted data: an alias, a repeated
+ * anchor or a merge key can make one edit change another value, or none. Then the value is
+ * written out whole, and if that changes anything else too, this throws.
  */
-function setField(doc: Document, map: YAMLMap, key: string, value: unknown) {
-  const node = map.get(key, true);
-  if (isSeq(node) && !node.anchor && Array.isArray(value)) {
-    const before = node.toJS(doc) as unknown[];
-    node.items = value.map((v) => node.items[before.indexOf(v)] ?? doc.createNode(v));
-  } else if (isScalar(node) && !node.anchor && !Array.isArray(value)) node.value = value;
-  else map.set(key, doc.createNode(value));
+function editDocument(
+  text: string,
+  path: readonly string[],
+  change: (before: unknown) => unknown,
+  edit: (doc: Document, node: unknown, after: unknown) => void,
+): string {
+  const { errors } = parseDocument(text);
+  if (errors.length) throw new Error(errors[0]?.message ?? "invalid YAML");
+  const data: unknown = parseYaml(text);
+  const before = path.reduce<unknown>((v, key) => (isRecord(v) ? v[key] : undefined), data);
+  const after = change(before);
+  if (isDeepStrictEqual(after, before)) return text;
+
+  const wanted = withValue(data, path, after);
+  const replace = (doc: Document) => {
+    if (after === undefined) doc.deleteIn(path);
+    else doc.setIn(path, doc.createNode(after, { aliasDuplicateObjects: false }));
+  };
+  let problem = "";
+  for (const apply of [(doc: Document) => edit(doc, doc.getIn(path, true), after), replace]) {
+    const doc = parseDocument(text);
+    try {
+      apply(doc);
+      const next = doc.toString({ lineWidth: 0 });
+      if (isDeepStrictEqual(parseYaml(next), wanted)) return next;
+      problem = `an alias elsewhere in the file shares part of ${path.join(".")}`;
+    } catch (e) {
+      problem = e instanceof Error ? e.message : String(e);
+    }
+  }
+  throw new Error(problem);
 }
 
-/** Adds the server to factory.yaml, or changes the fields of its entry that differ. */
-function setServer(doc: Document, server: string, put: McpServerPut): boolean {
-  const path = ["spec", "integrations", "mcp", "servers", server];
-  const entry = serverEntry(put);
-  const node = doc.getIn(path, true);
-  const before = (isMap(node) ? node.toJS(doc) : {}) as Record<string, unknown>;
-  const fields = Object.keys(before);
-  const changed = [...new Set([...fields, ...Object.keys(entry)])].filter(
-    (key) => !isDeepStrictEqual(before[key], entry[key] ?? SERVER_DEFAULTS[key]),
-  );
-  // Written out whole when it is new, or when its lines aren't its fields one to one: a merge key
-  // (`<<`, YAML 1.1) or an alias as a key gives it fields that can't be edited in place.
-  const plain =
-    isMap(node) &&
-    !node.anchor &&
-    node.items.length === fields.length &&
-    fields.every((key) => node.has(key));
-  if (!plain) {
-    if (changed.length) doc.setIn(path, doc.createNode(entry));
-    return changed.length > 0;
+/** Makes `map` hold `fields`. A list keeps the items that stay, with their comments. */
+function setFields(doc: Document, map: YAMLMap, fields: Record<string, unknown>) {
+  const before = map.toJS(doc) as Record<string, unknown>;
+  for (const key of new Set([...Object.keys(before), ...Object.keys(fields)])) {
+    const value = fields[key];
+    if (isDeepStrictEqual(before[key], value)) continue;
+    const node = map.get(key, true);
+    if (value === undefined) map.delete(key);
+    else if (isSeq(node) && Array.isArray(value)) {
+      const items = node.toJS(doc) as unknown[];
+      node.items = value.map((v) => node.items[items.indexOf(v)] ?? doc.createNode(v));
+    } else if (isScalar(node) && !Array.isArray(value)) node.value = value;
+    else map.set(key, doc.createNode(value));
   }
-  for (const key of changed)
-    if (entry[key] === undefined) node.delete(key);
-    else setField(doc, node, key, entry[key]);
-  return changed.length > 0;
+}
+
+/** factory.yaml with the server as the put says. A line that states a default stays. */
+function editServer(text: string, server: string, put: McpServerPut): string {
+  return editDocument(
+    text,
+    ["spec", "integrations", "mcp", "servers", server],
+    (before) => {
+      const stated = Object.entries(SERVER_DEFAULTS).filter(
+        ([key, value]) => isRecord(before) && before[key] === value,
+      );
+      return { ...Object.fromEntries(stated), ...serverEntry(put) };
+    },
+    (doc, node, after) => {
+      if (isMap(node)) setFields(doc, node, after as Record<string, unknown>);
+    },
+  );
 }
 
 /** The comment lines below the last item of a block list or mapping, innermost first. */
@@ -610,43 +644,45 @@ function trailingComments(node: unknown): string[] {
   return node.comment ? [...inner, node.comment] : inner;
 }
 
-/** Sets which of the server's tools a task profile allows. None removes its grant. */
-function setGrant(doc: Document, server: string, tools: string[]): boolean {
-  const path = ["spec", "mcp"];
-  const node = doc.getIn(path, true);
-  const list: unknown = isNode(node) ? node.toJS(doc) : undefined;
-  const before = (Array.isArray(list) ? list : []) as { server: string; tools: string[] }[];
-  const isOwn = (g: { server: string } | undefined) => g?.server === server;
+/** A task profile that allows exactly `tools` on the server. With none, it has no grant for it. */
+function editGrant(text: string, server: string, tools: string[]): string {
   const grant = { server, tools };
-  if (isDeepStrictEqual(before.filter(isOwn), tools.length ? [grant] : [])) return false;
-
-  const others = before.filter((g) => !isOwn(g));
-  if (!tools.length && !others.length) return doc.deleteIn(path);
-  if (!isSeq(node) || node.anchor) {
-    doc.setIn(path, doc.createNode(tools.length ? [...others, grant] : others));
-    return true;
-  }
-  const at = before.findIndex(isOwn);
-  const item = node.items[at];
-  if (tools.length)
-    if (isMap(item) && !item.anchor) setField(doc, item, "tools", tools);
-    else node.items[at < 0 ? node.items.length : at] = doc.createNode(grant);
-  // The parser gives a removed grant the comment lines above the next one if its own list ends
-  // with a comment, so those lines move on to what follows.
-  let loose: string[] = [];
-  node.items = node.items.filter((entry, i) => {
-    if (isOwn(before[i]) && (!tools.length || i !== at)) {
-      loose.push(...trailingComments(entry));
-      return false;
-    }
-    if (loose.length && isNode(entry)) {
-      entry.commentBefore = [...loose, entry.commentBefore].filter(Boolean).join("\n");
-      loose = [];
-    }
-    return true;
-  });
-  if (loose.length) node.comment = [...loose, node.comment].filter(Boolean).join("\n");
-  return true;
+  const isOwn = (g: unknown) => isRecord(g) && g.server === server;
+  /** Whether the grant at `i` goes: all of the server's do, except the first if it has tools. */
+  const goes = (list: unknown[], i: number) =>
+    isOwn(list[i]) && (!tools.length || i !== list.findIndex(isOwn));
+  return editDocument(
+    text,
+    ["spec", "mcp"],
+    (before) => {
+      const list: unknown[] = Array.isArray(before) ? before : [];
+      const kept = list.filter((_, i) => !goes(list, i)).map((g) => (isOwn(g) ? grant : g));
+      if (tools.length && !list.some(isOwn)) kept.push(grant);
+      return kept.length ? kept : undefined;
+    },
+    (doc, node) => {
+      if (!isSeq(node)) return;
+      const list = node.toJS(doc) as unknown[];
+      const own = node.items[list.findIndex(isOwn)];
+      if (tools.length && isMap(own)) setFields(doc, own, grant);
+      else if (tools.length) node.add(doc.createNode(grant));
+      // The parser gives a removed grant the comment lines above the next one if its own list ends
+      // with a comment, so those lines move on to what follows.
+      let loose: string[] = [];
+      node.items = node.items.filter((item, i) => {
+        if (goes(list, i)) {
+          loose.push(...trailingComments(item));
+          return false;
+        }
+        if (loose.length && isNode(item)) {
+          item.commentBefore = [...loose, item.commentBefore].filter(Boolean).join("\n");
+          loose = [];
+        }
+        return true;
+      });
+      if (loose.length) node.comment = [...loose, node.comment].filter(Boolean).join("\n");
+    },
+  );
 }
 
 /** The edited documents for a put, as Config Studio files. */
@@ -660,7 +696,7 @@ export function planServerPut(
   const files = [
     {
       path: snapshot.factoryPath,
-      content: editDocument(snapshot.factoryText, (doc) => setServer(doc, server, put)),
+      content: editServer(snapshot.factoryText, server, put),
     },
   ];
   for (const [profile, tools] of Object.entries(put.allow ?? {})) {
@@ -668,7 +704,7 @@ export function planServerPut(
     if (!found) continue;
     files.push({
       path: found.path,
-      content: editDocument(found.text, (doc) => setGrant(doc, server, tools)),
+      content: editGrant(found.text, server, tools),
     });
   }
   return files;
