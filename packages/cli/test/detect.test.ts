@@ -153,10 +153,42 @@ describe("detectStack", () => {
     const stack = detect(PIP_REPO);
     expect(stack.packageManager).toBe("pip");
     expect(stack.commands).toEqual({
-      test: "python -m unittest discover",
+      test: "python -m unittest discover -s tests",
       install: "pip install -r requirements.txt",
     });
     expect(stack.failToPass).toBe(false);
+  });
+
+  it("starts unittest discovery in a tests directory that is not a package", () => {
+    const test = (files: Files) => detect({ "requirements.txt": "", ...files }).commands.test;
+    // Discovery from the root skips a directory without __init__.py, so it would find no tests.
+    expect(test({ "tests/test_a.py": "" })).toBe("python -m unittest discover -s tests");
+    expect(test({ "test/test_a.py": "" })).toBe("python -m unittest discover -s test");
+    expect(test({ "tests/test_a.py": "", "uv.lock": "" })).toBe(
+      "uv run python -m unittest discover -s tests",
+    );
+    expect(test({ "tests/__init__.py": "", "tests/test_a.py": "" })).toBe(
+      "python -m unittest discover",
+    );
+    expect(test({ "test/__init__.py": "", "test/test_a.py": "" })).toBe(
+      "python -m unittest discover",
+    );
+  });
+
+  it("installs every requirements file it reads, so the pytest it found is there", () => {
+    const commands = (...files: string[]) =>
+      detect({ "setup.py": "", ...Object.fromEntries(files.map((f) => [f, "pytest\n"])) }).commands;
+    expect(commands("requirements.txt", "requirements-dev.txt")).toEqual({
+      test: "python -m pytest",
+      install: "pip install -r requirements.txt -r requirements-dev.txt",
+    });
+    expect(commands("requirements.txt", "dev-requirements.txt").install).toBe(
+      "pip install -r requirements.txt -r dev-requirements.txt",
+    );
+    expect(commands("requirements-dev.txt", "dev-requirements.txt").install).toBe(
+      "pip install -r requirements-dev.txt -r dev-requirements.txt",
+    );
+    expect(commands().install).toBeUndefined();
   });
 
   it("never suggests installing the project itself for plain pip with only pyproject.toml", () => {
