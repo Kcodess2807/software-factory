@@ -55,6 +55,76 @@ ${source}
     ).toEqual([expect.stringMatching(/^cel-error: .*undeclared reference to 'pr'/)]);
   });
 
+  it("sees pull_request, work, and event on github.pull_request_opened and github.pull_request_synchronized sources", () => {
+    for (const type of ["github.pull_request_opened", "github.pull_request_synchronized"]) {
+      expect(
+        problems(`      - id: pr_intake
+        type: ${type}
+        filter: { repos: [acme/app] }
+        when: "!pull_request.is_fork && !pull_request.draft && pull_request.number > 0 && pull_request.title != '' && pull_request.url != '' && 'review' in pull_request.labels && pull_request.author != '' && pull_request.base_ref == 'main' && pull_request.base_sha != '' && pull_request.head_ref != '' && pull_request.head_sha != '' && work.repo == 'acme/app' && event.type == '${type}'"
+        admission:
+          dedupe_key: "{{ work.repo }}#{{ pull_request.number }}@{{ pull_request.head_sha }}"`),
+      ).toEqual([]);
+    }
+  });
+
+  it("rejects unknown fields, pr, and misplaced pull_request bindings on PR work intake sources", () => {
+    expect(
+      problems(`      - type: github.pull_request_opened
+        filter: { repos: [acme/app] }
+        when: "pull_request.unknown == 'x'"`),
+    ).toEqual([expect.stringMatching(/^cel-error: .*undefined field 'unknown'/)]);
+    expect(
+      problems(`      - type: github.pull_request_opened
+        filter: { repos: [acme/app] }
+        when: "!pr.isFork"`),
+    ).toEqual([expect.stringMatching(/^cel-error: .*undeclared reference to 'pr'/)]);
+    expect(
+      problems(`      - type: github.issue_labeled
+        filter: { label: factory }
+        when: "!pull_request.is_fork"`),
+    ).toEqual([expect.stringMatching(/^cel-error: .*undeclared reference to 'pull_request'/)]);
+    expect(
+      problems(`      - type: github.pull_request
+        when: "!pull_request.is_fork"`),
+    ).toEqual([expect.stringMatching(/^cel-error: .*undeclared reference to 'pull_request'/)]);
+  });
+
+  it("validates pull_request bindings on a WorkflowTemplate PR work intake source", () => {
+    const repo = tempRepo({
+      ".factory/factory.yaml": `apiVersion: factory/v1beta1
+kind: Factory
+metadata: { name: demo }
+spec:
+  pools:
+    laptop: { providers: [{ type: docker, isolation: container }] }
+  routing:
+    - { default: laptop }
+`,
+      ".factory/workflows/pr.yaml": `apiVersion: factory/v1beta1
+kind: WorkflowTemplate
+metadata: { name: demo.pr, version: 1 }
+spec:
+  intake:
+    sources:
+      - type: github.pull_request_opened
+        when: "!pull_request.is_fork && pull_request.base_ref == 'main' && work.repo == 'acme/app'"
+        admission:
+          dedupe_key: "{{ work.repo }}#{{ pull_request.number }}@{{ pull_request.head_sha }}"
+      - type: github.pull_request_synchronized
+        when: "!pull_request.draft && pull_request.head_sha != '' && event.type == 'github.pull_request_synchronized'"
+  stages:
+    - { id: plan, kind: agent, prompt: "plan" }
+`,
+    });
+    repos.push(repo);
+    const out = run(["validate", ".factory/workflows/pr.yaml", "--json"], { cwd: repo.dir });
+    const celProblems = (JSON.parse(out.stdout) as ValidationReport).problems
+      .filter((p) => p.code.startsWith("cel-"))
+      .map((p) => `${p.code}: ${p.message}`);
+    expect(celProblems).toEqual([]);
+  });
+
   it("sees the runtime Jira event and work fields on a jira.issue source", () => {
     expect(
       problems(`      - id: jira_issues

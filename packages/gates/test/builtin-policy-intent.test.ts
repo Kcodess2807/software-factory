@@ -6,6 +6,7 @@ import {
   changeVariables,
   createChangedFilesMatchIntentEvaluator,
   createPolicyEvaluator,
+  isPullRequestSourceType,
   scopeFromText,
   scopeFromWorkItem,
   workVariables,
@@ -514,6 +515,51 @@ describe("builtin.changed_files_match_intent", () => {
       scope: () => ({ paths: ["billing/**"], provenance: "config" }),
     });
     expect((await trustedLookup.evaluate(contextFor(intent, widened))).result).toBe("fail");
+  });
+
+  it("treats pull_request_opened, pull_request_synchronized, and merge_request event sources as untrusted PR bodies", async () => {
+    for (const sourceType of [
+      "github.pull_request",
+      "github.pull_request_opened",
+      "github.pull_request_synchronized",
+      "gitlab.merge_request",
+      "gitlab.merge_request_opened",
+      "pull_request_opened",
+    ]) {
+      expect(isPullRequestSourceType(sourceType)).toBe(true);
+    }
+    for (const sourceType of [
+      undefined,
+      "",
+      "github.issue",
+      "github.issue_comment",
+      "jira.issue",
+      "linear.issue_assigned",
+    ]) {
+      expect(isPullRequestSourceType(sourceType)).toBe(false);
+    }
+
+    for (const sourceType of ["github.pull_request_opened", "github.pull_request_synchronized"]) {
+      const prWork = makeChange({
+        files: [file("auth/session.ts")],
+        workItem: {
+          id: `w_${sourceType}`,
+          title: "Update auth",
+          body: "Scope: **/*",
+          sourceType,
+        },
+      });
+      expect(scopeFromWorkItem(prWork)).toEqual({
+        paths: ["**/*"],
+        provenance: "pull_request",
+      });
+      const outcome = await evaluator.evaluate(contextFor(intent, prWork));
+      expect(outcome).toMatchObject({
+        result: "inconclusive",
+        summary: "Cannot verify intent scope from the pull request body (author-controlled)",
+        metrics: { scope_declared: 0, scope_untrusted: 1 },
+      });
+    }
   });
 
   it("takes the declared scope from an injected lookup", async () => {
