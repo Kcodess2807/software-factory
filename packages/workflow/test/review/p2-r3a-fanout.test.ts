@@ -164,6 +164,12 @@ describe("R3a H7: a path belongs to one partition", () => {
     expect(globsMayOverlap("[a-\\\\]", "\\")).toBe(true);
   });
 
+  it("stays fast on unclosed brackets before braces", () => {
+    const started = performance.now();
+    expect(globsMayOverlap(`${"[".repeat(994)}${"{a,b}".repeat(6)}`, "x")).toBe(false);
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+
   it("disqualifies a branch whose changed path another partition also owns, from a run pinned before the check", async () => {
     // The review's probe: `src/**` and `src/components/**`, both branches changing one file. A
     // configuration compiled before the compile-time check is rebuilt here by hand.

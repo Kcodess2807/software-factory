@@ -167,6 +167,13 @@ describe("globs", () => {
     expect(performance.now() - started).toBeLessThan(500);
   });
 
+  it("stays fast on unclosed brackets before braces", () => {
+    const pattern = `${"[".repeat(994)}${"{a,b}".repeat(6)}`;
+    const started = performance.now();
+    expect(matches(pattern, `${"[".repeat(994)}ababab`)).toBe(true);
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+
   it("never throws, whatever the pattern and path", () => {
     fc.assert(
       fc.property(fc.string({ maxLength: 40 }), fc.string({ maxLength: 40 }), (pattern, p) => {

@@ -38,13 +38,16 @@ function expandBraces(pattern: string): string[] | undefined {
   let open = -1;
   const commas: number[] = [];
   const chars = pattern.split("");
+  // Once one "[" has no closing bracket, no later one has: don't scan the rest again.
+  let noMoreClasses = false;
   for (let i = 0; i < chars.length; i++) {
     const char = chars[i];
     if (char === "\\") {
       i++;
-    } else if (char === "[") {
+    } else if (char === "[" && !noMoreClasses) {
       const parsed = parseClass(chars, i);
       if (parsed) i = parsed.next - 1;
+      else noMoreClasses = true;
     } else if (char === "{") {
       if (depth === 0) open = i;
       depth++;
@@ -115,7 +118,7 @@ const literal = (char: string): Token => {
 
 function parseSegment(text: string): Segment {
   if (text === "**") return "**";
-  return text.includes("[")
+  return text.includes("[") && text.includes("]")
     ? [tokensOf(text, true), tokensOf(text, false)]
     : [tokensOf(text, true)];
 }
@@ -124,6 +127,7 @@ function parseSegment(text: string): Segment {
 function tokensOf(text: string, classes: boolean): Token[] {
   const chars = Array.from(text);
   const tokens: Token[] = [];
+  let noMoreClasses = false;
   for (let i = 0; i < chars.length; ) {
     const char = chars[i] as string;
     if (char === "\\" && i + 1 < chars.length) {
@@ -135,7 +139,7 @@ function tokensOf(text: string, classes: boolean): Token[] {
     } else if (char === "?") {
       tokens.push({ kind: "set", set: ANY });
       i++;
-    } else if (char === "[") {
+    } else if (char === "[" && !noMoreClasses) {
       const parsed = parseClass(chars, i);
       if (parsed && !classes) {
         const written = chars.slice(i, parsed.next).join("").replace(/\\(.)/gsu, "$1");
@@ -145,6 +149,7 @@ function tokensOf(text: string, classes: boolean): Token[] {
         tokens.push({ kind: "set", set: parsed.set });
         i = parsed.next;
       } else {
+        noMoreClasses = true;
         tokens.push(literal(char));
         i++;
       }

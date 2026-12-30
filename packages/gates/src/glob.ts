@@ -51,14 +51,17 @@ function expandBraces(pattern: string): string[] | undefined {
   let open = -1;
   const commas: number[] = [];
   const chars = pattern.split("");
+  // Once one "[" has no closing bracket, no later one has: don't scan the rest again.
+  let noMoreClasses = false;
   for (let i = 0; i < chars.length; i++) {
     const char = chars[i];
     if (char === "\\") {
       i++;
-    } else if (char === "[") {
+    } else if (char === "[" && !noMoreClasses) {
       // A class runs to its closing bracket; braces inside it are literal.
       const parsed = parseClass(chars, i);
       if (parsed) i = parsed.next - 1;
+      else noMoreClasses = true;
     } else if (char === "{") {
       if (depth === 0) open = i;
       depth++;
@@ -128,7 +131,7 @@ function parseClass(chars: string[], start: number): { token: Token; next: numbe
 
 function parseSegment(text: string): Segment {
   if (text === "**") return "**";
-  return text.includes("[")
+  return text.includes("[") && text.includes("]")
     ? [tokensOf(text, true), tokensOf(text, false)]
     : [tokensOf(text, true)];
 }
@@ -137,6 +140,7 @@ function parseSegment(text: string): Segment {
 function tokensOf(text: string, classes: boolean): Token[] {
   const chars = Array.from(text);
   const tokens: Token[] = [];
+  let noMoreClasses = false;
   for (let i = 0; i < chars.length; ) {
     const char = chars[i] as string;
     if (char === "\\" && i + 1 < chars.length) {
@@ -149,7 +153,7 @@ function tokensOf(text: string, classes: boolean): Token[] {
     } else if (char === "?") {
       tokens.push({ kind: "one" });
       i++;
-    } else if (char === "[") {
+    } else if (char === "[" && !noMoreClasses) {
       const parsed = parseClass(chars, i);
       if (parsed && !classes) {
         const written = chars.slice(i, parsed.next).join("").replace(/\\(.)/gsu, "$1");
@@ -159,6 +163,7 @@ function tokensOf(text: string, classes: boolean): Token[] {
         tokens.push(parsed.token);
         i = parsed.next;
       } else {
+        noMoreClasses = true;
         tokens.push({ kind: "literal", char });
         i++;
       }
