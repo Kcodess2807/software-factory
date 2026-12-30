@@ -133,6 +133,16 @@ describe("command gate", () => {
     expect(new Set(prints).size).toBe(prints.length);
   });
 
+  it("tells an exit code from printed text", async () => {
+    expect(await fingerprint("exit:2", 1)).not.toBe(await fingerprint("exit:1", 2));
+  });
+
+  it("ignores spaces on a blank line", async () => {
+    expect(await fingerprint("FAIL adds\n \nexpected 1 to be 2")).toBe(
+      await fingerprint("FAIL adds\n\nexpected 1 to be 2"),
+    );
+  });
+
   it("fingerprints a failure that printed nothing", async () => {
     const outcome = await run({});
     expect(outcome.fingerprint).toMatch(/^[0-9a-f]{32}$/);
