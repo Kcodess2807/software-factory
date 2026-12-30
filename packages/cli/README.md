@@ -456,13 +456,14 @@ repository at the approved SHA. The checkout stays on its current branch and kee
 unstaged edits. Inspect the result with `git show factory/approved/<run-id>` and apply it with
 `git merge factory/approved/<run-id>` when ready.
 
-### `factory up --agents --forge gitlab|forgejo|bitbucket`
+### `factory up --agents --forge gitlab|forgejo|bitbucket|azure-devops`
 
-Run real agents against one GitLab, Forgejo or Bitbucket Cloud project, without any GitHub
-connection. Pass the project with `--repo` (`group/project` on GitLab, `owner/name` on Forgejo,
-`workspace/repository` on Bitbucket) and the token in the `GITLAB_TOKEN`, `FORGEJO_TOKEN` or
-`BITBUCKET_TOKEN` environment variable (never on the command line). GitLab defaults to
-https://gitlab.com; Forgejo needs its instance with `--forge-url`; Bitbucket takes none, as only
+Run real agents against one GitLab, Forgejo, Bitbucket Cloud or Azure Repos project, without any
+GitHub connection. Pass the project with `--repo` (`group/project` on GitLab, `owner/name` on Forgejo,
+`workspace/repository` on Bitbucket, `organization/project/repository` on Azure DevOps) and the
+token in the `GITLAB_TOKEN`, `FORGEJO_TOKEN`, `BITBUCKET_TOKEN` or `AZURE_DEVOPS_TOKEN` environment
+variable (never on the command line). GitLab defaults to
+https://gitlab.com and Azure DevOps to https://dev.azure.com; Forgejo needs its instance with `--forge-url`; Bitbucket takes none, as only
 Bitbucket Cloud is supported. An explicitly configured instance may sit on a private network: only
 that origin is reachable.
 
@@ -475,6 +476,9 @@ factory up --agents --forge forgejo --forge-url https://forgejo.example --repo a
 
 export BITBUCKET_TOKEN=...
 factory up --agents --forge bitbucket --repo acme/tools
+
+export AZURE_DEVOPS_TOKEN=...
+factory up --agents --forge azure-devops --repo contoso/tools/widget
 ```
 
 `BITBUCKET_TOKEN` is an access token. The factory reads the account it acts as from the token. A
@@ -483,9 +487,15 @@ repository or workspace access token that may not read its own account needs
 an account and when the variable is not a UUID. It also refuses a UUID of another account, but
 only when Bitbucket shows the token's account; otherwise the UUID is used unchecked. An account known only by its UUID signs commits as `Software Factory`.
 
+`AZURE_DEVOPS_TOKEN` is a personal access token that may read and write code. Work items and
+changes name the repository `project/repository`, as the organization is the same for the whole
+process. Project and repository names with spaces or other special characters are not supported yet.
+For Azure DevOps Server, `--repo` starts with the collection and `--forge-url` is the server's
+origin; a virtual directory such as `/tfs` is not supported.
+
 The token's user is the factory's bot and commit author. Workflows run against the project's
 default branch and use the forge's effectors (`gitlab.open_merge_request`,
-`forgejo.open_pull_request`, `bitbucket.open_pull_request`, ...); workflows that name GitHub or
+`forgejo.open_pull_request`, `bitbucket.open_pull_request`, `azure_devops.open_pull_request`, ...); workflows that name GitHub or
 Linear effectors are refused at startup. Git over HTTPS to the instance authenticates with the token, and the scheduler
 keeps the repository identity startup verified. A state directory keeps the forge and project
 it was started with: reusing it with another forge, project, or GitHub mode is refused.

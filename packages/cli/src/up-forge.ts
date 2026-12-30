@@ -1,8 +1,9 @@
 /**
- * `factory up --agents --forge gitlab|forgejo|bitbucket` (#94, #103): the repository, bot, Git
- * credential and effectors of a GitLab project (here), a Forgejo repository (up-forgejo.ts) or a
- * Bitbucket Cloud repository (up-bitbucket.ts). GitHub stays the default and keeps its own path; with `--forge` there is no
- * GitHub connection at all, so nothing here falls back to GitHub's API.
+ * `factory up --agents --forge gitlab|forgejo|bitbucket|azure-devops` (#94, #103): the repository,
+ * bot, Git credential and effectors of a GitLab project (here), a Forgejo repository
+ * (up-forgejo.ts), a Bitbucket Cloud repository (up-bitbucket.ts) or an Azure Repos repository
+ * (up-azure-devops.ts). GitHub stays the default and keeps its own path; with `--forge` there is
+ * no GitHub connection at all, so nothing here falls back to GitHub's API.
  *
  * The token comes from GITLAB_TOKEN, never from the command line. Merges and reverts refuse until
  * the coordinator supplies a merge policy and a revert backend (see `gitLabEffectors`).
@@ -18,6 +19,17 @@ import {
 } from "@agentrail/forges";
 import type { GitAuth } from "@agentrail/verify";
 import type { Effector, RepoInfo } from "@agentrail/workflow";
+import {
+  AZURE_DEVOPS_EFFECTOR_SHAPES,
+  AZURE_DEVOPS_TOKEN_ENV,
+  AZURE_DEVOPS_URL,
+  type AzureDevOpsForge,
+  azureDevOpsCloneUrl,
+  azureDevOpsEffectors,
+  azureDevOpsGitAuth,
+  azureDevOpsRepoResolver,
+  connectAzureDevOps,
+} from "./up-azure-devops.ts";
 import {
   BITBUCKET_EFFECTOR_SHAPES,
   BITBUCKET_TOKEN_ENV,
@@ -363,13 +375,14 @@ export const fileIo = {
 };
 
 /** The forge `--forge` names (#94, #103): its project, bot and credential. */
-export type Forge = GitLabForge | ForgejoForge | BitbucketForge;
+export type Forge = GitLabForge | ForgejoForge | BitbucketForge | AzureDevOpsForge;
 
 /** Where each forge's token is read from: never the command line. */
 export const FORGE_TOKEN_ENV = {
   gitlab: GITLAB_TOKEN_ENV,
   forgejo: FORGEJO_TOKEN_ENV,
   bitbucket: BITBUCKET_TOKEN_ENV,
+  "azure-devops": AZURE_DEVOPS_TOKEN_ENV,
 } as const;
 
 /** The instance without `--forge-url`. Forgejo has none, so its flag is required. */
@@ -377,6 +390,7 @@ export const DEFAULT_FORGE_URL = {
   gitlab: DEFAULT_GITLAB_URL,
   forgejo: "",
   bitbucket: BITBUCKET_URL,
+  "azure-devops": AZURE_DEVOPS_URL,
 } as const;
 
 export function connectForge(
@@ -384,6 +398,7 @@ export function connectForge(
   input: Parameters<typeof connectGitLab>[0] & { botUuid?: string | undefined },
 ): Promise<Forge> {
   if (kind === "bitbucket") return connectBitbucket(input);
+  if (kind === "azure-devops") return connectAzureDevOps(input);
   return kind === "gitlab" ? connectGitLab(input) : connectForgejo(input);
 }
 
@@ -391,6 +406,7 @@ const SHAPES = {
   gitlab: GITLAB_EFFECTOR_SHAPES,
   forgejo: FORGEJO_EFFECTOR_SHAPES,
   bitbucket: BITBUCKET_EFFECTOR_SHAPES,
+  "azure-devops": AZURE_DEVOPS_EFFECTOR_SHAPES,
 };
 export const forgeEffectorShapes = (kind: Forge["kind"]) => SHAPES[kind];
 
@@ -399,18 +415,28 @@ export const forgeEffectors = (forge: Forge): Effector[] =>
     ? gitLabEffectors(forge)
     : forge.kind === "forgejo"
       ? forgejoEffectors(forge)
-      : bitbucketEffectors(forge);
+      : forge.kind === "bitbucket"
+        ? bitbucketEffectors(forge)
+        : azureDevOpsEffectors(forge);
 
 export const forgeGitAuth = (forge: Forge): GitAuth =>
   forge.kind === "gitlab"
     ? gitLabGitAuth(forge)
     : forge.kind === "forgejo"
       ? forgejoGitAuth(forge)
-      : bitbucketGitAuth(forge);
+      : forge.kind === "bitbucket"
+        ? bitbucketGitAuth(forge)
+        : azureDevOpsGitAuth(forge);
+
+/** Where Git reads and writes `slug`, the bound repository. */
+export const forgeCloneUrl = (forge: Forge, slug: string): string =>
+  forge.kind === "azure-devops" ? azureDevOpsCloneUrl(forge, slug) : `${forge.origin}/${slug}.git`;
 
 export const forgeRepoResolver = (forge: Forge) =>
   forge.kind === "gitlab"
     ? gitLabRepoResolver(forge)
     : forge.kind === "forgejo"
       ? forgejoRepoResolver(forge)
-      : bitbucketRepoResolver(forge);
+      : forge.kind === "bitbucket"
+        ? bitbucketRepoResolver(forge)
+        : azureDevOpsRepoResolver(forge);

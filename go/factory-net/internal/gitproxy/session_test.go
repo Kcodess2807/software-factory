@@ -60,6 +60,61 @@ func TestSessionScope(t *testing.T) {
 	}
 }
 
+func TestAzureUpstreamPath(t *testing.T) {
+	var got atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Store(r.URL.Path)
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+	}))
+	defer upstream.Close()
+	p := proxy(t, 0)
+	r := request("")
+	r.Upstream = upstream.URL + "/contoso/owner/_git/project"
+	if status := httpStatus(t, discovery(open(t, p, r).RemoteURL)); status != 200 {
+		t.Fatalf("Azure remote returned %d", status)
+	}
+	if path := got.Load(); path != "/contoso/owner/_git/project/info/refs" {
+		t.Fatalf("forwarded to %v", path)
+	}
+
+	valid := request("")
+	valid.Upstream = "https://dev.azure.com/contoso/owner/_git/project"
+	if !validRequest(valid) {
+		t.Fatal("refused an Azure upstream")
+	}
+	for _, path := range []string{
+		"/owner/_git/project",                       // no organization
+		"//owner/_git/project",                      // empty organization
+		"/../owner/_git/project",                    // traversal
+		"/./owner/_git/project",                     // traversal
+		"/contoso/../owner/_git/project",            // traversal
+		"/contoso/owner/_git/../project",            // traversal
+		"/%2e%2e/owner/_git/project",                // encoded traversal
+		"/contoso%2Fextra/owner/_git/project",       // encoded separator
+		"/con toso/owner/_git/project",              // organization outside the pattern
+		"/extra/contoso/owner/_git/project",         // extra leading segment
+		"/contoso/owner/extra/_git/project",         // extra middle segment
+		"/contoso/owner/_git/project/extra",         // extra trailing segment
+		"/contoso/owner/_git/project/",              // trailing slash
+		"/contoso/owner/_git/project.git",           // Azure has no suffix
+		"/contoso/other/_git/project",               // another project
+		"/contoso/other-owner/_git/project",         // project only ends the same
+		"/contoso/owner/_git/other",                 // another repository
+		"/contoso/owner/_git/project-2",             // repository only starts the same
+		"/contoso/Owner/_git/project",               // case variant
+		"/contoso/owner/_GIT/project",               // case variant
+		"/contoso/owner/git/project",                // not _git
+		"/contoso/owner/project",                    // no _git
+		"/contoso/owner/_git/project?service=other", // query
+	} {
+		bad := valid
+		bad.Upstream = "https://dev.azure.com" + path
+		if validRequest(bad) {
+			t.Errorf("accepted %s", path)
+		}
+	}
+}
+
 func TestNamedSessionRetention(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
