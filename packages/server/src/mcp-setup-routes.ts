@@ -9,8 +9,9 @@
  *   which of its tools that profile allows (an empty list removes the profile's grant). Every URL
  *   is checked the way `factory up` checks it before it deploys (`allowedOutboundUrl`), the merged
  *   `.factory/` tree is validated against the v1beta1 schemas, and the documents are applied
- *   atomically with Config Studio's writer. The gateway deployment is fixed when `factory up`
- *   starts, so the answer says a restart is needed.
+ *   atomically with Config Studio's writer. Only the values that differ are edited, so comments and
+ *   everything the request doesn't change stay as they are written. The gateway deployment is fixed
+ *   when `factory up` starts, so the answer says a restart is needed.
  * - `POST MCP_SETUP_ROUTES.test`: lists the tools a run-like identity scoped to a profile (or a
  *   workflow's profiles, or every profile) sees through the running gateway. The probe is
  *   injected (the CLI mints a short-lived run token for exactly that allowlist, registers it with
@@ -23,10 +24,22 @@
  * read-only. Testing spends the team's grant the way a run does, so it takes `work_items.create`.
  */
 import { existsSync, readFileSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import { API_PREFIX, type Principal } from "@agentrail/contracts";
 import { allowedOutboundUrl } from "@agentrail/net/outbound";
 import type { Context, Hono } from "hono";
-import { type Document, parseDocument, parse as parseYaml } from "yaml";
+import {
+  type Document,
+  isCollection,
+  isMap,
+  isNode,
+  isPair,
+  isScalar,
+  isSeq,
+  parseDocument,
+  parse as parseYaml,
+  type YAMLMap,
+} from "yaml";
 import type { error as errorFn, jsonBody as jsonBodyFn } from "./app.ts";
 import {
   applyYamlEdits,
@@ -213,10 +226,15 @@ type Helpers = {
 
 const SECRET_KEY = /token|secret|key|code|password|passwd|sig|auth|session|cred/i;
 
-/** Strip userinfo, fragments and secret-looking query values from a URL for display. */
+/**
+ * Strip userinfo, fragments and secret-looking query values from a URL for display. A URL with
+ * nothing to strip comes back exactly as written: the form saves what it was shown, and
+ * `https://auth.example.com` and `https://auth.example.com/` are different OAuth issuers.
+ */
 export function redactUrl(raw: string): string {
   try {
     const url = new URL(raw);
+    const parsed = url.href;
     if (url.username || url.password) {
       url.username = "";
       url.password = "";
@@ -224,7 +242,7 @@ export function redactUrl(raw: string): string {
     url.hash = "";
     for (const key of [...url.searchParams.keys()])
       if (SECRET_KEY.test(key)) url.searchParams.set(key, "redacted");
-    return url.href;
+    return url.href === parsed ? raw : url.href;
   } catch {
     return "[invalid url]";
   }
@@ -533,11 +551,94 @@ function serverEntry(put: McpServerPut): Record<string, unknown> {
   };
 }
 
-function editDocument(text: string, edit: (doc: Document) => void): string {
+/** What leaving a field out of a server's entry means (factory.schema.json). */
+const SERVER_DEFAULTS: Record<string, unknown> = { grant: "team", revocation_cascades: true };
+
+/** The file after `edit`, which says whether it changed anything. If it didn't, the same text. */
+function editDocument(text: string, edit: (doc: Document) => boolean): string {
   const doc = parseDocument(text);
   if (doc.errors.length) throw new Error(doc.errors[0]?.message ?? "invalid YAML");
-  edit(doc);
-  return doc.toString({ lineWidth: 0 });
+  return edit(doc) ? doc.toString({ lineWidth: 0 }) : text;
+}
+
+/**
+ * Changes one field of `map`. A list keeps the items that stay and a scalar keeps its place, so
+ * their comments survive. An anchored value is replaced instead, since aliases may share it: the
+ * document then refuses to print if one does.
+ */
+function setField(doc: Document, map: YAMLMap, key: string, value: unknown) {
+  const node = map.get(key, true);
+  if (isSeq(node) && !node.anchor && Array.isArray(value)) {
+    const before = node.toJS(doc) as unknown[];
+    node.items = value.map((v) => node.items[before.indexOf(v)] ?? doc.createNode(v));
+  } else if (isScalar(node) && !node.anchor && !Array.isArray(value)) node.value = value;
+  else map.set(key, doc.createNode(value));
+}
+
+/** Adds the server to factory.yaml, or changes the fields of its entry that differ. */
+function setServer(doc: Document, server: string, put: McpServerPut): boolean {
+  const path = ["spec", "integrations", "mcp", "servers", server];
+  const entry = serverEntry(put);
+  const node = doc.getIn(path, true);
+  if (!isMap(node) || node.anchor || !node.items.every((pair) => isScalar(pair.key))) {
+    doc.setIn(path, doc.createNode(entry));
+    return true;
+  }
+  const before = node.toJS(doc) as Record<string, unknown>;
+  const changed = [...new Set([...Object.keys(before), ...Object.keys(entry)])].filter(
+    (key) => !isDeepStrictEqual(before[key], entry[key] ?? SERVER_DEFAULTS[key]),
+  );
+  for (const key of changed)
+    if (entry[key] === undefined) node.delete(key);
+    else setField(doc, node, key, entry[key]);
+  return changed.length > 0;
+}
+
+/** The comment lines below the last item of a block list or mapping, innermost first. */
+function trailingComments(node: unknown): string[] {
+  if (!isCollection(node) || node.flow) return [];
+  const last = node.items.at(-1);
+  const inner = trailingComments(isPair(last) ? last.value : last);
+  return node.comment ? [...inner, node.comment] : inner;
+}
+
+/** Sets which of the server's tools a task profile allows. None removes its grant. */
+function setGrant(doc: Document, server: string, tools: string[]): boolean {
+  const path = ["spec", "mcp"];
+  const node = doc.getIn(path, true);
+  const list: unknown = isNode(node) ? node.toJS(doc) : undefined;
+  const before = (Array.isArray(list) ? list : []) as { server: string; tools: string[] }[];
+  const isOwn = (g: { server: string } | undefined) => g?.server === server;
+  const grant = { server, tools };
+  if (isDeepStrictEqual(before.filter(isOwn), tools.length ? [grant] : [])) return false;
+
+  const others = before.filter((g) => !isOwn(g));
+  if (!tools.length && !others.length) return doc.deleteIn(path);
+  if (!isSeq(node) || node.anchor) {
+    doc.setIn(path, doc.createNode(tools.length ? [...others, grant] : others));
+    return true;
+  }
+  const at = before.findIndex(isOwn);
+  const item = node.items[at];
+  if (tools.length)
+    if (isMap(item) && !item.anchor) setField(doc, item, "tools", tools);
+    else node.items[at < 0 ? node.items.length : at] = doc.createNode(grant);
+  // The parser gives a removed grant the comment lines above the next one if its own list ends
+  // with a comment, so those lines move on to what follows.
+  let loose: string[] = [];
+  node.items = node.items.filter((entry, i) => {
+    if (isOwn(before[i]) && (!tools.length || i !== at)) {
+      loose.push(...trailingComments(entry));
+      return false;
+    }
+    if (loose.length && isNode(entry)) {
+      entry.commentBefore = [...loose, entry.commentBefore].filter(Boolean).join("\n");
+      loose = [];
+    }
+    return true;
+  });
+  if (loose.length) node.comment = [...loose, node.comment].filter(Boolean).join("\n");
+  return true;
 }
 
 /** The edited documents for a put, as Config Studio files. */
@@ -551,25 +652,15 @@ export function planServerPut(
   const files = [
     {
       path: snapshot.factoryPath,
-      content: editDocument(snapshot.factoryText, (doc) => {
-        doc.setIn(
-          ["spec", "integrations", "mcp", "servers", server],
-          doc.createNode(serverEntry(put)),
-        );
-      }),
+      content: editDocument(snapshot.factoryText, (doc) => setServer(doc, server, put)),
     },
   ];
   for (const [profile, tools] of Object.entries(put.allow ?? {})) {
     const found = snapshot.profiles.get(profile);
     if (!found) continue;
-    const others = found.grants.filter((g) => g.server !== server);
-    const grants = tools.length ? [...others, { server, tools }] : others;
     files.push({
       path: found.path,
-      content: editDocument(found.text, (doc) => {
-        if (grants.length) doc.setIn(["spec", "mcp"], doc.createNode(grants));
-        else doc.deleteIn(["spec", "mcp"]);
-      }),
+      content: editDocument(found.text, (doc) => setGrant(doc, server, tools)),
     });
   }
   return files;

@@ -135,6 +135,9 @@ export function createDemoMcpSetup(): DemoMcpSetup {
         clientId: put.clientId,
         scopes: [...put.scopes],
         ...(put.grant ? { grant: put.grant } : {}),
+        ...(put.revocationCascades === undefined
+          ? {}
+          : { revocationCascades: put.revocationCascades }),
         configured: true,
         // The demo's gateway, like a real one, takes new servers at the next restart
         deployed: existing?.deployed ?? false,

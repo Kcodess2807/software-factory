@@ -64,6 +64,7 @@ export type McpServerPut = {
   clientId: string;
   scopes: string[];
   grant?: McpGrantMode;
+  revocationCascades?: boolean;
   allow?: Record<string, string[]>;
 };
 
@@ -188,6 +189,8 @@ export type McpServerDraft = {
   /** Space- or comma-separated */
   scopes: string;
   grant: McpGrantMode;
+  /** Whether revoking an access token may end the connection it came from. True unless known. */
+  revocationCascades: boolean;
   /** Per profile, its tools on this server, space- or comma-separated */
   allow: Record<string, string>;
 };
@@ -202,6 +205,7 @@ export const emptyDraft = (): McpServerDraft => ({
   clientId: "",
   scopes: "",
   grant: "team",
+  revocationCascades: true,
   allow: {},
 });
 
@@ -222,6 +226,7 @@ export function draftOf(server: McpServerSetup, profiles: McpProfileAllowlist[])
     clientId: server.clientId,
     scopes: server.scopes.join(" "),
     grant: server.grant ?? "team",
+    revocationCascades: server.revocationCascades ?? true,
     allow,
   };
 }
@@ -307,6 +312,7 @@ export function parseDraft(
       clientId,
       scopes,
       ...(draft.grant === "requester" ? { grant: "requester" as const } : {}),
+      ...(draft.revocationCascades ? {} : { revocationCascades: false }),
       ...(Object.keys(allow).length ? { allow } : {}),
     },
   };

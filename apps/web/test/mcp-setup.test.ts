@@ -7,7 +7,7 @@ import type { ConnectionsResponse } from "@agentrail/contracts";
 import { createElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { TestResult } from "../src/components/team/McpSetup.tsx";
+import { McpServerForm, TestResult } from "../src/components/team/McpSetup.tsx";
 import { type FactoryClient, NO_MCP } from "../src/data/client.ts";
 import { createDemoConnections } from "../src/data/demo/connections.ts";
 import { createFixtureClient } from "../src/data/fixture-client.ts";
@@ -19,6 +19,7 @@ import {
   emptyDraft,
   isMcpSetup,
   isMcpTestResult,
+  type McpServerSetup,
   type McpSetup,
   parseDraft,
   savedText,
@@ -339,6 +340,67 @@ describe("the Connections screen with MCP setup", () => {
     expect(m).toContain("bot:acme");
     expect(m).toContain('data-check="scoped" data-status="fail"');
     expect(m).toContain("get_issue");
+  });
+
+  describe("editing a server that says whether revoking a token ends its connection", () => {
+    const tracker: McpServerSetup = {
+      id: "tracker",
+      resource: "https://mcp.tracker.example.test/mcp",
+      endpoint: "https://eu.tracker.example.test/mcp",
+      issuer: "https://auth.tracker.example.test",
+      tokenEndpoint: "https://auth.tracker.example.test/token",
+      revocationEndpoint: "https://auth.tracker.example.test/revoke",
+      clientId: "c",
+      scopes: ["issues.read"],
+      grant: "requester",
+      revocationCascades: false,
+      configured: true,
+      deployed: true,
+    };
+    const form = (server?: McpServerSetup) =>
+      within(
+        team(),
+        createElement(McpServerForm, {
+          setup: SETUP,
+          ...(server ? { server } : {}),
+          onSaved: () => {},
+          onCancel: () => {},
+        }),
+      );
+
+    it("sends every field back when nothing was edited", () => {
+      const parsed = parseDraft(draftOf(tracker, []));
+      const { id, configured: _, deployed: _d, ...fields } = tracker;
+      expect(parsed).toEqual({ ok: true, server: id, body: fields });
+    });
+
+    it("leaves the setting out when it is the default", () => {
+      for (const revocationCascades of [undefined, true]) {
+        const { revocationCascades: _, ...rest } = tracker;
+        const server = revocationCascades === undefined ? rest : { ...rest, revocationCascades };
+        const parsed = parseDraft(draftOf(server, []));
+        expect(parsed.ok && "revocationCascades" in parsed.body).toBe(false);
+      }
+    });
+
+    it("shows the setting for a server with a revocation endpoint, and only then", () => {
+      expect(form(tracker)).toContain("The connection stays");
+      expect(form({ ...tracker, revocationCascades: true })).toContain(
+        "The connection may end too",
+      );
+      expect(form()).not.toContain("access token is revoked");
+    });
+
+    it("keeps it in the demo", async () => {
+      const f = team();
+      const parsed = parseDraft(draftOf(tracker, []));
+      if (!parsed.ok) throw new Error("bad draft");
+      expect((await f.saveMcpServer?.(parsed.server, parsed.body))?.ok).toBe(true);
+      const setup = await f.getMcpSetup?.();
+      expect(setup?.ok && setup.value.servers.find((s) => s.id === "tracker")).toMatchObject({
+        revocationCascades: false,
+      });
+    });
   });
 
   it("draftOf fills the form from a server and its profiles", () => {

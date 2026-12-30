@@ -154,6 +154,25 @@ export function McpServerForm({
         ]}
         onChange={(v) => set("grant", v === "requester" ? "requester" : "team")}
       />
+      {draft.revocationEndpoint.trim() ? (
+        <Select
+          label="When a run's access token is revoked"
+          value={draft.revocationCascades ? "ends" : "stays"}
+          options={[
+            {
+              value: "ends",
+              label: "The connection may end too",
+              description: "The safe choice if you don't know: run tokens expire on their own",
+            },
+            {
+              value: "stays",
+              label: "The connection stays",
+              description: "Run tokens are revoked when the run ends",
+            },
+          ]}
+          onChange={(v) => set("revocationCascades", v !== "stays")}
+        />
+      ) : null}
       <fieldset className="sf-mcp-form__allow">
         <legend>Allowed tools, per task profile</legend>
         <p className="sf-muted">
