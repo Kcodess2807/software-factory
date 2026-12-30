@@ -262,6 +262,269 @@ describe("adding and updating an MCP server", () => {
     ]);
   });
 
+  // #516: a save goes through the form, which sends back what GET showed it.
+  describe("edits only what the request changes", () => {
+    const COMMENTED = FACTORY.replace(
+      "          issuer: https://auth.tracker.example.com\n",
+      `          issuer: https://auth.tracker.example.com
+          revocation_endpoint: https://auth.tracker.example.com/revoke
+          # Their support confirmed it: revoking an access token leaves the refresh token alone.
+          revocation_cascades: false
+`,
+    ).replace(
+      "scopes: [issues.read]\n",
+      `scopes:
+            - issues.read # enough for triage
+          grant: team
+        # Its issuer and resource have no path.
+        wiki:
+          resource: https://mcp.wiki.example.com
+          issuer: https://auth.wiki.example.com
+          token_endpoint: https://auth.wiki.example.com/token
+          client_id: wiki-client
+          scopes:
+            - pages.read
+          revocation_cascades: true
+`,
+    );
+    const TRIAGER = profile(
+      "triager",
+      `  mcp:
+    # Ask the docs team before adding a tool that writes.
+    - server: wiki
+      tools:
+        - search_pages
+    - server: tracker
+      tools:
+        - list_issues # paged
+        # Reads comments too.
+        - get_issue
+    - server: chat
+      tools:
+        - read_channel # public channels only
+`,
+    );
+
+    function commented() {
+      const dir = workspace(COMMENTED);
+      writeFileSync(join(dir, ".factory", "profiles", "triager.yaml"), TRIAGER);
+      const { call } = solo({ factoryDir: dir });
+      /** The request the form sends for `server`: what GET shows, with `patch` typed over it. */
+      const save = async (server: string, patch: object = {}) => {
+        const setup = (await (await call(MCP_SETUP_ROUTES.servers)).json()) as McpSetupResponse;
+        const shown = setup.servers.find((s) => s.id === server);
+        if (!shown) throw new Error(`no server ${server}`);
+        const { id: _, configured: _c, deployed: _d, ...fields } = shown;
+        const allow = Object.fromEntries(
+          setup.profiles.flatMap((p) =>
+            p.grants.filter((g) => g.server === server).map((g) => [p.profile, g.tools]),
+          ),
+        );
+        return call(serverRoute(server), "PUT", { ...fields, allow, ...patch });
+      };
+      return { dir, save };
+    }
+
+    for (const server of ["tracker", "wiki"])
+      it(`writes nothing when ${server} is saved as it is shown`, async () => {
+        const { dir, save } = commented();
+        const res = await save(server);
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as McpServerPutResponse;
+        expect(body.changes.every((ch) => ch.action === "unchanged")).toBe(true);
+        expect(body.restartRequired).toBe(false);
+        expect(read(dir, "factory.yaml")).toBe(COMMENTED);
+        expect(read(dir, "profiles/triager.yaml")).toBe(TRIAGER);
+      });
+
+    it("keeps settings that say the default when the request leaves them out", async () => {
+      const { dir, save } = commented();
+      expect((await save("tracker", { grant: undefined })).status).toBe(200);
+      expect((await save("wiki", { revocationCascades: undefined })).status).toBe(200);
+      expect(read(dir, "factory.yaml")).toBe(COMMENTED);
+    });
+
+    it("adds a scope and leaves everything else in both files as it is", async () => {
+      const { dir, save } = commented();
+      const res = await save("tracker", { scopes: ["issues.read", "issues.write"] });
+      expect(res.status).toBe(200);
+      expect(((await res.json()) as McpServerPutResponse).changes).toContainEqual({
+        path: "profiles/triager.yaml",
+        action: "unchanged",
+      });
+      const line = "            - issues.read # enough for triage\n";
+      expect(read(dir, "factory.yaml")).toBe(
+        COMMENTED.replace(line, `${line}            - issues.write\n`),
+      );
+      expect(read(dir, "profiles/triager.yaml")).toBe(TRIAGER);
+    });
+
+    it("changes a URL, and removes the fields the request leaves out", async () => {
+      const { dir, save } = commented();
+      const res = await save("tracker", {
+        tokenEndpoint: "https://auth.tracker.example.com/v2/token",
+        revocationEndpoint: undefined,
+        revocationCascades: undefined,
+      });
+      expect(res.status).toBe(200);
+      const text = read(dir, "factory.yaml");
+      const { servers } = parseYaml(text).spec.integrations.mcp;
+      expect(servers.tracker).toEqual({
+        resource: "https://mcp.tracker.example.com/mcp",
+        issuer: "https://auth.tracker.example.com",
+        token_endpoint: "https://auth.tracker.example.com/v2/token",
+        client_id: "https://factory.example.com/client.json",
+        scopes: ["issues.read"],
+        grant: "team",
+      });
+      expect(servers.wiki).toEqual(parseYaml(COMMENTED).spec.integrations.mcp.servers.wiki);
+      expect(text).toContain("- issues.read # enough for triage");
+      expect(text).toContain("# Its issuer and resource have no path.");
+    });
+
+    it("changes one server's tools and keeps the others' grants, order and comments", async () => {
+      const { dir, save } = commented();
+      const allow = { triager: ["get_issue", "add_comment"] };
+      expect((await save("tracker", { allow })).status).toBe(200);
+      expect(read(dir, "factory.yaml")).toBe(COMMENTED);
+      expect(read(dir, "profiles/triager.yaml")).toBe(
+        TRIAGER.replace("        - list_issues # paged\n", "").replace(
+          "        - get_issue\n",
+          "        - get_issue\n        - add_comment\n",
+        ),
+      );
+    });
+
+    it("removes one server's grant and keeps the others", async () => {
+      const { dir, save } = commented();
+      expect((await save("tracker", { allow: { triager: [] } })).status).toBe(200);
+      const text = read(dir, "profiles/triager.yaml");
+      expect(parseYaml(text).spec.mcp).toEqual([
+        { server: "wiki", tools: ["search_pages"] },
+        { server: "chat", tools: ["read_channel"] },
+      ]);
+      expect(text).toContain("# Ask the docs team before adding a tool that writes.");
+      expect(text).toContain("- read_channel # public channels only");
+    });
+
+    it("keeps the next server's comment when the removed grant ends with one", async () => {
+      const { dir, save } = commented();
+      const path = join(dir, ".factory", "profiles", "triager.yaml");
+      writeFileSync(
+        path,
+        TRIAGER.replace(
+          "        - get_issue\n",
+          "        - get_issue\n        # Not close_issue.\n    # Chat is read only.\n",
+        ),
+      );
+      expect((await save("tracker", { allow: { triager: [] } })).status).toBe(200);
+      expect(read(dir, "profiles/triager.yaml")).toMatch(
+        /# Chat is read only\.\n +- server: chat\n/,
+      );
+    });
+
+    it("merges a server's repeated grants into the one the request names", async () => {
+      const { dir, save } = commented();
+      const path = join(dir, ".factory", "profiles", "triager.yaml");
+      const again = "    - server: tracker\n      tools: [add_comment]\n";
+      writeFileSync(path, TRIAGER.replace("  context:\n", `${again}  context:\n`));
+      expect((await save("tracker", { allow: { triager: ["get_issue"] } })).status).toBe(200);
+      expect(parseYaml(read(dir, "profiles/triager.yaml")).spec.mcp).toEqual([
+        { server: "wiki", tools: ["search_pages"] },
+        { server: "tracker", tools: ["get_issue"] },
+        { server: "chat", tools: ["read_channel"] },
+      ]);
+    });
+
+    it("changes one server's tools when another's are an alias of them", async () => {
+      // With the anchor name used once, and used again by the server that is edited.
+      for (const name of ["other", "tools"]) {
+        const { dir, save } = commented();
+        const path = join(dir, ".factory", "profiles", "triager.yaml");
+        const mcp = `  mcp:
+    - server: wiki
+      tools: &${name} [search_pages]
+    - server: tracker
+      tools: &tools [get_issue]
+    - server: chat
+      tools: *tools
+`;
+        for (const tools of [["list_issues"], []]) {
+          writeFileSync(path, profile("triager", mcp));
+          expect((await save("tracker", { allow: { triager: tools } })).status).toBe(200);
+          expect(parseYaml(read(dir, "profiles/triager.yaml")).spec.mcp).toEqual([
+            { server: "wiki", tools: ["search_pages"] },
+            ...(tools.length ? [{ server: "tracker", tools }] : []),
+            { server: "chat", tools: ["get_issue"] },
+          ]);
+        }
+      }
+    });
+
+    it("refuses an edit that would point another server's alias at an earlier anchor", async () => {
+      const { dir, save } = commented();
+      const text = COMMENTED.replace("name: acme", "name: &client acme")
+        .replace("client_id: https:", "client_id: &client https:")
+        .replace("client_id: wiki-client", "client_id: *client");
+      writeFileSync(join(dir, ".factory", "factory.yaml"), text);
+      expect((await save("tracker", { clientId: "another-client" })).status).toBe(422);
+      expect(read(dir, "factory.yaml")).toBe(text);
+    });
+
+    it("removes a value the server inherits through a YAML 1.1 merge key", async () => {
+      // Once inherited only, and once under a line of its own that says the same.
+      for (const own of ["", "          revocation_cascades: false\n"]) {
+        const { dir, save } = commented();
+        const merged = `%YAML 1.1\n---\n${COMMENTED.replace(
+          "          revocation_cascades: false\n",
+          `          <<: { revocation_cascades: false, endpoint: "https://eu.example.com/mcp" }\n${own}`,
+        )}`;
+        writeFileSync(join(dir, ".factory", "factory.yaml"), merged);
+        expect((await save("tracker")).status).toBe(200);
+        expect(read(dir, "factory.yaml")).toBe(merged);
+
+        const cleared = { revocationCascades: undefined, endpoint: undefined };
+        expect((await save("tracker", cleared)).status).toBe(200);
+        const { tracker, wiki } = parseYaml(read(dir, "factory.yaml")).spec.integrations.mcp
+          .servers;
+        expect(tracker.revocation_cascades ?? true).toBe(true);
+        expect(tracker.endpoint).toBeUndefined();
+        expect(tracker.scopes).toEqual(["issues.read"]);
+        expect(wiki).toEqual(parseYaml(COMMENTED).spec.integrations.mcp.servers.wiki);
+      }
+    });
+
+    it("edits around a value two servers share, and refuses to change it for both", async () => {
+      const { dir, save } = commented();
+      const shared = COMMENTED.replace(
+        "client_id: https://factory.example.com/client.json",
+        "client_id: &client https://factory.example.com/client.json",
+      ).replace("client_id: wiki-client", "client_id: *client");
+      writeFileSync(join(dir, ".factory", "factory.yaml"), shared);
+
+      const refused = await save("tracker", { clientId: "another-client" });
+      expect(refused.status).toBe(422);
+      expect(((await refused.json()) as { error: string }).error).toContain("client");
+      expect(read(dir, "factory.yaml")).toBe(shared);
+
+      expect((await save("tracker", { scopes: ["issues.write"] })).status).toBe(200);
+      const text = read(dir, "factory.yaml");
+      expect(text).toContain("client_id: &client https://factory.example.com/client.json");
+      expect(text).toContain("client_id: *client");
+      expect(parseYaml(text).spec.integrations.mcp.servers.tracker.scopes).toEqual([
+        "issues.write",
+      ]);
+
+      // The server that uses the alias can have its own value.
+      expect((await save("wiki", { clientId: "wiki-client" })).status).toBe(200);
+      const { tracker, wiki } = parseYaml(read(dir, "factory.yaml")).spec.integrations.mcp.servers;
+      expect([tracker.client_id, wiki.client_id]).toEqual([
+        "https://factory.example.com/client.json",
+        "wiki-client",
+      ]);
+    });
+  });
+
   it("refuses an invalid server with every problem and writes nothing", async () => {
     const { dir, call } = solo();
     const before = read(dir, "factory.yaml");
@@ -612,6 +875,13 @@ describe("credentials never leave", () => {
     expect(redactUrl("https://u:p@h.example.com/p?token=t&page=2#f")).toBe(
       "https://h.example.com/p?token=redacted&page=2",
     );
+    // With nothing to redact it is the same text: an OAuth issuer is compared character by character.
+    for (const url of [
+      "https://auth.example.com",
+      "https://auth.example.com/",
+      "https://h.example.com/p?page=2",
+    ])
+      expect(redactUrl(url)).toBe(url);
   });
 });
 
