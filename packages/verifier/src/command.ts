@@ -160,7 +160,13 @@ export function createCommandEvaluator(
           ...detail,
           fingerprint: await failureFingerprint(ctx.gate.name, [
             `exit:${result.code}`,
-            ...streams.flatMap((text) => text.split(/[\r\n]+/).map(normalizeLine)),
+            ...streams.flatMap((text) =>
+              text
+                .split(/[\r\n]+/)
+                .map(normalizeLine)
+                .filter((line) => line.length > 0)
+                .map((line) => `out:${line}`),
+            ),
           ]),
         };
         return {
