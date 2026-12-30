@@ -580,14 +580,22 @@ function setServer(doc: Document, server: string, put: McpServerPut): boolean {
   const path = ["spec", "integrations", "mcp", "servers", server];
   const entry = serverEntry(put);
   const node = doc.getIn(path, true);
-  if (!isMap(node) || node.anchor || !node.items.every((pair) => isScalar(pair.key))) {
-    doc.setIn(path, doc.createNode(entry));
-    return true;
-  }
-  const before = node.toJS(doc) as Record<string, unknown>;
-  const changed = [...new Set([...Object.keys(before), ...Object.keys(entry)])].filter(
+  const before = (isMap(node) ? node.toJS(doc) : {}) as Record<string, unknown>;
+  const fields = Object.keys(before);
+  const changed = [...new Set([...fields, ...Object.keys(entry)])].filter(
     (key) => !isDeepStrictEqual(before[key], entry[key] ?? SERVER_DEFAULTS[key]),
   );
+  // Written out whole when it is new, or when its lines aren't its fields one to one: a merge key
+  // (`<<`, YAML 1.1) or an alias as a key gives it fields that can't be edited in place.
+  const plain =
+    isMap(node) &&
+    !node.anchor &&
+    node.items.length === fields.length &&
+    fields.every((key) => node.has(key));
+  if (!plain) {
+    if (changed.length) doc.setIn(path, doc.createNode(entry));
+    return changed.length > 0;
+  }
   for (const key of changed)
     if (entry[key] === undefined) node.delete(key);
     else setField(doc, node, key, entry[key]);

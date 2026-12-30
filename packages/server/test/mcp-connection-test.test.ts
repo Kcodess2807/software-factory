@@ -436,6 +436,29 @@ describe("adding and updating an MCP server", () => {
       ]);
     });
 
+    it("removes a value the server inherits through a YAML 1.1 merge key", async () => {
+      // Once inherited only, and once under a line of its own that says the same.
+      for (const own of ["", "          revocation_cascades: false\n"]) {
+        const { dir, save } = commented();
+        const merged = `%YAML 1.1\n---\n${COMMENTED.replace(
+          "          revocation_cascades: false\n",
+          `          <<: { revocation_cascades: false, endpoint: "https://eu.example.com/mcp" }\n${own}`,
+        )}`;
+        writeFileSync(join(dir, ".factory", "factory.yaml"), merged);
+        expect((await save("tracker")).status).toBe(200);
+        expect(read(dir, "factory.yaml")).toBe(merged);
+
+        const cleared = { revocationCascades: undefined, endpoint: undefined };
+        expect((await save("tracker", cleared)).status).toBe(200);
+        const { tracker, wiki } = parseYaml(read(dir, "factory.yaml")).spec.integrations.mcp
+          .servers;
+        expect(tracker.revocation_cascades ?? true).toBe(true);
+        expect(tracker.endpoint).toBeUndefined();
+        expect(tracker.scopes).toEqual(["issues.read"]);
+        expect(wiki).toEqual(parseYaml(COMMENTED).spec.integrations.mcp.servers.wiki);
+      }
+    });
+
     it("edits around a value two servers share, and refuses to change it for both", async () => {
       const { dir, save } = commented();
       const shared = COMMENTED.replace(
