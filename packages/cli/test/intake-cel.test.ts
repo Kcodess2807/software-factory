@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { staticToken } from "@agentrail/github";
-import { createWorkIntake, type IntakeCoordinator, type WorkItemRequest } from "@agentrail/intake";
+import { createPushIntake, createWorkIntake, type WorkIntakeOptions } from "@agentrail/intake";
+import type { DirectoryView, WorkItemRequest } from "@agentrail/workflow";
 import { afterEach, describe, expect, it } from "vitest";
 import { intakeCel } from "../src/intake-cel.ts";
 
@@ -62,11 +63,18 @@ describe("intakeCel", () => {
     let headSha = HEAD_SHA_1;
     const errors: string[] = [];
     const submitted: WorkItemRequest[] = [];
-    const coordinator: IntakeCoordinator = {
-      recordIntake: async () => ({ ok: true, value: { id: "ev_1", duplicate: false } }),
+    const coordinator: WorkIntakeOptions["coordinator"] = {
+      recordIntake: async () => ({ ok: true, value: undefined }),
       submitWorkItem: async (request) => {
         submitted.push(request);
-        return { ok: true, value: { workItemId: `w_${submitted.length}`, duplicate: false } };
+        return {
+          ok: true,
+          value: {
+            workItemId: `w_${submitted.length}`,
+            runId: `r_${submitted.length}`,
+            duplicate: false,
+          },
+        };
       },
     };
     const fetch = async (url: URL, _init: RequestInit) => {
@@ -139,5 +147,45 @@ describe("intakeCel", () => {
       `${REPO}#1@${HEAD_SHA_1}`,
       `${REPO}#1@${HEAD_SHA_2}`,
     ]);
+  });
+
+  it("evaluates push intake when and dedupe_key templates through createPushIntake", () => {
+    const built = createPushIntake({
+      sources: [
+        {
+          id: "checkout_pd",
+          type: "pagerduty.incident_triggered",
+          filter: { service: "PTEST02", repo: REPO },
+          workflow: "dev.incident",
+          when: "event.service == 'PTEST02'",
+          admission: {
+            dedupe_key: "incident:{{ event.service }}:{{ event.externalId }}",
+          },
+        },
+      ],
+      sourceSecrets: [{ sourceId: "checkout_pd", secrets: ["test-token-checkout_pd"] }],
+      cel: intakeCel,
+    });
+    if (!built.ok) throw Error(built.error.join(", "));
+    const directory: Pick<DirectoryView, "resolve" | "roles"> = {
+      resolve: () => ({ kind: "user", id: "unbound" }),
+      roles: () => [],
+    };
+    const matched = built.value.match(
+      {
+        source: { id: "checkout_pd", provider: "pagerduty", auth: "signature" },
+        deliveryId: "checkout_pd:inc_42",
+        type: "pagerduty.incident_triggered",
+        externalId: "inc_42",
+        title: "Checkout latency spike",
+        fields: { service: "PTEST02" },
+      },
+      directory,
+    );
+    expect(matched).toMatchObject({
+      request: {
+        dedupeKey: "checkout_pd:_template:incident:PTEST02:inc_42",
+      },
+    });
   });
 });
