@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createModelProxy,
+  DEFAULT_PRICE_TABLE,
+  estimateReserveUsd,
   loadPriceTableFile,
   type PriceTable,
   parsePriceTable,
@@ -411,5 +413,146 @@ describe("dollar budgets through the proxy", () => {
     expect(text).toContain("budget_exceeded");
     expect(text).not.toContain("never seen");
     expect(records.at(-1)?.outcome).toBe("cut_budget");
+  });
+});
+
+describe("built-in default price table", () => {
+  it("prices the common Anthropic, OpenAI and Gemini models with their cache rates", () => {
+    // Cache writes carry the longest TTL's rate (Anthropic 1h, 2x input): usage has no TTL.
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-sonnet-5-5")).toEqual({
+      inputPerMTok: 2,
+      outputPerMTok: 10,
+      cacheReadPerMTok: 0.1,
+      cacheWritePerMTok: 4,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-sonnet-5")).toMatchObject({
+      cacheReadPerMTok: 0.2,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-opus-5-5")).toEqual({
+      inputPerMTok: 4,
+      outputPerMTok: 20,
+      cacheReadPerMTok: 0.2,
+      cacheWritePerMTok: 8,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-opus-4-5-20251101")).toMatchObject({
+      inputPerMTok: 5,
+      outputPerMTok: 25,
+    });
+    // Opus 4 and 4.1 kept their higher list price.
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-opus-4-1-20250805")).toMatchObject({
+      inputPerMTok: 15,
+      outputPerMTok: 75,
+    });
+    // A cache read costs a fraction of the input rate, so a priced run is not charged the input
+    // rate for every cached token it reuses.
+    expect(priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-haiku-5-5")).toEqual({
+      inputPerMTok: 0.1,
+      outputPerMTok: 0.5,
+      cacheReadPerMTok: 0.01,
+      cacheWritePerMTok: 0.2,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "openai/gpt-6.2-sol")).toMatchObject({
+      inputPerMTok: 2,
+      outputPerMTok: 10,
+      cacheReadPerMTok: 0.1,
+    });
+    // The codex harness default has no list price of its own; it is charged GPT-6.2 Astra's.
+    expect(priceFor(DEFAULT_PRICE_TABLE, "openai/gpt-6.2")).toMatchObject({
+      inputPerMTok: 8,
+      outputPerMTok: 40,
+      cacheReadPerMTok: 0.4,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "openai/gpt-6.2-cyber")).toMatchObject({
+      inputPerMTok: 40,
+      outputPerMTok: 200,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "gemini/gemini-3.1-pro-preview")).toEqual({
+      inputPerMTok: 2,
+      outputPerMTok: 12,
+      cacheReadPerMTok: 0.2,
+    });
+    expect(priceFor(DEFAULT_PRICE_TABLE, "gemini/gemini-3-flash-preview")).toEqual({
+      inputPerMTok: 0.5,
+      outputPerMTok: 3,
+      cacheReadPerMTok: 0.05,
+    });
+  });
+
+  it("charges cached Gemini and Anthropic tokens at their cache rates", () => {
+    const flash = priceFor(DEFAULT_PRICE_TABLE, "gemini/gemini-3-flash-preview");
+    const sonnet = priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-sonnet-5-5");
+    if (!flash || !sonnet) throw new Error("expected built-in prices");
+    const million = 1_000_000;
+    expect(
+      usageCostUsd(flash, {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheTokens: million,
+        cacheReadTokens: million,
+      }),
+    ).toBeCloseTo(0.05, 10);
+    expect(
+      usageCostUsd(sonnet, {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheTokens: 2 * million,
+        cacheReadTokens: million,
+        cacheWriteTokens: million,
+      }),
+    ).toBeCloseTo(0.1 + 4, 10);
+  });
+
+  it("reserves input at the cache-write rate, so a write cannot settle past maxUsd", async () => {
+    const sonnet = priceFor(DEFAULT_PRICE_TABLE, "anthropic/claude-sonnet-5-5");
+    if (!sonnet) throw new Error("expected built-in prices");
+    // 300k input tokens: $0.60 at the input rate, $1.20 if all are written to the cache.
+    expect(estimateReserveUsd(sonnet, 300_000, 0)).toBeCloseTo(1.2, 10);
+    // OpenAI entries carry no write rate (the proxy reads no OpenAI write count): input rate only.
+    const sol = priceFor(DEFAULT_PRICE_TABLE, "openai/gpt-6.2-sol");
+    if (!sol) throw new Error("expected built-in prices");
+    expect(sol.cacheWritePerMTok).toBeUndefined();
+    expect(estimateReserveUsd(sol, 300_000, 0)).toBeCloseTo(0.6, 10);
+
+    const registry = new RunRegistry({ now: () => 1, prices: DEFAULT_PRICE_TABLE });
+    const handler = createModelProxy({
+      registry,
+      upstreams: { anthropic: UPSTREAM },
+      now: () => 1,
+      fetch: (async () =>
+        Response.json({
+          usage: { input_tokens: 0, output_tokens: 1, cache_creation_input_tokens: 300_000 },
+        })) as unknown as typeof fetch,
+    });
+    const token = await registry.issue({
+      runId: "r-cache-write",
+      providers: ["anthropic"],
+      models: ["*"],
+      budget: { maxTokens: 10_000_000, maxUsd: 1 },
+      expiresAt: 10_000,
+    });
+    // ~300k estimated input tokens (3 bytes per token): $0.60 fits $1, the $1.20 write does not.
+    const body = JSON.stringify({
+      model: "claude-sonnet-5-5",
+      max_tokens: 1,
+      messages: [{ role: "user", content: "x".repeat(900_000) }],
+    });
+    const res = await handler(
+      new Request("https://proxy.test/anthropic/v1/messages", {
+        method: "POST",
+        headers: { "x-api-key": token },
+        body,
+      }),
+    );
+    expect(res.status).toBe(402);
+    expect(registry.summary("r-cache-write")?.usd ?? 0).toBe(0);
+  });
+
+  it("names no exact model, so it adds no model to the judge catalog", () => {
+    expect(Object.keys(DEFAULT_PRICE_TABLE).filter((key) => !key.endsWith("*"))).toEqual([]);
+  });
+
+  it("leaves a model outside those families unpriced", () => {
+    expect(priceFor(DEFAULT_PRICE_TABLE, "acme/mystery-1")).toBeUndefined();
+    expect(priceFor(DEFAULT_PRICE_TABLE, "gemini/gemini-3-pro-image")).toBeUndefined();
   });
 });

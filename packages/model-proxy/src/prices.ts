@@ -20,6 +20,76 @@ export type PriceTable = Readonly<Record<string, ModelPrice>>;
 /** Default $0 price applied to unpriced models on local / self-hosted providers. */
 export const ZERO_PRICE: ModelPrice = Object.freeze({ inputPerMTok: 0, outputPerMTok: 0 });
 
+/**
+ * Built-in prices for the common Anthropic, OpenAI and Gemini models, in USD per million tokens.
+ *
+ * The model proxy enforces a run's `max_cost_usd` only for models it has a price for, so this
+ * table is what makes dollar caps work out of the box. A `--prices <file>` entry wins for every
+ * model it prices; `factory up --no-default-prices` drops the table for an operator who prices
+ * models only in their own file.
+ *
+ * The values are the vendors' standard list prices, read in December 2026 from
+ * https://platform.claude.com/docs/en/about-claude/pricing,
+ * https://developers.openai.com/api/docs/pricing and https://ai.google.dev/gemini-api/docs/pricing.
+ * Keys are version-scoped, because a family's price changes between versions (Opus 5.5 is
+ * $4/$20, Opus 5 is $5/$25, Opus 4.1 is $15/$75); a model outside them stays unpriced, so the
+ * startup warning still names it. Every key is a wildcard: the judge catalog offers a price
+ * table's exact model ids as judges, and only the operator's table should add to it.
+ *
+ * What the table cannot see is charged on the safe side or left as a known gap:
+ * - Cache writes: Anthropic's usage gives one write count without its TTL (5m or 1h), so every
+ *   write is charged the 1h rate, which overcharges 5m writes instead of undercounting 1h ones.
+ *   A request reserves its input at that write rate too, since any input token may be written.
+ *   OpenAI's entries leave out their write rate: the proxy reads no OpenAI write count, so those
+ *   writes settle as input, and a write rate would only make every OpenAI request over-reserve.
+ *   Gemini has no write charge.
+ * - Long prompts: the rates are the standard-context ones. A request over the vendor's threshold
+ *   (Claude Haiku 5.5 over 100k input tokens, OpenAI over 272k, Gemini Pro over 200k) is billed
+ *   higher than this table charges it.
+ */
+const listPrice = (
+  inputPerMTok: number,
+  outputPerMTok: number,
+  cacheReadPerMTok: number,
+  cacheWritePerMTok?: number,
+): ModelPrice => ({
+  inputPerMTok,
+  outputPerMTok,
+  cacheReadPerMTok,
+  ...(cacheWritePerMTok === undefined ? {} : { cacheWritePerMTok }),
+});
+
+export const DEFAULT_PRICE_TABLE: PriceTable = Object.freeze({
+  "anthropic/claude-opus-5-6*": listPrice(4, 20, 0.2, 8),
+  "anthropic/claude-opus-5-5*": listPrice(4, 20, 0.2, 8),
+  // Opus 5, and any other 5.x id the lines above don't name.
+  "anthropic/claude-opus-5*": listPrice(5, 25, 0.5, 10),
+  "anthropic/claude-opus-4-8*": listPrice(5, 25, 0.5, 10),
+  "anthropic/claude-opus-4-7*": listPrice(5, 25, 0.5, 10),
+  "anthropic/claude-opus-4-6*": listPrice(5, 25, 0.5, 10),
+  "anthropic/claude-opus-4-5*": listPrice(5, 25, 0.5, 10),
+  // Opus 4 and 4.1, and any other 4.x id the lines above don't name.
+  "anthropic/claude-opus-4*": listPrice(15, 75, 1.5, 30),
+  "anthropic/claude-sonnet-5-6*": listPrice(2, 10, 0.1, 4),
+  "anthropic/claude-sonnet-5-5*": listPrice(2, 10, 0.1, 4),
+  // Sonnet 5 reads its cache at $0.20, twice the 5.5 and 5.6 rate.
+  "anthropic/claude-sonnet-5*": listPrice(2, 10, 0.2, 4),
+  "anthropic/claude-sonnet-4*": listPrice(3, 15, 0.3, 6),
+  "anthropic/claude-haiku-5-5*": listPrice(0.1, 0.5, 0.01, 0.2),
+  "anthropic/claude-haiku-4-5*": listPrice(1, 5, 0.1, 2),
+  "openai/gpt-6.2-sol*": listPrice(2, 10, 0.1),
+  "openai/gpt-6.2-astra*": listPrice(8, 40, 0.4),
+  "openai/gpt-6.2-cyber*": listPrice(40, 200, 2),
+  // `gpt-6.2` itself, the codex harness default: OpenAI lists no such alias, so it is charged
+  // Astra's rates, the highest of the general GPT-6.2 models, rather than left without a dollar cap.
+  "openai/gpt-6.2*": listPrice(8, 40, 0.4),
+  "openai/gpt-6.1-terra*": listPrice(1, 5, 0.05),
+  "openai/gpt-6-luna*": listPrice(0.1, 0.5, 0.01),
+  // Text, image and video input; audio input costs more. Gemini 3 Pro is no longer listed.
+  "gemini/gemini-3.1-pro*": listPrice(2, 12, 0.2),
+  "gemini/gemini-3-flash*": listPrice(0.5, 3, 0.05),
+});
+
 /** Either a unified `PriceTable` or the legacy `Record<string, Price>` shape. */
 export type PriceInput = Readonly<Record<string, ModelPrice | Price>>;
 
@@ -539,7 +609,9 @@ export function estimateReserveUsd(
   estInputTokens: number,
   maxOutputTokens: number,
 ): number {
-  return (estInputTokens * price.inputPerMTok + maxOutputTokens * price.outputPerMTok) / 1_000_000;
+  // Any input token can settle as a cache write, so reserve at the higher of the two rates.
+  const inputRate = Math.max(price.inputPerMTok, price.cacheWritePerMTok ?? 0);
+  return (estInputTokens * inputRate + maxOutputTokens * price.outputPerMTok) / 1_000_000;
 }
 
 /** USD cost for settled (or streaming) token usage, using cache rates when configured. */

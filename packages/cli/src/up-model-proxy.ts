@@ -57,7 +57,9 @@ import {
   createModelProxy,
   type LeaseTokenRecord,
   loadPriceTableFile,
+  type ModelPrice,
   normalizePriceTable,
+  type Price,
   type PriceInput,
   type PriceTable,
   type PriceTableResult,
@@ -348,6 +350,69 @@ export type UnpricedModelsReport = {
   /** True when at least one `max_cost_usd` workflow has an agent stage with no explicit model. */
   readonly hasUnspecifiedModels: boolean;
 };
+
+/**
+ * The price table `factory up` hands to the model proxy and the cost estimator. The operator's
+ * prices (the `--prices <file>` table, else the runtime's own) win for every model they price;
+ * the built-in table answers only for the models they don't. Passing no built-in table (from
+ * `--no-default-prices`) leaves the operator's prices alone.
+ *
+ * The result is one table, because every consumer (proxy, estimator, judge) reads one, and it
+ * answers each model as a lookup of the operator's prices first and the built-in ones second
+ * would. A built-in key an operator key covers whole is dropped. A bare operator wildcard ranks
+ * below a vendor-qualified built-in wildcard in `priceFor`, so where it only narrows one
+ * (`claude-sonnet-5-5*` inside `anthropic/claude-sonnet-5*`) it is repeated under that vendor,
+ * unless an operator wildcard for that vendor already answers its models first.
+ */
+export function resolvePriceTable(
+  builtIn: PriceInput | undefined,
+  runtime: PriceInput | undefined,
+  file: PriceTable | undefined,
+): PriceInput | undefined {
+  const operator = file ?? runtime;
+  if (!builtIn || !operator) return operator ?? builtIn;
+  const keys = Object.keys(operator).map((key) => ({ key, ...priceKey(key) }));
+  const kept: Record<string, ModelPrice | Price> = {};
+  const repeated: Record<string, ModelPrice | Price> = {};
+  for (const [builtInKey, builtInPrice] of Object.entries(builtIn)) {
+    const b = priceKey(builtInKey);
+    if (keys.some((o) => coversAll(o, b))) continue;
+    kept[builtInKey] = builtInPrice;
+    if (b.vendor === undefined || !b.wildcard) continue;
+    for (const o of keys) {
+      if (o.vendor !== undefined || !o.wildcard || !o.name.startsWith(b.name)) continue;
+      const answered = keys.some(
+        (q) => q.vendor === b.vendor && q.wildcard && o.name.startsWith(q.name),
+      );
+      const price = operator[o.key];
+      if (!answered && price) repeated[`${b.vendor}/${o.key}`] = price;
+    }
+  }
+  return { ...kept, ...repeated, ...operator };
+}
+
+/** A price key's parts: `anthropic/claude-sonnet-*` is vendor anthropic, wildcard `claude-sonnet-`. */
+type PriceKey = { readonly vendor?: string; readonly name: string; readonly wildcard: boolean };
+
+function priceKey(key: string): PriceKey {
+  const wildcard = key.endsWith("*");
+  const body = wildcard ? key.slice(0, -1) : key;
+  const slash = body.indexOf("/");
+  return slash < 0
+    ? { name: body, wildcard }
+    : { vendor: body.slice(0, slash), name: body.slice(slash + 1), wildcard };
+}
+
+/**
+ * Whether operator key `o` prices every model built-in key `b` prices (`*` prices them all). A
+ * bare wildcard also matches the qualified id in `priceFor`, so `anth*` covers `anthropic/...`.
+ */
+function coversAll(o: PriceKey, b: PriceKey): boolean {
+  if (o.vendor !== undefined && o.vendor !== b.vendor) return false;
+  if (!o.wildcard) return !b.wildcard && o.name === b.name;
+  const qualified = b.vendor === undefined ? b.name : `${b.vendor}/${b.name}`;
+  return b.name.startsWith(o.name) || (o.vendor === undefined && qualified.startsWith(o.name));
+}
 
 /** Loads and validates a `--prices <file>` JSON price table relative to `cwd`. */
 export function loadPricesFile(filePath: string, cwd: string): PriceTableResult {
