@@ -8,6 +8,7 @@
  * | Configured by | Wires | Secrets |
  * |---|---|---|
  * | `integrations.slack` (`team`) | the Slack app (up-people.ts); Slack sources with `filter.transport: webhook` also use push intake | `slack.app_token`, `slack.bot_token`; webhook sources also `intake.<source>.signing_secret` |
+ * | `integrations.jira` (`source`, `origin`, `site_id`, `project_id`) | Jira webhook intake (up-intake.ts) | `intake.<source>.signing_secret` (one line), `jira.email`, `jira.api_token` |
  * | a `sentry.*`, `pagerduty.*` or `linear.*` intake source with an id | push intake (up-intake.ts): the webhook listener (`--hooks-port`), the relay | `intake.<source>.signing_secret` (one per line, for rotation) |
  * | `github.issue_comment` with an id | GitHub polling and signed webhooks | optional `intake.<source>.signing_secret` for webhooks |
  * | `integrations.relay` (`origin`, `endpoints`) | the relay client for those sources | `relay.<source>.private_key` (PEM, or the PEM in base64) |
@@ -29,6 +30,7 @@ import type { Integrations, McpGrant } from "@agentrail/contracts";
 import { GITHUB_ISSUE_COMMENT, type SourceSecrets, type WorkSourceConfig } from "@agentrail/intake";
 import { LINEAR_SESSION_CREATED, LINEAR_SESSION_PROMPTED } from "@agentrail/linear";
 import type { CompiledFactory } from "@agentrail/workflow";
+import { compileJiraSource, type JiraIntakeSettings } from "./up-jira.ts";
 import type { McpUpstream } from "./up-mcp.ts";
 import type { SecretStore } from "./up-secrets.ts";
 
@@ -65,6 +67,7 @@ export type WebhookSettings = { id: string; url: string; secret: Uint8Array };
 
 export type IntegrationSettings = {
   slack?: SlackSettings;
+  jira?: JiraIntakeSettings;
   /** The push sources (Sentry, PagerDuty, Linear, GitHub comments, webhook Slack) and their signing secrets. */
   push?: {
     sources: WorkSourceConfig[];
@@ -346,6 +349,61 @@ export async function loadIntegrations(input: {
       `intake sources ${[...new Set(slackWebhooks.map((s) => s.id ?? s.type))].join(", ")} take Slack webhooks, and factory up listens for none: pass --hooks-port <n>`,
     );
 
+  const jiraSources = input.sources.filter((s) => s.type === "jira.issue");
+  if (config.jira) {
+    const named = input.sources.find((s) => s.id === config.jira?.source);
+    if (!named)
+      throw new Error(
+        `integrations.jira names the intake source ${config.jira.source}, which factory.yaml doesn't define`,
+      );
+    if (named.type !== "jira.issue")
+      throw new Error(
+        `integrations.jira names the intake source ${config.jira.source}, which is a ${named.type} source: it must be a jira.issue source`,
+      );
+    const source = compileJiraSource(named);
+    if (!wirePush)
+      warnings.push(
+        `intake sources ${source.id} take Jira webhooks; --local and --forge receive nothing`,
+      );
+    else if (!input.hooks)
+      warnings.push(
+        `intake sources ${source.id} take Jira webhooks, and factory up listens for none: pass --hooks-port <n>`,
+      );
+    else {
+      const signingName = `intake.${source.id}.signing_secret`;
+      const signing = await secrets().get(signingName);
+      if (signing === undefined) missing.push(signingName);
+      const lines = (signing ?? "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (signing !== undefined && lines.length !== 1)
+        throw new Error(
+          `the secret ${signingName} in ${secrets().where} must be one non-empty line`,
+        );
+      const email = await need("jira.email");
+      const apiToken = await need("jira.api_token");
+      if (lines.length === 1 && email && apiToken)
+        out.jira = {
+          source,
+          origin: config.jira.origin,
+          siteId: config.jira.site_id,
+          projectId: config.jira.project_id,
+          hmacSecret: lines[0] as string,
+          email,
+          apiToken,
+        };
+    }
+    const extra = jiraSources.filter((s) => s.id !== source.id);
+    if (extra.length)
+      warnings.push(
+        `intake sources ${extra.map((s) => s.id ?? s.type).join(", ")} are jira.issue sources that integrations.jira doesn't name; they receive nothing`,
+      );
+  } else if (jiraSources.length)
+    warnings.push(
+      `intake sources ${jiraSources.map((s) => s.id ?? s.type).join(", ")} need integrations.jira in factory.yaml; they receive nothing`,
+    );
+
   // MCP: the servers, and what the profiles grant. Without integrations.mcp, as before, a
   // profile's MCP servers are not given to its agents.
   const grants = profileGrants(input.factory);
@@ -453,4 +511,4 @@ export async function loadIntegrations(input: {
 
 /** Whether anything Wave 3 wires (beyond the context service) is configured. */
 export const anyIntegration = (s: IntegrationSettings) =>
-  Boolean(s.slack || s.push || s.mcp || s.webPush || s.webhooks?.length);
+  Boolean(s.slack || s.jira || s.push || s.mcp || s.webPush || s.webhooks?.length);

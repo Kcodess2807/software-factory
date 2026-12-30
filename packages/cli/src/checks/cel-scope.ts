@@ -61,6 +61,18 @@ const PULL_REQUEST: CelShape = fromValue({
   author: "",
 });
 
+/** What Jira intake binds as `event` for a `jira.issue` source (`up-intake.ts`). */
+const JIRA_EVENT: CelShape = fromValue({
+  type: "",
+  source: "",
+  externalId: "",
+  issueId: "",
+  statusId: "",
+  title: "",
+  url: "",
+  labels: [""],
+});
+
 const runLevel = (): Shapes => ({
   work: work(),
   change: BUILTIN.change,
@@ -438,7 +450,17 @@ export function scopeAt(
         };
       } else if (section === "intake") {
         // Intake sees the inbound event and the work item it would create.
-        built = { shapes: { event: BUILTIN.event, work: work() }, hints: new Map() };
+        // Index raw `spec.intake.sources` so `extends` merging cannot shift source indices.
+        const intake = isRec(spec.intake) ? spec.intake : {};
+        const sources = Array.isArray(intake.sources) ? intake.sources : [];
+        const source = sources[Number(seg[3])];
+        built = {
+          shapes: {
+            event: isRec(source) && source.type === "jira.issue" ? JIRA_EVENT : BUILTIN.event,
+            work: work(),
+          },
+          hints: new Map(),
+        };
       } else if (section === "stages") {
         const { id, field } = stageAt(data, path);
         built = stageScope(world, flow, id === undefined ? undefined : flow.stages.get(id), field);
@@ -470,7 +492,9 @@ export function scopeAt(
           ? { shapes: { work: work() }, hints: new Map() }
           : isRec(source) && source.type === "github.pull_request"
             ? { shapes: { event: BUILTIN.event, pr: PULL_REQUEST }, hints: new Map() }
-            : { shapes: { event: BUILTIN.event, work: work() }, hints: new Map() };
+            : isRec(source) && source.type === "jira.issue"
+              ? { shapes: { event: JIRA_EVENT, work: work() }, hints: new Map() }
+              : { shapes: { event: BUILTIN.event, work: work() }, hints: new Map() };
       break;
     }
     case "ModelRouter":

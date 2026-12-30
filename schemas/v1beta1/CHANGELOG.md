@@ -2,6 +2,12 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (Jira webhook intake)
+
+Additive, so every document that validated before still does. `factory.schema.json`'s
+`Integrations` accepts optional `jira`: one Cloud site (`origin`, `site_id`, `project_id`) behind
+the `jira.issue` intake source named by `source`. Secrets stay in the credential store.
+
 ## Domain workflows, earned autonomy and enterprise intake
 
 Workflow declarations can pin child input schemas, require capabilities, name a change calendar and tighten iteration or total loop budgets. Compilers require a positive iteration bound after resolving overlays. Older loop and approval records remain readable. A legacy approval with no authority snapshot requires human authorization before automatic submission.

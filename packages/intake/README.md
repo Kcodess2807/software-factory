@@ -43,6 +43,10 @@ bunx vitest run packages/intake
 bun test packages/intake
 ```
 
+## Jira Cloud webhooks
+
+`createJiraBridge` verifies an admin webhook (`X-Hub-Signature: sha256=…` HMAC of the raw body), reads the canonical issue (`fields=project,status,summary,updated,labels`), and admits work once per issue. `factory up` always passes the source's `filter.label` or `filter.labels`. An issue without that label does not set `state.admission`, so labelling it later can still start a run. Hosted callers that omit `labels` keep any-issue admission. Only the canonical title is copied onto the work item.
+
 ### Pull requests as work
 
 A plain `github.pull_request` source stays verify-only. The two types above submit a pull request to an agent workflow instead, through `Coordinator.submitWorkItem`. The first matching source wins.
