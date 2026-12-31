@@ -876,6 +876,7 @@ spec: { kind: command, run: "{{ runner.verify_commands.test_python }}", timeout:
       const repo = repoOf({
         "package.json": JSON.stringify({
           name: "fixture",
+          ...(pm === "npm" && { packageManager: "npm@10.0.0" }),
           workspaces: ["child"],
           dependencies: { "fixture-child": pm === "bun" ? "workspace:*" : "*" },
           scripts: { postinstall: "touch lifecycle-ran", test: "sh ./check.sh" },
@@ -885,6 +886,7 @@ spec: { kind: command, run: "{{ runner.verify_commands.test_python }}", timeout:
       });
       const flags = pm === "bun" ? ["--lockfile-only"] : ["--package-lock-only", "--offline"];
       execFileSync(pm, ["install", "--ignore-scripts", ...flags], { cwd: repo.dir, stdio: "pipe" });
+      if (pm === "npm") repo.write({ "yarn.lock": "# left over from a migration\n" });
       expect((await initFull(repo, "--no-editor")).code).toBe(0);
       repo.init();
       repo.commit("init");
@@ -893,7 +895,7 @@ spec: { kind: command, run: "{{ runner.verify_commands.test_python }}", timeout:
       expect(JSON.parse(out.stdout).gates).toContainEqual(
         expect.objectContaining({ gate: "tests", result: "pass" }),
       );
-    });
+    }, 30_000);
   }
 
   it("keeps local baseline passing without a lockfile or dependencies", async () => {

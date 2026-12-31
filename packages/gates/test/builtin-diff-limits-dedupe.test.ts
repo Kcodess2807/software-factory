@@ -105,9 +105,12 @@ diff --git a/src/app.ts b/src/app.ts
   it("detects test renames and disabled or focused tests across starter languages", async () => {
     const snippets = [
       ["__tests__/app.js", "describe.skip.each([])"],
+      ["__tests__/table.js", "it.skip.each`table`"],
+      ["suite.test.js", "fdescribe('focused')"],
       ["app.test.ts", "it.only('one')"],
       ["parser_test.go", "t.Skip()"],
       ["test_app.py", "@pytest.mark.skip"],
+      ["test_parser.py", "@unittest.skip('parser')"],
       ["src/lib.rs", "#[ignore]"],
     ] as const;
     const change = makeChange({

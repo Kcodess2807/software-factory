@@ -16,15 +16,21 @@ const legacyBunSetup =
 
 const bunInstall =
   "if [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --frozen-lockfile --ignore-scripts; fi";
-const nodeInstall = `if [ -f pnpm-lock.yaml ]; then
+// Match init's packageManager precedence. A stale lockfile from an earlier
+// package manager must not switch the installer for a declared project.
+const nodeInstall = `pm=""
+if [ -f package.json ]; then
+  pm=$(node -p 'String(JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).packageManager || "").match(/^(npm|pnpm|yarn)@[0-9]/)?.[1] || ""') || exit 1
+fi
+if [ "\${pm:-pnpm}" = pnpm ] && [ -f pnpm-lock.yaml ]; then
   pnpm install --frozen-lockfile --ignore-scripts
-elif [ -f yarn.lock ]; then
+elif [ "\${pm:-yarn}" = yarn ] && [ -f yarn.lock ]; then
   if grep -q '^__metadata:' yarn.lock; then
     YARN_ENABLE_SCRIPTS=false yarn install --immutable --mode=skip-build
   else
     yarn install --frozen-lockfile --ignore-scripts
   fi
-elif [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+elif [ "\${pm:-npm}" = npm ] && { [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; }; then
   npm ci --ignore-scripts --no-audit --no-fund
 fi`;
 
