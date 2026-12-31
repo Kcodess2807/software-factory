@@ -377,6 +377,11 @@ describe("messages", () => {
       "@Ann Marie wait",
       "@👩‍💻 wait",
       "@@Ann wait",
+      "FYI:@👩‍💻 wait",
+      "-@Unknown stop",
+      "x@Unknown stop",
+      "a/@Unknown stop",
+      "`open @Unknown stop",
       "@Ann and @Anna wait",
       "please @Unknown help",
       "(@Unknown) help",
@@ -385,6 +390,12 @@ describe("messages", () => {
     expect(send("please @Unknown help", null)).toHaveProperty("why");
     expect(send("@👩‍💻 check", null)).toHaveProperty("why");
     expect(send("wait @ noon", null)).toEqual({ to: "current" });
+    // Typing right in front of the chosen name never turns it into a message to everyone
+    for (const before of ["-", ":", "/", ".", "x", "me."])
+      expect(send(`${before}@Ann wait`)).not.toEqual({ to: "current" });
+    // What looks like an address of a known name is not taken for a mail address
+    expect(send("x@Ann.example.com wait", null)).toHaveProperty("why");
+    expect(send("(me@example.com), https://example.com/@user", null)).toEqual({ to: "current" });
     // An address and a package in backticks are not mentions
     expect(send("mail me@example.com about `@types/node`", null)).toEqual({ to: "current" });
   });

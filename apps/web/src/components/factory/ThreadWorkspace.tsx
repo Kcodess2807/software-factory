@@ -1023,7 +1023,14 @@ function Transcript({
 
 /* ------------------------------------------------------------------ actions on the run */
 
-export type Outcome = { ok: boolean; text: string; unknown?: boolean };
+export type Outcome = {
+  ok: boolean;
+  text: string;
+  /** Nobody knows whether it arrived */
+  unknown?: boolean;
+  /** The draft it was sent from, to retire once it is known to have arrived */
+  draft?: string;
+};
 type Sending = { busy: boolean; outcome: Outcome | null };
 const QUIET: Sending = { busy: false, outcome: null };
 
@@ -1031,7 +1038,7 @@ const QUIET: Sending = { busy: false, outcome: null };
  * One request per run at a time. An owner's pending state says nothing about what is pending, so it
  * can only be read as an answer while there is a single request it can be about.
  */
-function useClaim(run: string, what: string) {
+function useClaim(run: RunId, what: string) {
   const [holder, set] = useKept(keyOf("flight", run), "");
   const drop = useCallback(() => set((now) => (now === what ? "" : now)), [set, what]);
   return {
@@ -1048,16 +1055,22 @@ function useClaim(run: string, what: string) {
   };
 }
 
+const ARRIVED = "You confirmed that it arrived.";
+
 /**
  * Sends one action at a time for the draft kept under `key`. The answer goes to that draft's own
  * run, whatever is on screen by then. Only a refusal with a code is known to have changed nothing.
  * Any other failure may hide a request that arrived, so nothing more is sent until the person has
  * looked and says so.
  */
-export function useSend(onAct: Act, runId: RunId, run: string, key: string) {
+export function useSend(onAct: Act, runId: RunId, key: string) {
   const [{ busy, outcome }, set] = useKept<Sending>(keyOf("send", key), QUIET);
-  const claim = useClaim(run, keyOf("send", key));
-  const send = async (request: RunActionRequest, accepted: string): Promise<boolean> => {
+  const claim = useClaim(runId, keyOf("send", key));
+  const send = async (
+    request: RunActionRequest,
+    accepted: string,
+    draft: string,
+  ): Promise<boolean> => {
     if (outcome?.unknown || !claim.take()) return false;
     set(() => ({ busy: true, outcome: null }));
     let next: Outcome;
@@ -1075,7 +1088,7 @@ export function useSend(onAct: Act, runId: RunId, run: string, key: string) {
         text: "The connection dropped before the factory answered, so this may have arrived.",
       };
     }
-    set(() => ({ busy: false, outcome: next }));
+    set(() => ({ busy: false, outcome: { ...next, draft } }));
     claim.drop();
     return next.ok;
   };
@@ -1084,8 +1097,16 @@ export function useSend(onAct: Act, runId: RunId, run: string, key: string) {
     outcome,
     /** Something is on its way, or nobody knows whether it arrived */
     blocked: busy || claim.elsewhere || outcome?.unknown === true,
+    elsewhere: claim.elsewhere,
     send,
-    settle: () => set(() => QUIET),
+    /** The person has looked: it isn't there */
+    lost: () => set(() => QUIET),
+    /** The person has looked: it is there */
+    arrived: () =>
+      set((now) => ({
+        busy: false,
+        outcome: { ...now.outcome, ok: true, text: ARRIVED, unknown: false },
+      })),
   };
 }
 
@@ -1093,12 +1114,14 @@ export function OutcomeNote({
   outcome,
   state,
   onReload,
-  onSettle,
+  onArrived,
+  onLost,
 }: {
   outcome: Outcome | null;
   state: ViewState;
   onReload: () => void;
-  onSettle: () => void;
+  onArrived: () => void;
+  onLost: () => void;
 }) {
   const [reloaded, setReloaded] = useState(false);
   if (!outcome) return null;
@@ -1125,19 +1148,25 @@ export function OutcomeNote({
           Reload
         </Button>
       )}
-      {outcome.unknown && reloaded && (
-        <Button
-          size="sm"
-          variant="ghost"
-          disabled={state.loading || state.error !== null}
-          onClick={() => {
-            setReloaded(false);
-            onSettle();
-          }}
-        >
-          It didn't arrive
-        </Button>
-      )}
+      {outcome.unknown &&
+        reloaded &&
+        [
+          { label: "It arrived", choose: onArrived },
+          { label: "It didn't arrive", choose: onLost },
+        ].map(({ label, choose }) => (
+          <Button
+            key={label}
+            size="sm"
+            variant="ghost"
+            disabled={state.loading || state.error !== null}
+            onClick={() => {
+              setReloaded(false);
+              choose();
+            }}
+          >
+            {label}
+          </Button>
+        ))}
     </div>
   );
 }
@@ -1174,12 +1203,12 @@ export const nextHandoff = (
  */
 export function useHandoff(
   state: ViewState,
-  run: string,
-  what: string,
+  runId: RunId,
+  key: string,
   onAccepted: (text: string) => void,
 ) {
-  const [now, set] = useKept<Handoff>(keyOf("handoff", run, what), NOTHING);
-  const { elsewhere, take, drop } = useClaim(run, keyOf("handoff", what));
+  const [now, set] = useKept<Handoff>(keyOf("handoff", key), NOTHING);
+  const { elsewhere, take, drop } = useClaim(runId, keyOf("handoff", key));
   const { loading, pending, error } = state;
   useEffect(() => {
     set((h) => nextHandoff(h, { loading, pending, error }));
@@ -1216,7 +1245,13 @@ export function useHandoff(
     },
     /** The person doesn't wait any longer. It may still have arrived. */
     stopWaiting: () => set((h) => (h.phase === "sent" ? { ...h, phase: "unsure" } : h)),
-    settle: () => set((h) => (h.phase === "unsure" ? NOTHING : h)),
+    elsewhere,
+    lost: () => set((h) => (h.phase === "unsure" ? NOTHING : h)),
+    arrived: () => {
+      if (now.phase !== "unsure") return;
+      set(() => NOTHING);
+      onAccepted(now.text);
+    },
   };
 }
 
@@ -1258,7 +1293,7 @@ function DecisionCard({
   const keep = keyOf("answer", run, question.questionId);
   const [answer, write] = useKept(keep, "");
   const setAnswer = (text: string) => write(() => text);
-  const { busy, blocked, outcome, send, settle } = useSend(onAct, runId, run, keep);
+  const { busy, blocked, outcome, send, arrived, lost } = useSend(onAct, runId, keep);
   const options = question.options ?? [];
   // An accepted answer stays as it is until the run shows it and this card goes away
   const off = !canAnswer || locked || blocked || outcome?.ok === true;
@@ -1267,6 +1302,7 @@ function DecisionCard({
     await send(
       { kind: "answer", questionId: question.questionId, text: answer },
       "Answer sent. The agent picks it up when the run resumes.",
+      answer,
     );
   };
   return (
@@ -1315,7 +1351,13 @@ function DecisionCard({
       {!canAnswer && (
         <p className="sf-muted">You can't answer this run's questions. Its requester can.</p>
       )}
-      <OutcomeNote outcome={outcome} state={state} onReload={onReload} onSettle={settle} />
+      <OutcomeNote
+        outcome={outcome}
+        state={state}
+        onReload={onReload}
+        onArrived={arrived}
+        onLost={lost}
+      />
       <Button disabled={off || !answer.trim()} loading={busy} onClick={() => void submit()}>
         Submit answer
       </Button>
@@ -1385,13 +1427,10 @@ function Composer({
   // A question is never one keystroke away from being guidance, so each has a draft of its own
   const [guidance, writeGuidance] = useKept(keyOf("act", runKey), "");
   const [question, writeQuestion] = useKept(keyOf("ask", runKey), "");
-  const { busy, blocked, outcome, send, settle } = useSend(
-    onAct,
-    detail.run.id,
-    runKey,
-    keyOf("act", runKey),
-  );
-  const asked = useHandoff(state, runKey, "ask", (text) =>
+  const sending = useSend(onAct, detail.run.id, keyOf("act", runKey));
+  const { busy, blocked, outcome, send } = sending;
+  const retire = (sent: string | undefined) => writeGuidance((now) => (now === sent ? "" : now));
+  const asked = useHandoff(state, detail.run.id, keyOf("ask", runKey), (text) =>
     writeQuestion((now) => (now === text ? "" : now)),
   );
   // Two pastes can arrive before the owner has re-rendered, so remember what was asked for last
@@ -1404,9 +1443,8 @@ function Composer({
   const mode: ComposerMode = asking ? "ask" : run.status === "blocked" ? "blocked" : "live";
   const targets = liveAttempts(detail);
   const stop = blockedAt(detail);
-  // Only an agent's stage that failed a check takes guidance. Where the kind isn't told, try.
-  const guidable =
-    run.blocked?.reason === "gate_failed" && (stop?.kind === undefined || stop.kind === "agent");
+  // Only an agent's stage that failed a check takes guidance
+  const guidable = run.blocked?.reason === "gate_failed" && stop?.kind === "agent";
   const names = targets.map((t) => stageName(t.stage)).join(", ");
   const target =
     mode === "blocked"
@@ -1426,7 +1464,9 @@ function Composer({
   const text = asking ? question : guidance;
   const hold =
     holdReason(guard, state, asking && asked.refused) ??
-    (state.pending && !asked.waiting ? "Waiting for the last request to finish." : null);
+    ((state.pending && !asked.waiting) || (asking ? asked.elsewhere : sending.elsewhere)
+      ? "Waiting for the last request to finish."
+      : null);
   const why =
     hold ??
     (asking
@@ -1470,7 +1510,7 @@ function Composer({
       next_turn: "Accepted. The agent gets it when its turn ends.",
       interrupt: "Accepted. The running turn is being stopped.",
     }[intent];
-    if (await send(request, accepted)) writeGuidance((now) => (now === text ? "" : now));
+    if (await send(request, accepted, text)) retire(text);
   };
 
   return (
@@ -1592,10 +1632,20 @@ function Composer({
           outcome={asked.unsure}
           state={state}
           onReload={onReload}
-          onSettle={asked.settle}
+          onArrived={asked.arrived}
+          onLost={asked.lost}
         />
       ) : (
-        <OutcomeNote outcome={outcome} state={state} onReload={onReload} onSettle={settle} />
+        <OutcomeNote
+          outcome={outcome}
+          state={state}
+          onReload={onReload}
+          onArrived={() => {
+            retire(outcome?.draft);
+            sending.arrived();
+          }}
+          onLost={sending.lost}
+        />
       )}
     </div>
   );
@@ -1835,7 +1885,9 @@ function PlanPanel({
   const [kept, write] = useKept<PlanDraft | null>(keyOf("plan", runKey), null);
   const [said, setSaid] = useState("");
   const dragging = useRef<string | null>(null);
-  const saving = useHandoff(state, runKey, "plan", () => write((d) => d && { ...d, saved: true }));
+  const saving = useHandoff(state, detail.run.id, keyOf("plan", runKey), () =>
+    write((d) => d && { ...d, saved: true }),
+  );
 
   const current =
     plan?.type === "text/spec" &&
@@ -1880,7 +1932,7 @@ function PlanPanel({
     }));
   };
   const edit = (next: (steps: readonly Step[]) => readonly Step[], what: string) => {
-    change((d) => ({ ...d, steps: next(reconcile(d.steps, steps)), rename: null }));
+    change((d) => ({ ...d, steps: next(reconcile(d.steps, steps)) }));
     setSaid(what);
   };
   const move = (step: Step, to: number) => {
@@ -2061,6 +2113,7 @@ function PlanPanel({
                               const next = rename.text.trim();
                               if (!next || next === s.label)
                                 return change((d) => ({ ...d, rename: null }));
+                              change((d) => ({ ...d, rename: null }));
                               edit(
                                 (all) =>
                                   all.map((x) => (x.id === s.id ? { ...x, label: next } : x)),
@@ -2114,12 +2167,18 @@ function PlanPanel({
                               size="sm"
                               label={`Remove ${s.label}`}
                               icon={<Icon name="close" size={14} />}
-                              onClick={() =>
+                              onClick={() => {
+                                // What was being typed about this step goes with it, and nothing else
+                                change((d) => ({
+                                  ...d,
+                                  rename: d.rename?.id === s.id ? null : d.rename,
+                                  remark: d.remark?.id === s.id ? null : d.remark,
+                                }));
                                 edit(
                                   (all) => all.filter((x) => x.id !== s.id),
                                   `Removed ${s.label}`,
-                                )
-                              }
+                                );
+                              }}
                             />
                           </>
                         )}
@@ -2291,7 +2350,8 @@ function PlanPanel({
             outcome={saving.unsure}
             state={state}
             onReload={onReload}
-            onSettle={saving.settle}
+            onArrived={saving.arrived}
+            onLost={saving.lost}
           />
           {saving.refused && (
             <p className="sf-fx-note sf-s" data-s="fail" role="alert">
@@ -2575,8 +2635,16 @@ export function ThreadWorkspace(props: Props) {
   // While something runs, a meter of anything else would be read as its own
   const running = liveAttempts(detail);
   const isMeasured = (a: Started) => context && stageKey(a.stage) === stageKey(context.stage);
-  const over = running.length === 0 && latest !== undefined;
-  const measured = running.some(isMeasured) || (over && isMeasured(latest)) ? context : null;
+  const measured =
+    running.some(isMeasured) || (running.length === 0 && latest && isMeasured(latest))
+      ? context
+      : null;
+  // A person who has taken the attempt over hasn't ended it
+  const over =
+    measured !== null &&
+    ["done", "failed", "canceled", "ended"].includes(
+      attemptStates(detail).get(stageKey(measured.stage)) ?? "",
+    );
   const choose = (next: Mode) => {
     setMode(next);
     const offered = choicesFor(choices, scope.repo, next).filter((c) => c.unavailable === null);

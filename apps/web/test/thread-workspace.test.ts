@@ -516,7 +516,16 @@ describe("what may be sent, and when", () => {
   });
 
   it("offers guidance for a failed check only, not for every kind of block", () => {
-    const blocked = detailOf("r_a14");
+    const demo = detailOf("r_a14");
+    // As the coordinator records it: a block names the stage it stands at
+    const blocked = {
+      ...demo,
+      events: demo.events.map((e) =>
+        e.type === "run.status_changed" && e.payload.to === "blocked"
+          ? { ...e, payload: { ...e.payload, stage: { id: "implement", attempt: 3 } } }
+          : e,
+      ),
+    } as RunDetailResponse;
     const budget = {
       ...blocked,
       run: { ...blocked.run, blocked: { reason: "budget_exceeded" } },
@@ -536,6 +545,10 @@ describe("what may be sent, and when", () => {
     const late = { ...blocked, events: [...blocked.events, stopped] } as never;
     expect(blockedAt(late)).toEqual({ stage, kind: "verify_live" });
     expect(html({ detail: late })).toContain("can&#x27;t unblock this");
+    // The coordinator refuses guidance when the run doesn't say where it stopped
+    const untold = { ...stopped, payload: { ...stopped.payload, stage: undefined } };
+    const nowhere = { ...blocked, events: [...blocked.events, untold] } as never;
+    expect(html({ detail: nowhere })).toContain("can&#x27;t unblock this");
   });
 
   it("passes on a choice only while it is offered for the mode on screen", () => {
@@ -685,6 +698,13 @@ describe("the context window", () => {
     const out = html({ detail: done, context: meter({ stage: last.payload.stage }) });
     expect(out).toContain('role="meter"');
     expect(out).toContain("· ended");
+    // Under a person's control an attempt goes on. Only guidance has to wait.
+    const lease = liveAttempts(live)[0]?.leaseId;
+    const control = { leaseId: lease, controlId: "c", state: "held" };
+    const taken = { ...live, sandbox: { leaseId: lease, commandControl: true, control } } as never;
+    const controlled = html({ detail: taken, context: meter() });
+    expect(controlled).toContain('role="meter"');
+    expect(controlled).not.toContain("· ended");
     // Beside a running branch, a finished attempt has no meter, though it started last
     const more = (type: string, payload: object) => ({
       type,

@@ -763,21 +763,30 @@ export const mentionAt = (text: string, caret: number): string | undefined =>
 
 /** What may stand right after a name: the end, a space, or punctuation that ends there. */
 const ENDS = /^[.,;:!?)\]}"'’”]*(?:\s|$)/u;
-const IN_A_WORD = /[\p{L}\p{N}_`./:-]$/u;
+const OPENS = /^[("'“‘[{<]+/u;
+const LINK = /^[a-z][a-z\d+.-]*:\/\//i;
+const MAILBOX = /^[\p{L}\p{N}_.+-]*[\p{L}\p{N}_]$/u;
+const DOMAIN = /^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+[.,;:!?)\]}"'’”>]*$/u;
 
 /**
- * Every @ in a text that addresses somebody, with the longest known name that stands there in full,
- * or null. An @ inside a word, an address or backticks, or followed by a space, addresses nobody.
+ * Every @ in a text that may address somebody, with the longest known name that stands there in
+ * full, or null. Only a whole mail address, a link, code in backticks and an @ on its own are
+ * known to address nobody. Whatever else stands before an @, it counts.
  */
 export function mentionsIn(text: string, names: readonly string[]): (string | null)[] {
+  const plain = text.replace(/`[^`]*`/g, (code) => " ".repeat(code.length));
   const found: (string | null)[] = [];
-  for (let at = text.indexOf("@"); at >= 0; at = text.indexOf("@", at + 1)) {
-    const rest = text.slice(at + 1);
-    if (IN_A_WORD.test(text.slice(0, at)) || rest === "" || /^\s/.test(rest)) continue;
+  for (let at = plain.indexOf("@"); at >= 0; at = plain.indexOf("@", at + 1)) {
+    const rest = plain.slice(at + 1);
+    if (/^(?:\s|$)/.test(rest)) continue;
+    const before = (plain.slice(0, at).match(/\S*$/)?.[0] ?? "").replace(OPENS, "");
+    if (LINK.test(before)) continue;
     let name: string | null = null;
     for (const n of names)
       if (n.length > (name?.length ?? 0) && rest.startsWith(n) && ENDS.test(rest.slice(n.length)))
         name = n;
+    const mail = MAILBOX.test(before) && DOMAIN.test(rest.match(/^\S*/)?.[0] ?? "");
+    if (mail && !names.some((n) => n !== "" && rest.startsWith(n))) continue;
     found.push(name);
   }
   return found;
@@ -867,7 +876,6 @@ function Messenger({
 }) {
   const id = useId();
   const field = useRef<HTMLTextAreaElement>(null);
-  const run = keyOf("canvas", detail.run.id);
   const keep = keyOf("say", detail.run.id);
   const [text, setText] = useKept(keep, "");
   const [caret, setCaret] = useState(0);
@@ -875,8 +883,9 @@ function Messenger({
   const [at, setAt] = useState(0);
   const [closed, setClosed] = useState(false);
   const clear = (sent: string) => setText((now) => (now === sent ? "" : now));
-  const { busy, blocked, outcome, send, settle } = useSend(onAct, detail.run.id, run, keep);
-  const mention = useHandoff(state, run, "mention", (sent) => {
+  const sending = useSend(onAct, detail.run.id, keep);
+  const { busy, blocked, outcome, send } = sending;
+  const mention = useHandoff(state, detail.run.id, keyOf("mention", detail.run.id), (sent) => {
     clear(sent);
     setPicked(() => null);
   });
@@ -896,7 +905,9 @@ function Messenger({
   const held =
     holdReason(guard, state, mention.refused) ??
     hold ??
-    (state.pending && !mention.waiting ? "Waiting for the last request to finish." : null);
+    ((state.pending && !mention.waiting) || (sending.elsewhere && !mention.waiting)
+      ? "Waiting for the last request to finish."
+      : null);
   const changed = "to" in to && to.to === "current" && address.changed;
   const why =
     held ??
@@ -926,7 +937,7 @@ function Messenger({
       if (onMention && mention.start(text)) onMention(to.to, request);
       return;
     }
-    if (await send(request, "Accepted. The agent gets it when its turn ends.")) clear(text);
+    if (await send(request, "Accepted. The agent gets it when its turn ends.", text)) clear(text);
   };
   const name =
     "to" in to
@@ -1038,7 +1049,12 @@ function Messenger({
         outcome={mention.unsure ?? outcome}
         state={state}
         onReload={onReload}
-        onSettle={mention.unsure ? mention.settle : settle}
+        onArrived={() => {
+          if (mention.unsure) return mention.arrived();
+          clear(outcome?.draft ?? "");
+          sending.arrived();
+        }}
+        onLost={mention.unsure ? mention.lost : sending.lost}
       />
     </div>
   );

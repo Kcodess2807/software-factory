@@ -44,7 +44,7 @@ import { EmptyState } from "../ui/empty-state.tsx";
 import { IconButton } from "../ui/icon-button.tsx";
 import { Kbd } from "../ui/kbd.tsx";
 import { Select } from "../ui/select.tsx";
-import { Skeleton } from "../ui/skeleton.tsx";
+import { Loading, Skeleton } from "../ui/skeleton.tsx";
 import { Switch } from "../ui/switch.tsx";
 import { TextArea } from "../ui/text-area.tsx";
 import { TextField } from "../ui/text-field.tsx";
@@ -376,11 +376,15 @@ export function matching<T extends Row>(rows: readonly T[], query: string): T[] 
   });
 }
 
-/** The rows in the order they are drawn: group by group, each where its first row stood. */
-export function byGroup<T extends Row>(rows: readonly T[]): T[] {
+/** The rows as they are drawn: group by group, each where its first row stood. */
+export function byGroup<T extends Row>(rows: readonly T[]): Map<string, T[]> {
   const groups = new Map<string, T[]>();
-  for (const r of rows) groups.set(r.group, [...(groups.get(r.group) ?? []), r]);
-  return [...groups.values()].flat();
+  for (const r of rows) {
+    const group = groups.get(r.group);
+    if (group) group.push(r);
+    else groups.set(r.group, [r]);
+  }
+  return groups;
 }
 
 /** The focus stays in the field; the arrows move the marked row and Enter takes it. */
@@ -398,10 +402,10 @@ function Picker({
   const id = useId();
   const [query, setQuery] = useState("");
   const [at, setAt] = useState(0);
-  const found = byGroup(matching(rows, query));
+  const groups = byGroup(matching(rows, query));
+  const found = [...groups.values()].flat();
   const marked = Math.min(at, found.length - 1);
   const row = found[marked];
-  const groups = [...new Set(found.map((r) => r.group))];
   const places = new Map(found.map((r, i) => [r.id, i]));
   const optionId = (r: Row) => `${id}-${places.get(r.id)}`;
   const active = row ? optionId(row) : undefined;
@@ -439,33 +443,31 @@ function Picker({
         }}
       />
       <div id={`${id}-list`} role="listbox" aria-label={label} className="sf-fsh__list">
-        {groups.map((g) => (
+        {[...groups].map(([g, members]) => (
           // biome-ignore lint/a11y/useSemanticElements: a listbox groups its options with role=group
           <div key={g} role="group" aria-label={g}>
             <p className="sf-fsh__group" aria-hidden="true">
               {g}
             </p>
-            {found
-              .filter((r) => r.group === g)
-              .map((r) => (
-                // biome-ignore lint/a11y/useFocusableInteractive: as above
-                // biome-ignore lint/a11y/useKeyWithClickEvents: Enter in the field takes the marked row
-                <div
-                  key={r.id}
-                  id={optionId(r)}
-                  role="option"
-                  aria-selected={r === row}
-                  className="sf-fsh__row"
-                  onPointerMove={() => r !== row && setAt(places.get(r.id) ?? 0)}
-                  onClick={() => onPick(r.id)}
-                >
-                  <span>
-                    {r.label}
-                    {r.detail && <span className="sf-muted">{r.detail}</span>}
-                  </span>
-                  {r.tag}
-                </div>
-              ))}
+            {members.map((r) => (
+              // biome-ignore lint/a11y/useFocusableInteractive: as above
+              // biome-ignore lint/a11y/useKeyWithClickEvents: Enter in the field takes the marked row
+              <div
+                key={r.id}
+                id={optionId(r)}
+                role="option"
+                aria-selected={r === row}
+                className="sf-fsh__row"
+                onPointerMove={() => r !== row && setAt(places.get(r.id) ?? 0)}
+                onClick={() => onPick(r.id)}
+              >
+                <span>
+                  {r.label}
+                  {r.detail && <span className="sf-muted">{r.detail}</span>}
+                </span>
+                {r.tag}
+              </div>
+            ))}
           </div>
         ))}
       </div>
@@ -485,7 +487,7 @@ type Creating =
   | { at: "sending" }
   | { at: "refused"; text: string }
   /** Nobody knows whether the task exists. `checked`: the person has reloaded since. */
-  | { at: "unknown"; text: string; checked: boolean };
+  | { at: "unknown"; text: string; checked: boolean; draft: Draft };
 const NOT_CREATING: Creating = { at: "idle" };
 
 function NewTask({
@@ -496,6 +498,7 @@ function NewTask({
   onDraft,
   onCreate,
   onReload,
+  onExists,
   onClose,
 }: {
   shell: Pick<Props, "scopes" | "choices" | "onResolveSources" | "state">;
@@ -505,6 +508,7 @@ function NewTask({
   onDraft: (change: (d: Draft) => Draft) => void;
   onCreate: (launch: Launch) => void;
   onReload: () => void;
+  onExists: () => void;
   onClose: () => void;
 }) {
   const { scopes, choices, onResolveSources } = shell;
@@ -706,6 +710,11 @@ function NewTask({
             <Button size="sm" variant="secondary" onClick={onReload}>
               Reload
             </Button>
+            {creating.checked && (
+              <Button size="sm" variant="ghost" disabled={mustCheck} onClick={onExists}>
+                It exists
+              </Button>
+            )}
           </div>
         )}
       </div>
@@ -729,24 +738,24 @@ export type Owner = {
   keep: Keep;
   lobby: Keep;
 };
+export const firstOwner = (viewer: string | undefined): Owner => ({
+  id: viewer,
+  turn: 0,
+  away: viewer === undefined,
+  keep: createKeep(),
+  lobby: createKeep(),
+});
 export function ownerFor(now: Owner, viewer: string | undefined): Owner {
-  if (viewer === undefined)
-    return now.id === undefined || now.away ? now : { ...now, away: true, lobby: createKeep() };
-  if (now.id === undefined) return { ...now, id: viewer };
+  if (viewer === undefined) return now.away ? now : { ...now, away: true, lobby: createKeep() };
   if (now.id === viewer) return now.away ? { ...now, away: false } : now;
+  // Nothing passes from one person to another, nor from nobody to the first who signs in
   return { ...now, id: viewer, turn: now.turn + 1, away: false, keep: createKeep() };
 }
 
 /** Another viewer starts clean: nobody finds, or sends, what the last one left unsent. */
 export function FactoryShell(props: Props) {
   const viewer = props.viewer?.id;
-  const [last, setLast] = useState<Owner>(() => ({
-    id: viewer,
-    turn: 0,
-    away: false,
-    keep: createKeep(),
-    lobby: createKeep(),
-  }));
+  const [last, setLast] = useState(() => firstOwner(viewer));
   const owner = ownerFor(last, viewer);
   if (owner !== last) setLast(owner);
   return (
@@ -791,11 +800,13 @@ function Frame(props: Props) {
   );
 
   const { runs, live, unplaced } = useMemo(
-    () => scopedRuns(props.runs, scope.repo, scopes),
-    [props.runs, scope.repo, scopes],
+    () => scopedRuns(viewer ? props.runs : [], scope.repo, scopes),
+    [viewer, props.runs, scope.repo, scopes],
   );
-  const waiting = waitingForViewer(props.inbox);
-  const run = props.runs.find((r) => r.id === scope.runId);
+  // What a person may see depends on who it is, so nothing is shown until that is known
+  const known = viewer !== null;
+  const waiting = known ? waitingForViewer(props.inbox) : [];
+  const run = known ? props.runs.find((r) => r.id === scope.runId) : undefined;
   const trust = trustFacts(health, viewer, run);
   const blocked = createBlock(props);
   const reason =
@@ -819,6 +830,7 @@ function Frame(props: Props) {
     go(surface, to);
   };
   const newTask = () => {
+    if (!known) return;
     // An untouched form follows the scope; one with text in it keeps what it was written for
     if (!dirty) write(() => null);
     setOpen("task");
@@ -838,7 +850,8 @@ function Frame(props: Props) {
     if (!free) return;
     const from = visit.current;
     setNotice(() => null);
-    const unsure = (text: string) => setCreating(() => ({ at: "unknown", text, checked: false }));
+    const unsure = (text: string) =>
+      setCreating(() => ({ at: "unknown", text, checked: false, draft: submitted }));
     let made: WorkItemCreated | ApiError;
     try {
       made = await props.onCreate(launch);
@@ -914,7 +927,7 @@ function Frame(props: Props) {
   };
 
   const commands: (Row & { run: () => void })[] = [
-    { id: "new", group: "Actions", label: "New task", run: newTask },
+    ...(known ? [{ id: "new", group: "Actions", label: "New task", run: newTask }] : []),
     {
       id: "switch",
       group: "Actions",
@@ -1039,6 +1052,7 @@ function Frame(props: Props) {
             icon={<Icon name="plus" />}
             iconRight={<Kbd keys="N" />}
             aria-keyshortcuts="N"
+            disabled={!known}
             onClick={newTask}
           >
             New task
@@ -1093,7 +1107,9 @@ function Frame(props: Props) {
                   </a>
                 </li>
               ))}
-              {runs.length === 0 && <li className="sf-muted">None yet</li>}
+              {runs.length === 0 && (
+                <li className="sf-muted">{known ? "None yet" : "Sign in to see them"}</li>
+              )}
             </ul>
           )}
         </section>
@@ -1199,7 +1215,18 @@ function Frame(props: Props) {
             </div>
           )}
           <ShellGuardContext.Provider value={guard}>
-            {emptyShell && current === "threads" ? (
+            {!known ? (
+              state.loading ? (
+                <Loading label="Finding out who you are">
+                  <Skeleton height={22} width="40%" />
+                </Loading>
+              ) : (
+                <EmptyState
+                  title="You aren't signed in"
+                  text="Sign in to see this factory's work."
+                />
+              )
+            ) : emptyShell && current === "threads" ? (
               <EmptyState
                 title="No repositories yet"
                 text="Add one in Setup, then start a task in it."
@@ -1323,6 +1350,13 @@ function Frame(props: Props) {
           onReload={() => {
             setCreating((c) => (c.at === "unknown" ? { ...c, checked: true } : c));
             onReload();
+          }}
+          onExists={() => {
+            if (creating.at !== "unknown") return;
+            const { draft: sent } = creating;
+            write((d) => (d === sent ? null : d));
+            setCreating(() => NOT_CREATING);
+            setOpen(null);
           }}
           onClose={() => setOpen(null)}
         />

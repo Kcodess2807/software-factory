@@ -15,9 +15,9 @@ import {
   draftChoice,
   emptyDraft,
   FactoryShell,
+  firstOwner,
   launchOf,
   matching,
-  type Owner,
   ownerFor,
   type Props,
   repoOfRun,
@@ -30,7 +30,7 @@ import {
   withRepo,
   withText,
 } from "../src/components/factory/FactoryShell.tsx";
-import { createKeep, ThreadWorkspace } from "../src/components/factory/ThreadWorkspace.tsx";
+import { ThreadWorkspace } from "../src/components/factory/ThreadWorkspace.tsx";
 import { createDemoBackend } from "../src/data/demo/backend.ts";
 import { OWNER } from "../src/data/demo/scenarios.ts";
 import { NOW } from "./helpers.ts";
@@ -305,7 +305,7 @@ describe("a new task", () => {
 
   it("moves through rows in the order they are drawn", () => {
     const rows = ["a1", "b1", "a2", "b2"].map((id) => ({ id, label: id, group: id.slice(0, 1) }));
-    expect(byGroup(rows).map((r) => r.id)).toEqual(["a1", "a2", "b1", "b2"]);
+    expect([...byGroup(rows).values()].flat().map((r) => r.id)).toEqual(["a1", "a2", "b1", "b2"]);
   });
 
   it("finds commands by any of their words", () => {
@@ -319,32 +319,36 @@ describe("a new task", () => {
 });
 
 describe("whose drafts they are", () => {
-  const first: Owner = {
-    id: undefined,
-    turn: 0,
-    away: false,
-    keep: createKeep(),
-    lobby: createKeep(),
-  };
-  const ann = ownerFor(first, "ann");
+  const ann = firstOwner("ann");
 
-  it("keeps them through sign-in and while nobody is known, but out of sight", () => {
-    expect(ann).toMatchObject({ id: "ann", turn: 0, away: false });
-    expect(ann.keep).toBe(first.keep);
+  it("keeps them out of sight while nobody is known, for the same person to find again", () => {
     const away = ownerFor(ann, undefined);
     expect(away.away).toBe(true);
     expect(away.lobby).not.toBe(ann.lobby);
     expect(ownerFor(away, undefined)).toBe(away);
     const back = ownerFor(away, "ann");
     expect([back.away, back.turn, back.keep === ann.keep]).toEqual([false, 0, true]);
+    expect(ownerFor(ann, "ann")).toBe(ann);
   });
 
-  it("gives another viewer a clean start, also after a sign-out", () => {
-    for (const from of [ann, ownerFor(ann, undefined)]) {
+  it("passes nothing on, neither from one person to another nor from nobody", () => {
+    for (const from of [ann, ownerFor(ann, undefined), firstOwner(undefined)]) {
       const bob = ownerFor(from, "bob");
-      expect([bob.id, bob.turn, bob.away]).toEqual(["bob", 1, false]);
-      expect(bob.keep).not.toBe(ann.keep);
+      expect([bob.id, bob.away, bob.turn]).toEqual(["bob", false, from.turn + 1]);
+      for (const old of [from.keep, from.lobby]) expect(bob.keep).not.toBe(old);
     }
+  });
+
+  it("shows nothing of the factory's work until it is known who is looking", () => {
+    expect(html()).toContain("CSV export drops the last row");
+    const nobody = html({ viewer: null });
+    expect(nobody).toContain("You aren&#x27;t signed in");
+    expect(nobody).not.toContain("the routed screen");
+    for (const r of runs) expect(nobody).not.toContain(r.workItem.title);
+    const state = { loading: true, pending: false, error: null, stale: false };
+    const asking = html({ viewer: null, state });
+    expect(asking).toContain("Finding out who you are");
+    expect(asking).not.toContain("the routed screen");
   });
 });
 
@@ -374,7 +378,7 @@ describe("what the shell knows and its views don't", () => {
     expect(under({})).toContain("Goes to implement");
     const health = { ...props().health, node: { id: "n2", role: "replica" } } as Props["health"];
     expect(under({ health })).not.toContain("Goes to implement");
-    expect(under({ viewer: null })).toContain("Sign in to act on this");
+    expect(under({ viewer: null })).not.toContain("Goes to");
     const state = { loading: false, pending: false, error: "offline", stale: false };
     expect(under({ state })).toContain("can&#x27;t be reached");
     expect(createBlock(props({ state }))).toContain("can't be reached");
