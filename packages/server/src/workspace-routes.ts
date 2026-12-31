@@ -10,7 +10,7 @@ import {
   parsePatchSelectionRequest,
   type SourceResolveResponse,
 } from "@agentrail/contracts";
-import { sha256Hex } from "@agentrail/workflow";
+import { canonical, sha256Hex } from "@agentrail/workflow";
 import type { Context, Hono } from "hono";
 import type {
   AppOptions,
@@ -202,6 +202,13 @@ export function workspaceRoutes(
     const who = actor(c);
     const previous = personal(who, input.repo);
     if (input.version !== previous.version) return error(c, 409, "personal policy changed");
+    // Locked conditions belong to the effective policy. A personal PUT cannot create,
+    // remove or edit them, even if a modified client sends a different locked flag.
+    if (
+      canonical(previous.rules.filter((rule) => rule.locked)) !==
+      canonical(input.rules.filter((rule) => rule.locked))
+    )
+      return error(c, 403, "locked policy rules cannot be changed");
     if (input.enabled && input.until && Date.parse(input.until) <= now())
       return error(c, 422, "expiry must be in the future");
     // Preferences never write team policy or approval grants. Activity counts are server-owned.
@@ -222,6 +229,8 @@ export function workspaceRoutes(
     const sources: SourceResolveResponse["sources"] = [];
     for (const url of body.value.urls) {
       const item = sourceInfo(url);
+      // An unsupported host has no valid service discriminator. Reject the batch without
+      // echoing any input URL. Per-source errors are for recognized provider lookups.
       if (!item) return error(c, 400, "unsupported source URL");
       sources.push(item);
     }
@@ -257,14 +266,14 @@ export function workspaceRoutes(
     const access = await accessible(c, c.req.param("id"), true);
     if (access instanceof Response) return access;
     if (!workspace?.patch) return error(c, 501, "patch selection unavailable");
-    const result = await selectPatch(workspace.patch, access.run, actor(c), request);
+    const result = await selectPatch(source, workspace.patch, access.run, actor(c), request);
     return c.json(result, result.ok ? 200 : result.code === "stale_binding" ? 409 : 422);
   });
   app.get(API_ROUTES.ciSteward, async (c) => {
     if (missingTenantRoot || replica) return error(c, 404, "CI Steward unavailable");
     const access = await accessible(c, c.req.param("id"), false);
     if (access instanceof Response) return access;
-    const result = steward.status(access.change);
+    const result = steward.status(access.change, access.run);
     return result ? c.json(result) : error(c, 404, "pull request unavailable");
   });
   app.post(API_ROUTES.ciSteward, async (c) => {

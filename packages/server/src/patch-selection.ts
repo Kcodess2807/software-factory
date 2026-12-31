@@ -11,7 +11,8 @@ import type {
   Principal,
   RunDetailResponse,
 } from "@agentrail/contracts";
-import { gitChangeHash } from "@agentrail/workflow";
+import { gitChangeHash, TERMINAL } from "@agentrail/workflow";
+import type { ReadModelSource } from "./source.ts";
 
 export type Change = ArtifactView & { git: NonNullable<ArtifactView["git"]> };
 export function currentChange(run: RunDetailResponse) {
@@ -36,6 +37,8 @@ export type ReplaceRevision = (input: {
   reviewed: PatchRevision;
   artifact: Change;
   actor: Principal;
+  /** Advisory snapshot only. In the transaction invalidate EVERY approval bound to reviewed.hash,
+   * including votes granted between this read and the write. Refuse terminal runs. */
   invalidateApprovalIds: string[];
   invalidateEvidenceFor: string;
   requireHumanApproval: true;
@@ -88,13 +91,15 @@ function select(diff: Buffer, request: PatchSelectionRequest) {
   const included = new Set(request.includedIds);
   const known = new Set<string>();
   const selected: string[] = [];
-  for (const file of diff.toString("latin1").split(/(?=^diff --git )/m)) {
-    const [header, ...hunks] = file.split(/(?=^@@ -\d)/m);
+  // Git delimits lines with LF alone. A bare CR inside file content is not a boundary,
+  // even though JavaScript multiline anchors would treat it as one.
+  for (const file of diff.toString("latin1").split(/(?<=\n)(?=diff --git )/)) {
+    const [header, ...hunks] = file.split(/(?<=\n)(?=@@ -\d)/);
     // Metadata, binary and submodule changes are indivisible. Refuse rather than silently drop them.
     if (
       !header ||
       !hunks.length ||
-      /^(?:old mode|new mode|rename |copy |index .* 160000|(?:new|deleted) file mode 160000)/m.test(
+      /\n(?:old mode|new mode|rename |copy |index [^\n]* 160000|(?:new|deleted) file mode 160000)/.test(
         header,
       )
     )
@@ -196,7 +201,20 @@ async function reconstruct(cwd: string, request: PatchSelectionRequest) {
   }
 }
 
+/** Check the current snapshot after slow Git/repair work. The host fences the final write. */
+export function matchesRevision(run: RunDetailResponse, reviewed: PatchRevision, change: Change) {
+  return (
+    !TERMINAL.has(run.run.status) &&
+    reviewed.runId === run.run.id &&
+    reviewed.hash === change.hash &&
+    reviewed.baseSha === change.git.baseSha &&
+    reviewed.headSha === change.git.headSha &&
+    gitChangeHash(change.git) === change.hash
+  );
+}
+
 export async function selectPatch(
+  source: Pick<ReadModelSource, "getRun">,
   host: PatchHost,
   run: RunDetailResponse,
   actor: Principal,
@@ -204,21 +222,16 @@ export async function selectPatch(
 ): Promise<PatchSelectionResult> {
   const change = currentChange(run);
   const { reviewed, acceptedIds, includedIds } = request;
-  if (
-    !change ||
-    reviewed.runId !== run.run.id ||
-    reviewed.hash !== change.hash ||
-    reviewed.baseSha !== change.git.baseSha ||
-    reviewed.headSha !== change.git.headSha ||
-    gitChangeHash(change.git) !== change.hash
-  )
-    return conflict;
+  if (!change || !matchesRevision(run, reviewed, change)) return conflict;
   const cwd = await host.repository(change.git.repo);
   if (!cwd) return { ok: false, error: "repository unavailable" };
   const head = await reconstruct(cwd, request).catch(() => undefined);
   if (!head) return { ok: false, error: "invalid or inapplicable hunk selection" };
-  if (head === change.git.headSha) return { ok: true, artifact: change, revision: reviewed };
-  const update = replacement(run, change, head, actor);
+  const latest = await source.getRun(reviewed.runId, actor);
+  const current = latest && currentChange(latest);
+  if (!latest || !current || !matchesRevision(latest, reviewed, current)) return conflict;
+  if (head === current.git.headSha) return { ok: true, artifact: current, revision: reviewed };
+  const update = replacement(latest, current, head, actor);
   if (!(await host.replaceRevision({ ...update, selection: { acceptedIds, includedIds } })))
     return conflict;
   return { ok: true, artifact: update.artifact, revision: revision(run.run.id, update.artifact) };

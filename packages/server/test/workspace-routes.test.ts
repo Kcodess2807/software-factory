@@ -81,7 +81,7 @@ async function fixture(baseSha = "a".repeat(40), headSha = "b".repeat(40)) {
   const card = run.evidence[0];
   if (!card) throw Error("no card");
   card.gates = [];
-  source.getRun = async (runId) => (runId === id ? run : undefined);
+  source.getRun = async (runId) => (runId === id ? structuredClone(run) : undefined);
   const replaceRevision = vi.fn<ReplaceRevision>(async (input) => {
     if (input.reviewed.hash !== run.artifacts?.at(-1)?.hash) return false;
     for (const approval of run.approvals ?? [])
@@ -142,27 +142,42 @@ it("applies selected hunks on the reviewed base without touching the checkout, l
     return git("rev-parse", "HEAD");
   };
   const base = commit();
-  lines[0] = "first\ninserted";
+  lines[0] = "first\ninserted\r@@ -3 +3 @@ x";
+  lines[19] = "rejected";
   lines[39] = "last";
   const head = commit();
   writeFileSync(file, "unsaved");
   const f = await fixture(base, head);
   f.fail();
+  let addApproval = false;
   const { request } = client(
-    { stateDir: temp(), patch: { repository: () => dir, replaceRevision: f.replaceRevision } },
+    {
+      stateDir: temp(),
+      patch: {
+        repository: () => {
+          const approval = f.run.approvals?.[0];
+          if (addApproval && approval)
+            f.run.approvals?.push({ ...approval, approvalId: "during-patch" });
+          return dir;
+        },
+        replaceRevision: f.replaceRevision,
+      },
+    },
     f.source,
   );
   const send = (includedIds: string[], reviewed = f.reviewed) =>
-    request(patchPath, { reviewed, acceptedIds: ["h1", "h2"], includedIds });
+    request(patchPath, { reviewed, acceptedIds: ["h1", "h2", "h3"], includedIds });
   expect((await send(["h2"], { ...f.reviewed, headSha: base })).status).toBe(409);
   expect((await send(["h2"], { ...f.reviewed, baseSha: head })).status).toBe(409);
   expect(
     (await request(patchPath, { reviewed: f.reviewed, acceptedIds: ["unknown"], includedIds: [] }))
       .status,
   ).toBe(422);
-  expect((await send(["h1", "h2"])).status).toBe(200);
+  expect((await send(["h1", "h2", "h3"])).status).toBe(200);
   expect(f.replaceRevision).not.toHaveBeenCalled();
-  const res = await send(["h2"]);
+  addApproval = true;
+  const res = await send(["h3"]);
+  addApproval = false;
   const selected = (await res.json()) as PatchSelectionResult;
   if (!selected.ok) throw Error(selected.error);
   expect(selected.revision.hash).not.toBe(f.reviewed.hash);
@@ -170,6 +185,7 @@ it("applies selected hunks on the reviewed base without touching the checkout, l
     gitChangeHash({ repo, baseSha: base, headSha: selected.revision.headSha }),
   );
   lines[0] = "0";
+  lines[19] = "19";
   expect(git("show", selected.revision.headSha + ":change.txt")).toBe(lines.join("\n"));
   expect(git("rev-parse", "HEAD")).toBe(head);
   expect(readFileSync(file, "utf8")).toBe("unsaved");
@@ -177,7 +193,7 @@ it("applies selected hunks on the reviewed base without touching the checkout, l
   expect(f.run.evidence[0]?.gates).toEqual([]);
   expect(f.replaceRevision.mock.calls[0]?.[0]).toMatchObject({
     requireHumanApproval: true,
-    invalidateApprovalIds: ["review"],
+    invalidateApprovalIds: ["review", "during-patch"],
   });
   expect((await send(["h1"])).status).toBe(409);
   expect(
@@ -269,6 +285,15 @@ it("persists only personal preferences, fences versions, and expires using serve
   const path = API_ROUTES.awayMode + "?repo=" + encodeURIComponent(repo);
   const initial = (await (await request(path)).json()) as AwayModePolicy;
   const input = { ...initial, enabled: true, until: new Date(clock + 5000).toISOString() };
+  expect(
+    (
+      await request(
+        API_ROUTES.awayMode,
+        { ...input, rules: [{ label: "Policy", effect: "hold", recipient: null, locked: true }] },
+        "PUT",
+      )
+    ).status,
+  ).toBe(403);
   const writes = await Promise.all([1, 2].map(() => request(API_ROUTES.awayMode, input, "PUT")));
   expect(writes.map((r) => r.status).sort()).toEqual([200, 409]);
   const read = async (who = OWNER) =>
@@ -405,4 +430,112 @@ it("cancels an in-flight candidate before it reaches the coordinator", async () 
   expect(f.replaceRevision).not.toHaveBeenCalled();
   expect(await get()).toMatchObject({ state: "stopped", attempts: [{ outcome: "canceled" }] });
   close();
+});
+
+async function stewardRig() {
+  const f = await fixture();
+  let notify: Parameters<StewardHost["subscribe"]>[0] = async () => {};
+  const fix = vi.fn<StewardHost["fix"]>(async ({ attempt }) => ({
+    headSha: String(attempt).repeat(40),
+  }));
+  const { request, close } = client(
+    {
+      stateDir: temp(),
+      steward: {
+        fix,
+        subscribe: (cb) => {
+          notify = cb;
+          return () => {};
+        },
+        replaceRevision: f.replaceRevision,
+      },
+    },
+    f.source,
+  );
+  const status = async () => (await (await request(ciPath)).json()) as CiStewardStatus;
+  const resume = async () => {
+    const s = await status();
+    return request(ciPath, {
+      scopeId: s.scopeId,
+      expectedGeneration: s.generation,
+      action: "resume",
+    });
+  };
+  expect((await resume()).status).toBe(200);
+  return { ...f, fix, status, resume, close, observe: () => notify(id) };
+}
+
+it("observes current evidence on an outside push without resetting the repair budget", async () => {
+  const rig = await stewardRig();
+  rig.fail();
+  await rig.observe();
+  const external = rig.run.artifacts?.at(-1);
+  if (!external?.git) throw Error("missing change");
+  external.git.headSha = "d".repeat(40);
+  external.hash = gitChangeHash(external.git);
+  rig.run.run.artifact = { name: external.name, type: external.type, hash: external.hash };
+  rig.fail();
+  const check = rig.card.gates[0];
+  if (!check) throw Error("missing check");
+  check.result = "pass";
+  await rig.observe();
+  expect(await rig.status()).toMatchObject({
+    state: "watching",
+    attempt: 1,
+    lastFailureReason: null,
+  });
+  rig.fail();
+  await rig.observe();
+  expect(rig.fix.mock.calls[1]?.[0].reviewed.headSha).toBe(external.git.headSha);
+  expect(await rig.status()).toMatchObject({ state: "checking", attempt: 2 });
+  rig.close();
+});
+
+it("stops completed runs before repair or replacement", async () => {
+  for (const phase of ["before", "during"]) {
+    const rig = await stewardRig();
+    if (phase === "before") rig.run.run.status = "succeeded";
+    else
+      rig.fix.mockImplementation(async () => {
+        rig.run.run.status = "canceled";
+        return { headSha: "c".repeat(40) };
+      });
+    rig.fail();
+    await rig.observe();
+    expect(rig.fix).toHaveBeenCalledTimes(phase === "before" ? 0 : 1);
+    expect(rig.replaceRevision).not.toHaveBeenCalled();
+    expect(await rig.status()).toMatchObject({
+      state: "stopped",
+      enabled: false,
+      canEnable: false,
+    });
+    expect((await rig.resume()).status).toBe(409);
+    rig.close();
+  }
+});
+
+it("refreshes approvals granted while fixing and reconciles a lost replacement acknowledgement", async () => {
+  const rig = await stewardRig();
+  rig.fix.mockImplementation(async () => {
+    const approval = rig.run.approvals?.[0];
+    if (!approval) throw Error("missing approval");
+    rig.run.approvals?.push({ ...approval, approvalId: "during-repair" });
+    return { headSha: "d".repeat(40) };
+  });
+  const replace = rig.replaceRevision.getMockImplementation();
+  if (!replace) throw Error("missing coordinator");
+  rig.replaceRevision.mockImplementation(async (input) => {
+    await replace(input);
+    throw Error("lost acknowledgement");
+  });
+  rig.fail();
+  await rig.observe();
+  expect(rig.run.approvals?.map((a) => a.status)).toEqual(["invalidated", "invalidated"]);
+  expect(await rig.status()).toMatchObject({
+    state: "checking",
+    attempt: 1,
+    lastCommitSha: "d".repeat(40),
+    attempts: [{ outcome: "committed" }],
+  });
+  rig.close();
 });

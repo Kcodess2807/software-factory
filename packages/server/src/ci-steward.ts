@@ -5,10 +5,11 @@ import {
   type Principal,
   type RunDetailResponse,
 } from "@agentrail/contracts";
-import { gitChangeHash } from "@agentrail/workflow";
+import { gitChangeHash, TERMINAL } from "@agentrail/workflow";
 import {
   type Change,
   currentChange,
+  matchesRevision,
   type ReplaceRevision,
   replacement,
   revision,
@@ -47,7 +48,7 @@ function scopeOf(change: Change) {
     ? `${change.git.repo.toLowerCase()}#${change.pullRequest.number}`
     : undefined;
 }
-type Entry = { status: CiStewardStatus; runId: string; actor: Principal };
+type Entry = { status: CiStewardStatus; runId: string; actor: Principal; replacedHash?: string };
 const maxAttempts = 3;
 const now = () => new Date().toISOString();
 
@@ -78,10 +79,11 @@ export function createSteward(
     return status;
   }
 
-  function status(change: Change): CiStewardStatus | undefined {
+  function status(change: Change, run: RunDetailResponse): CiStewardStatus | undefined {
     const scopeId = scopeOf(change);
     if (!scopeId) return;
     const entry = load(scopeId);
+    const terminal = TERMINAL.has(run.run.status);
     if (entry) {
       // A process exit after reserving an attempt leaves an uncertain effect. Never retry it.
       if (host && entry.status.attempts.at(-1)?.finishedAt === null && !pending.has(scopeId)) {
@@ -92,16 +94,16 @@ export function createSteward(
             summary: "Coordinator interrupted",
             finishedAt: now(),
           });
-        return transition(entry, "stopped");
+        transition(entry, "stopped");
       }
-      return entry.status;
+      return terminal ? { ...entry.status, canEnable: false } : entry.status;
     }
     return {
       scopeId,
       generation: "0",
       enabled: false,
       canStop: false,
-      canEnable: !!host,
+      canEnable: !!host && !terminal,
       attempts: [],
       state: "off",
       attempt: 0,
@@ -121,8 +123,12 @@ export function createSteward(
     if (!entry || entry.runId !== run.run.id || !entry.status.enabled) return;
     const s = entry.status;
     if (s.state === "fixing") return;
-    // Events for the previous head can still be in the delivery queue.
-    if (s.state === "checking" && s.lastCommitSha !== change.git.headSha) return;
+    if (TERMINAL.has(run.run.status)) {
+      transition(entry, "stopped");
+      return;
+    }
+    // Ignore delayed evidence from the replaced revision, but follow an independent push.
+    if (s.state === "checking" && entry.replacedHash === change.hash) return;
     const check = run.evidence[0]?.gates.find(
       (g) => g.name === "required_checks" && g.artifactHash === change.hash,
     );
@@ -154,12 +160,16 @@ export function createSteward(
     });
     transition(entry, "fixing");
     pending.set(scope, controller);
+    const reviewed = revision(run.run.id, change);
     let result: Change | undefined;
+    let terminal = false;
+    let moved = false;
+    let uncertain = false;
     try {
       const candidate = await host.fix({
         scopeId: scope,
         attempt: number,
-        reviewed: revision(run.run.id, change),
+        reviewed,
         actor: entry.actor,
         signal,
       });
@@ -169,8 +179,35 @@ export function createSteward(
         change.git.headSha !== candidate.headSha &&
         !s.attempts.some((a) => a.headSha === candidate.headSha)
       ) {
-        const update = replacement(run, change, candidate.headSha, entry.actor);
-        if (await host.replaceRevision({ ...update, signal })) result = update.artifact;
+        const fresh = await source.getRun(reviewed.runId, entry.actor);
+        const current = fresh && currentChange(fresh);
+        terminal = !fresh || TERMINAL.has(fresh.run.status);
+        if (
+          fresh &&
+          current &&
+          !signal.aborted &&
+          scopeOf(current) === scope &&
+          matchesRevision(fresh, reviewed, current)
+        ) {
+          const update = replacement(fresh, current, candidate.headSha, entry.actor);
+          try {
+            if (await host.replaceRevision({ ...update, signal })) result = update.artifact;
+          } catch {
+            // The transaction may have committed before its acknowledgement was lost.
+            uncertain = true;
+            const observed = await source.getRun(reviewed.runId, entry.actor);
+            const applied = observed && currentChange(observed);
+            if (applied?.hash === update.artifact.hash && scopeOf(applied) === scope)
+              result = applied;
+          }
+        } else if (
+          !terminal &&
+          current &&
+          scopeOf(current) === scope &&
+          current.hash !== reviewed.hash
+        ) {
+          moved = true;
+        }
       }
     } catch {
       // No raw agent, forge or Git error text in status.
@@ -183,19 +220,30 @@ export function createSteward(
     if (!latest || !attempt || attempt.number !== number) return;
     attempt.finishedAt = now();
     if (result) {
+      latest.replacedHash = reviewed.hash;
       latest.status.lastCommitSha = result.git.headSha;
       attempt.headSha = result.git.headSha;
       attempt.artifactHash = result.hash;
       attempt.outcome = "committed";
       attempt.summary = "New revision requires checks and human approval";
+    } else if (uncertain) {
+      attempt.outcome = "unknown";
+      attempt.summary = "Could not confirm revision replacement";
+      latest.status.lastFailureReason = attempt.summary;
+    } else if (terminal || moved) {
+      attempt.outcome = "canceled";
+      attempt.summary = terminal ? "Run ended" : "Revision changed during repair";
     } else {
       attempt.outcome = signal.aborted ? "canceled" : "failed";
       attempt.summary = signal.aborted ? "Repair canceled" : "Could not apply repair";
       latest.status.lastFailureReason = attempt.summary;
     }
-    if (latest.status.state === "stopping") transition(latest, "stopped");
+    if (terminal || latest.status.state === "stopping") transition(latest, "stopped");
     else if (latest.status.state === "paused") transition(latest, "paused");
-    else if (!result) transition(latest, number >= maxAttempts ? "exhausted" : "error");
+    else if (moved) {
+      transition(latest, "watching");
+      await checks(run.run.id);
+    } else if (!result) transition(latest, number >= maxAttempts ? "exhausted" : "error");
     else {
       transition(latest, "checking");
       // A fast check can finish before replaceRevision returns.
@@ -219,7 +267,7 @@ export function createSteward(
       actor: Principal,
       request: CiStewardActionRequest,
     ) {
-      const s = status(change);
+      const s = status(change, run);
       if (
         !host ||
         !s ||

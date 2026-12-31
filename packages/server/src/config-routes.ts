@@ -217,6 +217,8 @@ export function listTree(factoryRoot: string): ConfigTreeEntry[] {
         continue;
       }
       const rel = relative(factoryRoot, abs).split(sep).join("/");
+      // The worktree editor owns its digest and validation independently.
+      if (rel.toLowerCase() === "worktree.yaml") continue;
       if (!st.isFile() || (rel !== PROTECTED_PATHS && !ALLOWED_EXT.test(name))) continue;
       const text = readFileSync(abs, "utf8");
       const format = formatFor(rel);
@@ -309,7 +311,6 @@ export function validateOverlay(
   // Load existing files
   if (factoryRoot) {
     for (const entry of listTree(factoryRoot)) {
-      if (entry.path.toLowerCase() === "worktree.yaml") continue;
       const abs = confinedPath(factoryRoot, entry.path);
       if (abs && existsSync(abs)) merged.set(entry.path, readFileSync(abs, "utf8"));
     }
@@ -654,7 +655,7 @@ export function configStudioRoutes(
       writable,
       supportedModes,
       defaultMode,
-      entries: entries.filter((entry) => entry.path.toLowerCase() !== "worktree.yaml"),
+      entries,
       ...(running ? { revision: revisionStatus(running, snapshotOf(entries, sha256)) } : {}),
     };
     return c.json(response);

@@ -410,6 +410,11 @@ describe("versioned studio edits", () => {
     const request = studio(dir);
     const file = join(dir, ".factory", "worktree.yaml");
     const put = (data: unknown) => request(API_ROUTES.worktreeConfig, data, "PUT");
+    const tree = async () =>
+      (await (await request(API_ROUTES.configTree)).json()) as {
+        revision: { saved: string; inSync: boolean };
+      };
+    const original = await tree();
     expect((await put({ envCopy: [".env"], expectedDigest: null })).status).toBe(200);
     expect((await put({ envCopy: [], expectedDigest: null })).status).toBe(409);
     writeFileSync(
@@ -427,6 +432,7 @@ describe("versioned studio edits", () => {
       expect((await put(bad)).status).toBe(400);
     expect((await put(update)).status).toBe(200);
     expect((await put(update)).status).toBe(409);
+    expect((await tree()).revision).toEqual(original.revision);
     expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
       postCreate: ["echo hi"],
       preRemove: ["cleanup"],
