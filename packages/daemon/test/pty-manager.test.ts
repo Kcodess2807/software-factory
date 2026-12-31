@@ -52,6 +52,69 @@ const outputOf = (frames: PtyServerFrame[]) =>
     .join("");
 
 describe("pty manager", () => {
+  it("reports quiet jobs after idle, redacts the tail and clears on activity or exit", async () => {
+    const { manager, spawner, start } = setup({ stallAfterMs: 45, idleAfterMs: 20 });
+    const id = start();
+    const proc = spawner.last();
+    proc.output("checking sk-abcdefghijklmnopqrst\n");
+    await until("stall", () => !!manager.get(id)?.stall);
+    expect(manager.get(id)?.stall).toEqual({
+      since: manager.get(id)?.lastActivityAt,
+      tail: "checking [redacted]\n",
+    });
+    expect(proc.signals).toEqual([]);
+    manager.write(id, "go");
+    expect(manager.get(id)?.stall).toBeUndefined();
+    await until("stall after input", () => !!manager.get(id)?.stall);
+    proc.output("continue? ");
+    expect(manager.get(id)?.stall).toBeUndefined();
+    await pause(80);
+    expect(manager.get(id)?.stall).toBeUndefined();
+    proc.output("working\n");
+    await until("stall before exit", () => !!manager.get(id)?.stall);
+    proc.exit(1);
+    expect(manager.get(id)?.stall).toBeUndefined();
+  });
+
+  it("keeps interactive agents alive across interrupted turns and escalates back-to-back interrupts", async () => {
+    const { manager, start, status } = setup({ spawners: {} });
+    // Directly launched interactive program that handles Ctrl-C and keeps accepting turns.
+    const agent = start({
+      command: [
+        "/bin/sh",
+        "-c",
+        `trap 'echo turn-cancelled' INT; echo agent-ready; while read line; do echo "got:$line"; done`,
+      ],
+    });
+    await until("agent ready", () => !!manager.scrollback(agent)?.includes("agent-ready"));
+    manager.interrupt(agent);
+    await until("turn cancelled", () => !!manager.scrollback(agent)?.includes("turn-cancelled"));
+    manager.write(agent, "next-turn\r");
+    await until("follow-up turn", () => !!manager.scrollback(agent)?.includes("got:next-turn"));
+    // A second interrupt right after submitting new input must NOT escalate to SIGTERM.
+    manager.interrupt(agent);
+    await until(
+      "second cancel",
+      () => (manager.scrollback(agent)?.match(/turn-cancelled/g)?.length ?? 0) >= 2,
+    );
+    await pause(500);
+    expect(status(agent)).not.toBe("exited");
+    manager.write(agent, "third-turn\r");
+    await until("third turn", () => !!manager.scrollback(agent)?.includes("got:third-turn"));
+    await manager.terminate(agent);
+
+    // Back-to-back interrupts (0 ms gap) escalate to SIGTERM while leaving the shell alive.
+    const id = start({ command: ["/bin/sh", "-i"] });
+    manager.write(id, `/bin/sh -c 'trap "" INT; echo "ready"123; exec sleep 60'\r`);
+    await until("foreground child", () => !!manager.scrollback(id)?.includes("ready123"));
+    manager.interrupt(id);
+    manager.interrupt(id);
+    await pause(400);
+    manager.write(id, "echo done'123'\r");
+    await until("shell prompt", () => !!manager.scrollback(id)?.includes("done123"));
+    expect(status(id)).not.toBe("exited");
+  }, 15000);
+
   it("creates a session and reports its view", () => {
     const { manager, spawner, start, stateDir } = setup({ env: { BASE: "1" } });
     const id = start({

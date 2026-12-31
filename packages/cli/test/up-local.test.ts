@@ -241,7 +241,7 @@ describe("factory up --agents --local", () => {
         "implement",
         "claude/edit_files.jsonl",
         "5f0c2b9e-3d1a-4c8e-9f61-0a7b2c4d6e81",
-        "test \"$(cat note.txt)\" = broken && printf 'repaired\\n' > note.txt",
+        "test \"$(cat note.txt)\" = broken && printf 'repaired\\n' > note.txt && echo unnecessary > zzz.txt",
       );
       const warnings: string[] = [];
       const started = await startUp(
@@ -296,7 +296,7 @@ describe("factory up --agents --local", () => {
           env: {},
           out: (line) => output.push(line),
           err: (line) => errors.push(line),
-          signal: AbortSignal.timeout(30_000),
+          signal: AbortSignal.timeout(120_000),
         },
       );
       const review = await details();
@@ -313,7 +313,7 @@ describe("factory up --agents --local", () => {
           .map((event) => event.payload),
       }).toMatchObject({ follow: 0, errors: [], status: "awaiting_approval" });
       expect(output.join("")).toContain(`${url}/runs/${runId}?tab=decision`);
-      const approval = review.approvals?.find((entry) => entry.status === "open");
+      let approval = review.approvals?.find((entry) => entry.status === "open");
       expect(approval?.viewer.canDecide).toBe(true);
       if (!approval) throw new Error("expected a change approval");
       const gates = review.events.filter((event) => event.type === "gate.result_recorded");
@@ -332,9 +332,60 @@ describe("factory up --agents --local", () => {
           event.type === "effect.succeeded" && event.payload.effect === "github.open_pull_request",
       );
       if (draft?.type !== "effect.succeeded") throw new Error("expected a local draft result");
-      const sha = draft.payload.result?.headSha;
+      let sha = String(draft.payload.result?.headSha);
       expect(sha).toMatch(/^[a-f0-9]{40}$/);
       expect(await git(bare, ["show", `${sha}:note.txt`])).toBe("repaired");
+      const first = approval;
+      const select = () =>
+        post(API_ROUTES.patchSelection.replace(":id", runId), {
+          reviewed: {
+            runId,
+            hash: first.bindsTo[0]?.hash,
+            baseSha: base,
+            headSha: draft.payload.result?.headSha,
+          },
+          acceptedIds: ["h1", "h2"],
+          includedIds: ["h1"],
+        });
+      const responses = await Promise.all([select(), select()]);
+      const chosen = responses.find((r) => r.status === 200);
+      if (!chosen) throw new Error((await Promise.all(responses.map((r) => r.text()))).join(","));
+      expect(responses.map((r) => r.status).sort()).toEqual([200, 409]);
+      const replacement = (await chosen.json()) as { revision: { headSha: string; hash: string } };
+      expect(replacement.revision.headSha).not.toBe(sha);
+      sha = replacement.revision.headSha;
+      expect(await git(bare, ["ls-tree", sha, "zzz.txt"])).toBe("");
+      expect(await git(bare, ["show", `${sha}:note.txt`])).toBe("repaired");
+      let revised = await details();
+      for (let i = 0; i < 600 && !revised.approvals?.some((a) => a.status === "open"); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        revised = await details();
+      }
+      expect(revised.approvals?.find((a) => a.approvalId === first.approvalId)?.status).toBe(
+        "invalidated",
+      );
+      expect(revised.evidence[0]?.gates.find((g) => g.name === "tests")).toMatchObject({
+        artifactHash: replacement.revision.hash,
+        result: "pass",
+      });
+      approval = revised.approvals?.find((a) => a.status === "open");
+      if (!approval)
+        throw new Error(`no replacement approval: ${JSON.stringify(revised.events.slice(-4))}`);
+      expect(approval.bindsTo[0]?.hash).toBe(replacement.revision.hash);
+      expect(
+        (
+          await post(
+            actionPath,
+            {
+              kind: "decide",
+              approvalId: first.approvalId,
+              decision: "approve",
+              bindsTo: first.bindsTo,
+            },
+            "obsolete-vote",
+          )
+        ).status,
+      ).toBe(409);
       const branch = `factory/approved/${runId}`;
       const refs = () =>
         git(checkout, ["for-each-ref", "--format=%(objectname)", `refs/heads/${branch}`]);
@@ -413,7 +464,7 @@ describe("factory up --agents --local", () => {
       await proxy?.stop();
       await rm(dir, { recursive: true, force: true });
     }
-  }, 45_000);
+  }, 180_000);
 
   it("starts a scheduled run without GitHub and records its comment stage locally", async () => {
     const dir = await mkdtemp(join(tmpdir(), "sf-local-cron-"));

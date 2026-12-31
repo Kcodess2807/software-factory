@@ -3,7 +3,7 @@
  * app's supervisor (apps/mac/src/daemon-supervisor.ts) is the main caller and fixes the contract:
  * the token comes in on stdin, one ready line goes out, and SIGTERM ends every terminal.
  */
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   closeSync,
   mkdirSync,
@@ -13,7 +13,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { mkdtemp, rm } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   createDaemonServer,
@@ -21,11 +22,34 @@ import {
   createPtyManager,
   createSessionVault,
   createWorktreeManager,
+  type DaemonServerOptions,
   type RepoGrant,
 } from "@agentrail/daemon";
+import { createMemoryGateCache, createStaticBuiltins, runGatePass } from "@agentrail/gates";
+import {
+  createCommandEvaluator,
+  createFailToPassEvaluator,
+  secretScanEvaluator,
+} from "@agentrail/verifier";
+import {
+  baseConfigLoader,
+  buildVerifier,
+  gitChangeSource,
+  memoryEvidenceSink,
+  ONE_RUN_PER_PULL_REQUEST,
+  resolveVerifyPlan,
+} from "@agentrail/verify";
+import { gitChangeHash } from "@agentrail/workflow";
+import { defaultWorkflow } from "./baseline.ts";
 import type { DaemonArgs } from "./daemon-args.ts";
+import { loadFactoryConfig } from "./gate-config.ts";
+import { defaultBase, resolveCommit } from "./git-config.ts";
 
 export interface DaemonRuntime {
+  /** A host with a dedicated owner transport and trust-tier UI may opt in.
+   * Stock factory daemon has neither and never treats a bearer as provenance. */
+  localOwner?: NonNullable<DaemonServerOptions["localOwner"]>;
+  enableLocalOsSandbox?: boolean;
   cwd: string;
   version: string;
   stdin: AsyncIterable<Uint8Array | string>;
@@ -131,6 +155,88 @@ function removeOwnFile(path: string, expected: string): void {
   }
 }
 
+/** Like factory gate run --base, verify committed bytes in a fresh offline verifier.
+ * A linked branch cannot supply its own gate definitions. No forge or model credentials. */
+export const runWorktreeGates: NonNullable<DaemonServerOptions["runGates"]> = async (
+  { path, gates },
+  root,
+) => {
+  const head = await resolveCommit(path, "HEAD");
+  const base = await defaultBase(root);
+  if (!head.ok || !base.ok) return { ok: false, error: "cannot resolve gate revisions" };
+  const headSha = head.value;
+  const git = {
+    repo: "local/checkout",
+    ref: headSha,
+    baseRef: base.value.rev,
+    baseSha: base.value.commit,
+    headSha,
+  };
+  const signal = new AbortController().signal;
+  const cacheDir = await mkdtemp(join(tmpdir(), "sf-daemon-gates-"));
+  try {
+    const read = await gitChangeSource({ cacheDir, cloneUrl: () => path }).read(
+      { git, hash: gitChangeHash(git) },
+      signal,
+    );
+    if (!read.ok) return { ok: false, error: "could not read local change" };
+    const { change, reader } = read.value;
+    const loaded = await baseConfigLoader((dir) => loadFactoryConfig(dir), { localRepo: root })(
+      change,
+      signal,
+    );
+    if (!loaded.ok || !loaded.config)
+      return { ok: false, error: "missing or invalid .factory configuration at the base commit" };
+    const config = loaded.config;
+    const resolved = await resolveVerifyPlan(config, defaultWorkflow(config));
+    if (!resolved.ok) return { ok: false, error: resolved.error };
+    const { plan } = resolved;
+    const requested = new Set(gates);
+    const runnable = plan.gates.filter(
+      (g) =>
+        !["external_check", "builtin.required_checks", "llm_judge"].includes(g.spec.kind) &&
+        (!requested.size || requested.has(g.name)),
+    );
+    if (!runnable.length || (requested.size && requested.size !== runnable.length))
+      return { ok: false, error: "no matching local gate plan" };
+    const evidence = memoryEvidenceSink();
+    const result = await runGatePass(
+      {
+        runId: "local",
+        stage: { id: plan.stageId, attempt: 1 },
+        passId: `local-${randomUUID()}`,
+        trigger: "verify_only",
+        change,
+        gates: runnable,
+      },
+      {
+        evaluators: [
+          ...createStaticBuiltins({ dedupe: ONE_RUN_PER_PULL_REQUEST }),
+          createCommandEvaluator(),
+          createFailToPassEvaluator(),
+          secretScanEvaluator,
+        ],
+        verifier: buildVerifier({
+          settings: { isolation: "docker" },
+          evidence,
+          runner: plan.runner,
+          runners: config.runners,
+        }),
+        reader,
+        evidence,
+        cache: createMemoryGateCache(),
+        clock: { now: Date.now },
+        emit: () => {},
+        signal,
+      },
+    );
+    if (!result.ok) return { ok: false, error: "local gate pass failed" };
+    return { ok: true, value: { path, headSha, gates: [...result.summary.rows] } };
+  } finally {
+    await rm(cacheDir, { recursive: true, force: true });
+  }
+};
+
 /** Runs the daemon until `rt.stop` resolves. Returns the exit code. */
 export async function daemon(args: DaemonArgs, rt: DaemonRuntime): Promise<number> {
   const fail = (message: string) => {
@@ -175,9 +281,14 @@ export async function daemon(args: DaemonArgs, rt: DaemonRuntime): Promise<numbe
     const lock = acquireStateLock(stateDir);
     if ("error" in lock) return fail(lock.error);
     lockFile = lock.path;
-    pty = createPtyManager({ stateDir });
+    pty = createPtyManager({
+      stateDir,
+      enableLocalOsSandbox: rt.enableLocalOsSandbox === true && !!rt.localOwner,
+    });
     server = createDaemonServer({
       version: rt.version,
+      runGates: runWorktreeGates,
+      ...(rt.localOwner ? { localOwner: rt.localOwner } : {}),
       pty,
       worktrees: createWorktreeManager({ worktreeBaseDir: join(stateDir, "worktrees") }),
       vault: createSessionVault({ stateDir }),

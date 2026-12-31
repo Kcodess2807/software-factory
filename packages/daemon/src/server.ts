@@ -12,15 +12,24 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import {
   type DaemonPtySessionView,
+  type DaemonRepoView,
   type DaemonSessionMode,
   isBoundedText,
   isClosedArray,
   isId,
   isPlainClosedRecord,
+  isRepositoryRelativePath,
   isRunId,
   type PtyServerFrame,
   parsePtyClientFrame,
+  parseWorktreeCommitRequest,
+  parseWorktreeCreateRequest,
   type SessionVaultQuery,
+  type WorktreeDraftPrRequest,
+  type WorktreeGateRunRequest,
+  type WorktreeGateRunResult,
+  type WorktreePushRequest,
+  type WorktreeStageRequest,
 } from "@agentrail/contracts";
 import type { DaemonResult, PtyCreateInput, PtyManager } from "./pty-manager.ts";
 import { type SessionVault, vaultCursorOffset } from "./session-vault.ts";
@@ -41,6 +50,12 @@ export type RepoGrant = {
 
 export type DaemonServerOptions = {
   version: string;
+  /** Host-only provenance check. A bearer token or request body cannot establish ownership. */
+  localOwner?: (request: IncomingMessage) => boolean;
+  runGates?: (
+    input: WorktreeGateRunRequest,
+    root: string,
+  ) => Promise<DaemonResult<WorktreeGateRunResult>>;
   pty: PtyManager;
   worktrees: WorktreeManager;
   vault: SessionVault;
@@ -204,7 +219,11 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
     return session;
   }
 
-  async function createSession(body: unknown) {
+  function ownerOrigin(req: IncomingMessage) {
+    return expected && options.localOwner?.(req) === true ? "owner" : undefined;
+  }
+
+  async function createSession(body: unknown, req: IncomingMessage) {
     const input = parseBody(
       body,
       {
@@ -238,6 +257,7 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
     return unwrap(
       pty.create({
         ...input,
+        ...(input.mode === "sandbox" && ownerOrigin(req) ? { origin: "owner" } : {}),
         repoRoot: grant.root,
         worktreePath: worktree.path,
         ...(branch === undefined ? {} : { branch }),
@@ -246,7 +266,7 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
   }
 
   function stream(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
-    sessionOr404(id);
+    const session = sessionOr404(id);
     // `Last-Event-ID` is what an EventSource sends when it reconnects.
     const since = Number(req.headers["last-event-id"] ?? url.searchParams.get("sinceSeq") ?? 0);
     res.writeHead(200, {
@@ -258,22 +278,36 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
       if (res.writableLength > MAX_STREAM_BACKLOG_BYTES) res.destroy();
       else res.write(text);
     };
-    const send = (frame: PtyServerFrame) => {
-      const seq = "seq" in frame ? `id: ${frame.seq}\n` : "";
-      write(`${seq}data: ${JSON.stringify(frame)}\n\n`);
-    };
-    const subscription = pty.subscribe(id, send, {
-      sinceSeq: Number.isSafeInteger(since) && since > 0 ? since : 0,
-    });
+    let unsubscribe: (() => void) | undefined;
+    let ended = false;
     const keepalive = setInterval(() => write(": keepalive\n\n"), options.keepaliveMs ?? 15_000);
     const end = () => {
+      if (ended) return;
+      ended = true;
       clearInterval(keepalive);
-      if (subscription.ok) subscription.value();
+      unsubscribe?.();
       streams.delete(end);
       res.end();
     };
     streams.add(end);
-    res.on("close", end);
+    res.once("close", end);
+    const subscription = pty.subscribe(
+      id,
+      (frame) => {
+        const seq = "seq" in frame ? `id: ${frame.seq}\n` : "";
+        write(`${seq}data: ${JSON.stringify(frame)}\n\n`);
+        if (frame.kind === "exit") end();
+      },
+      {
+        sinceSeq:
+          session.status !== "exited" && Number.isSafeInteger(since) && since > 0 ? since : 0,
+      },
+    );
+    // subscribe replays synchronously, including exit. A restored session may lack an exit code.
+    if (!subscription.ok) return end();
+    unsubscribe = subscription.value;
+    if (ended) unsubscribe();
+    else if (session.status === "exited") end();
   }
 
   function vaultQuery(params: URLSearchParams): SessionVaultQuery {
@@ -333,7 +367,7 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
           sessionOr404(id);
           // Attached only for this request; a client that wants to watch opens the stream.
           const frames: PtyServerFrame[] = [];
-          const connection = pty.connect((event) => frames.push(event));
+          const connection = pty.connect((event) => frames.push(event), ownerOrigin(req));
           connection.handle(frame);
           connection.close();
           const error = frames.find((event) => event.kind === "error");
@@ -343,35 +377,100 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
       };
     }
 
+    if (area === "worktrees" || area === "repos") {
+      const keys =
+        req.method !== "GET" || area === "repos"
+          ? []
+          : id === undefined
+            ? ["repoRoot"]
+            : id === "diff"
+              ? ["path", "staged"]
+              : ["path"];
+      const seen = new Set<string>();
+      for (const key of searchParams.keys()) {
+        if (seen.has(key) || !keys.includes(key)) throw new HttpError(400, "invalid query");
+        seen.add(key);
+      }
+    }
     if (area === "worktrees" && id !== undefined && action === undefined) {
-      if (id === "status") {
+      if (id === "status" || id === "diff")
         return {
           GET: async () => {
+            const staged = searchParams.get("staged") ?? "false";
+            if (staged !== "true" && staged !== "false") throw new HttpError(400, "invalid staged");
             const { path } = await worktreeAt(searchParams.get("path"));
+            if (id === "diff") return unwrap(await worktrees.diff(path, staged === "true"));
             return { path, status: unwrap(await worktrees.getGitStatus(path)) };
           },
         };
-      }
-      if (id !== "commit") return undefined;
+      if (!["stage", "unstage", "commit", "gates", "push", "pr"].includes(id)) return;
       return {
         POST: async () => {
+          const raw = await readJson(req);
+          const name = (v: unknown): v is string =>
+            typeof v === "string" && /^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/.test(v);
+          if (id === "commit") {
+            const body = parseWorktreeCommitRequest(raw);
+            if (!body) throw new HttpError(400, "invalid commit request");
+            const { path, grant } = await worktreeAt(body.path);
+            const { allowHooks = false } = options.hookConsent?.(grant.root) ?? {};
+            return unwrap(await worktrees.commitWorktree(path, { ...body, allowHooks }));
+          }
+          if (id === "stage" || id === "unstage") {
+            const file = (v: unknown): v is string =>
+              isRepositoryRelativePath(v) && !v.startsWith(":") && !/[\r\n]/.test(v);
+            const body = parseBody(raw, {
+              path: isPath,
+              files: (v) => isClosedArray(v, 10000, file) && v.length > 0,
+            }) as WorktreeStageRequest;
+            const { path } = await worktreeAt(body.path);
+            unwrap(
+              await (id === "stage"
+                ? worktrees.stageFiles(path, body.files)
+                : worktrees.unstageFiles(path, body.files)),
+            );
+            return { path, status: unwrap(await worktrees.getGitStatus(path)) };
+          }
+          if (id === "gates") {
+            const body = parseBody(
+              raw,
+              { path: isPath },
+              { gates: (v) => isClosedArray(v, Number.MAX_SAFE_INTEGER, name) },
+            ) as WorktreeGateRunRequest;
+            const { path, grant } = await worktreeAt(body.path);
+            if (!options.runGates) throw new HttpError(409, "local gate runner unavailable");
+            return unwrap(await options.runGates({ ...body, path }, grant.root));
+          }
+          if (id === "push") {
+            const body = parseBody(
+              raw,
+              { path: isPath },
+              { remote: name, setUpstream: (v) => typeof v === "boolean" },
+            ) as WorktreePushRequest;
+            const { path } = await worktreeAt(body.path);
+            return unwrap(await worktrees.push({ ...body, path }));
+          }
           const body = parseBody(
-            await readJson(req),
-            { path: isPath, message: isText(65_536) },
-            { all: (value) => typeof value === "boolean" },
-          );
-          const { path, grant } = await worktreeAt(body.path);
-          const { allowHooks = false } = options.hookConsent?.(grant.root) ?? {};
-          const message = body.message as string;
-          return unwrap(
-            await worktrees.commitWorktree(path, { message, all: body.all === true, allowHooks }),
-          );
+            raw,
+            { path: isPath, title: isText(65536) },
+            {
+              body: (v) => typeof v === "string" && !v.includes("\0"),
+              baseRef: (branch) => !!parseWorktreeCreateRequest({ repoRoot: "/", branch }),
+            },
+          ) as WorktreeDraftPrRequest;
+          const { path } = await worktreeAt(body.path);
+          return unwrap(await worktrees.draftPr({ ...body, path }));
         },
       };
     }
 
     if (id !== undefined) return undefined;
     switch (area) {
+      case "repos":
+        return {
+          GET: (): DaemonRepoView[] =>
+            options.repos().map(({ root, directLocal }) => ({ root, directLocal })),
+        };
       case "health":
         return {
           GET: () => ({
@@ -386,7 +485,7 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
         return {
           GET: () => ({ sessions: pty.list() }),
           POST: async () => {
-            const session = await createSession(await readJson(req));
+            const session = await createSession(await readJson(req), req);
             res.statusCode = 201;
             return { session };
           },

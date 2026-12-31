@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -19,6 +19,7 @@ import {
   type RunsResponse,
   TEAM_API_ROUTES,
 } from "@agentrail/contracts";
+import { CONFIG_IMPORT_ROUTE, CONFIG_INIT_ROUTE, type ConfigDraft } from "@agentrail/server";
 import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -509,3 +510,80 @@ describe("factory up --demo, end to end", () => {
     expect(existsSync(join(dir, ".factory-local"))).toBe(false);
   }, 20_000);
 });
+
+it("previews starter and Symphony files and prepares a digest-bound Config Studio branch", async () => {
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.com");
+  git("config", "commit.gpgsign", "false");
+  const start = async () => {
+    const result = await startUp(
+      { demo: false, port: 0, webDir: undefined, stateDir: undefined },
+      runtime(),
+    );
+    if (!result.ok) throw new Error(result.message);
+    const { url, close } = result.started;
+    const post = (route: string, body: unknown) =>
+      fetch(url + route, {
+        method: "POST",
+        headers: { origin: url, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    return { post, url, close };
+  };
+  const preview = await start();
+  try {
+    const draft = (await (await preview.post(CONFIG_INIT_ROUTE, {})).json()) as ConfigDraft;
+    expect(draft.files.map((f) => f.path)).toContain("factory.yaml");
+    const imported = (await (
+      await preview.post(CONFIG_IMPORT_ROUTE, {
+        workflowMarkdown: "---\nagent: { max_turns: 7 }\nunknown: text\n---\nMake the change.",
+      })
+    ).json()) as ConfigDraft;
+    const agent = imported.files.find((f) => f.path === "agents/implement.md")?.content;
+    expect(agent).toContain("max_turns: 7");
+    expect(agent).toContain("Make the change.");
+    expect(imported.warnings.length).toBeGreaterThan(0);
+    expect(existsSync(join(dir, ".factory"))).toBe(false);
+  } finally {
+    await preview.close();
+  }
+  expect(run(["init", "--no-editor"], { cwd: dir }).code).toBe(0);
+  git("add", ".factory");
+  git("commit", "-qm", "Base");
+  writeFileSync(join(dir, "local.txt"), "private");
+  git("add", "local.txt");
+  const { url, post, close } = await start();
+  try {
+    const saved = async () =>
+      ((await (await fetch(url + API_ROUTES.configTree)).json()) as { revision: { saved: string } })
+        .revision.saved;
+    const path = "factory.yaml";
+    const base = readFileSync(join(dir, ".factory", path), "utf8");
+    const branch = "factory/studio";
+    const fields = { branch, mode: "pr", files: [{ path, content: `${base}\n# proposal\n` }] };
+    const response = await post(API_ROUTES.configApply, {
+      ...fields,
+      expectedDigest: await saved(),
+    });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(JSON.parse(text).pr).toMatchObject({ branch, status: "prepared" });
+    expect(git("show", `${branch}:.factory/factory.yaml`)).toContain("# proposal");
+    expect(git("branch", "--show-current")).toBe("main");
+    expect(git("diff", "--cached", "--name-only")).toBe("local.txt");
+    expect(git("ls-tree", branch, "local.txt")).toBe("");
+    writeFileSync(join(dir, ".factory", path), `${base}\n# unsaved\n`);
+    const stale = await post(API_ROUTES.configApply, {
+      ...fields,
+      branch: "other",
+      expectedDigest: await saved(),
+    });
+    expect(stale.status).toBe(502);
+    expect(git("branch", "--list", "other")).toBe("");
+  } finally {
+    await close();
+  }
+}, 30000);

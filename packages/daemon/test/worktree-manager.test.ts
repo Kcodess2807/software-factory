@@ -396,6 +396,9 @@ describe("worktree manager", () => {
     });
     expect(await two.manager.findWorktree(two.repo, path)).toBeUndefined();
     expect(await one.manager.findWorktree(one.repo, join(path, ".."))).toBeUndefined();
+    // Registration in the original repo alone is insufficient after a checkout is replaced.
+    writeFileSync(join(path, ".git"), `gitdir: ${join(two.repo, ".git")}\n`);
+    expect(await one.manager.findWorktree(one.repo, path)).toBeUndefined();
   });
 
   it("makes short, safe directory names", () => {
