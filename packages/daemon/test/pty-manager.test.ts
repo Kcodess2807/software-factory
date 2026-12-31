@@ -76,13 +76,33 @@ describe("pty manager", () => {
     expect(manager.get(id)?.stall).toBeUndefined();
   });
 
-  it("escalates an ignored interrupt in the foreground while leaving the interactive shell alive", async () => {
+  it("keeps interactive agents alive on a single interrupt and escalates on a second interrupt", async () => {
     const { manager, start, status } = setup({ spawners: {} });
+    // Directly launched interactive program that handles Ctrl-C and keeps accepting turns.
+    const agent = start({
+      command: [
+        "/bin/sh",
+        "-c",
+        `trap 'echo turn-cancelled' INT; echo agent-ready; while read line; do echo "got:$line"; done`,
+      ],
+    });
+    await until("agent ready", () => !!manager.scrollback(agent)?.includes("agent-ready"));
+    manager.interrupt(agent);
+    await until("turn cancelled", () => !!manager.scrollback(agent)?.includes("turn-cancelled"));
+    await pause(900);
+    expect(status(agent)).not.toBe("exited");
+    manager.write(agent, "next-turn\r");
+    await until("follow-up turn", () => !!manager.scrollback(agent)?.includes("got:next-turn"));
+    await manager.terminate(agent);
+
+    // A foreground job ignoring SIGINT inside an interactive shell escalates on a second interrupt.
     const id = start({ command: ["/bin/sh", "-i"] });
     manager.write(id, `/bin/sh -c 'trap "" INT; echo "ready"123; exec sleep 60'\r`);
     await until("foreground child", () => !!manager.scrollback(id)?.includes("ready123"));
     manager.interrupt(id);
-    await pause(1100);
+    await pause(200);
+    manager.interrupt(id);
+    await pause(300);
     manager.write(id, "echo done'123'\r");
     await until("shell prompt", () => !!manager.scrollback(id)?.includes("done123"));
     expect(status(id)).not.toBe("exited");

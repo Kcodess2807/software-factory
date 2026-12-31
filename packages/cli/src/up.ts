@@ -884,7 +884,11 @@ export function stewardHost(
           while (!closed && dirty) {
             dirty = false;
             const page = await source.events({ ...(after && { after }), limit: 256 });
-            if (!page.ok) throw new Error("lost event cursor");
+            if (!page.ok) {
+              initialized = false;
+              after = undefined;
+              throw new Error("lost event cursor");
+            }
             const changed = new Set<string>();
             for (const event of page.events) {
               after = event.id;
@@ -973,7 +977,12 @@ function workspaceHost(
         ]),
       ),
     ),
-    patch: { repository, replaceRevision },
-    steward: stewardHost(source, replaceRevision, rt.repairCandidate, warn),
+    // Local patch selection writes a commit to the shared local bare repository that gates read.
+    // On remote forges, omit patch selection until a publisher pushes the candidate revision.
+    ...(binding?.origin === "local" ? { patch: { repository, replaceRevision } } : {}),
+    // Only expose CI Steward when a real candidate repair runner is configured.
+    ...(rt.repairCandidate
+      ? { steward: stewardHost(source, replaceRevision, rt.repairCandidate, warn) }
+      : {}),
   };
 }

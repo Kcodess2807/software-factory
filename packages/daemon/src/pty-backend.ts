@@ -212,6 +212,7 @@ export function spawnSubprocessBackend(
 
       // Preserve write order while we identify the foreground process for an interrupt.
       let pendingInterrupt: string[] | undefined;
+      let lastInterrupt: { at: number; targets: Map<number, Row> } | undefined;
       return {
         pid,
         write(data) {
@@ -251,8 +252,10 @@ export function spawnSubprocessBackend(
         interrupt() {
           if (exited || !pid) return;
           if (process.platform === "win32") return void child.stdin.write("\x03");
-          // Snapshot the foreground job before Ctrl-C. Never escalate against a new job,
-          // a background job, or the interactive shell that got its terminal back.
+          // A single interrupt only delivers Ctrl-C / SIGINT so interactive agents and REPLs
+          // that cancel a turn on SIGINT stay alive. A second interrupt within the window
+          // escalates to SIGTERM for foreground processes that stayed alive and ignored it,
+          // while still leaving a bare interactive shell alive.
           const command = settings.sessionCommand ?? options.command;
           const shell =
             /^(?:sh|bash|zsh|dash|ksh|fish|csh|tcsh)$/.test(basename(command[0] ?? "")) &&
@@ -272,23 +275,28 @@ export function spawnSubprocessBackend(
           pendingInterrupt = [];
           processTree(pid, (tree) => {
             if (exited) return;
-            const targets = new Map(foreground(tree).map((row) => [row.pid, row]));
+            const current = foreground(tree);
+            const now = Date.now();
+            const prior =
+              lastInterrupt && now - lastInterrupt.at <= 3_000 ? lastInterrupt : undefined;
+            const remaining = prior
+              ? current.filter((row) => {
+                  const target = prior.targets.get(row.pid);
+                  return target?.pgid === row.pgid && target.tty === row.tty;
+                })
+              : [];
             if (wrapped) child.stdin.write("\x03");
             else signalAll([-pid], "SIGINT");
             for (const input of pendingInterrupt ?? []) child.stdin.write(input);
             pendingInterrupt = undefined;
-            if (!targets.size) return;
-            setTimeout(() => {
-              if (exited) return;
-              processTree(pid, (current) => {
-                if (exited) return;
-                const remaining = foreground(current).filter((row) => {
-                  const target = targets.get(row.pid);
-                  return target?.pgid === row.pgid && target.tty === row.tty;
-                });
-                signalAll(remaining.map((row) => row.pid).reverse(), "SIGTERM");
-              });
-            }, 750).unref();
+            if (remaining.length > 0) {
+              lastInterrupt = undefined;
+              signalAll(remaining.map((row) => row.pid).reverse(), "SIGTERM");
+              return;
+            }
+            lastInterrupt = current.length
+              ? { at: now, targets: new Map(current.map((row) => [row.pid, row])) }
+              : undefined;
           });
         },
       };
