@@ -7,6 +7,7 @@ import type {
   DaemonPtySessionView,
   DaemonSessionMode,
   DaemonSessionStatus,
+  DaemonTrustTier,
   WorktreeGitStatusView,
   WorktreeResourceView,
 } from "@agentrail/contracts";
@@ -397,11 +398,37 @@ export function parseLayout(value: unknown): Layout {
 
 // ---- sessions ---------------------------------------------------------------------------
 
-/** ADR-0030: always named in full. A worktree keeps files apart; it is not a sandbox. */
-export const MODE_TEXT: Record<DaemonSessionMode, { label: string; detail: string }> = {
-  sandbox: {
+type Named = { label: string; detail: string };
+
+/** ADR-0033: what the host recorded about a session. The names are the ADR's, in full. */
+export const TRUST_TEXT: Record<DaemonTrustTier, Named> = {
+  governed: {
     label: "Governed Sandbox",
     detail: "Runs in an isolated sandbox with the limits of its run.",
+  },
+  local_isolated_subscription: {
+    label: "Local isolated subscription · outside Rule of Two",
+    detail:
+      "Runs on this computer with limited access to its files, and can see your CLI login. Not governed.",
+  },
+  direct_local: {
+    label: "Direct local",
+    detail: "Runs on this computer as you, with your files, logins and network. Not a sandbox.",
+  },
+  cloud_microvm: {
+    label: "Cloud MicroVM",
+    detail: "Runs on a remote machine of its own, without your files or logins.",
+  },
+};
+
+/**
+ * ADR-0030: how a session was started. It proves nothing about trust, so a sandbox whose tier
+ * nobody recorded says exactly that. A worktree keeps files apart; it is not a sandbox.
+ */
+export const MODE_TEXT: Record<DaemonSessionMode, Named> = {
+  sandbox: {
+    label: "Sandbox · trust tier not recorded",
+    detail: "Started in a sandbox by an older version, which didn't record what kind.",
   },
   local_byos: {
     label: "Direct Local",
@@ -409,6 +436,10 @@ export const MODE_TEXT: Record<DaemonSessionMode, { label: string; detail: strin
   },
   ssh: { label: "SSH host", detail: "Runs on another computer, with your account there." },
 };
+
+/** The badge of a session: its recorded tier, and only without one how it was started. */
+export const sessionTrust = (session: Pick<DaemonPtySessionView, "mode" | "trustTier">): Named =>
+  (session.trustTier && TRUST_TEXT[session.trustTier]) ?? MODE_TEXT[session.mode];
 
 export const STATUS_TEXT: Record<DaemonSessionStatus, string> = {
   starting: "Starting",
@@ -453,7 +484,8 @@ export type WorktreeRow = {
   status?: WorktreeGitStatusView;
   changes: number;
   dirty: boolean;
-  mode?: DaemonSessionMode;
+  /** What runs in it now: a governed run, or a session by its recorded tier. */
+  trust?: Pick<DaemonPtySessionView, "mode" | "trustTier">;
   sessions: DaemonPtySessionView[];
   run?: RunSummary;
   /** Why this worktree can't be removed; absent when it can. */
@@ -465,6 +497,8 @@ export type RepoGroup = {
   /** The checkout on this computer; absent for a repository only the factory's runs are in. */
   root?: string;
   directLocal: boolean;
+  /** How a new session starts here; see `launchMode`. */
+  launch: "sandbox" | "local_byos";
   worktrees: WorktreeRow[];
   /** Active runs that have no worktree here. */
   runs: RunSummary[];
@@ -485,7 +519,13 @@ function worktreeRow(
     ? status.staged + status.unstaged + status.untracked + status.conflicted
     : 0;
   const dirty = changes > 0 || worktree.dirty === true;
-  const mode = worktree.activeRunId ? "sandbox" : live[0]?.mode;
+  const [session] = live;
+  const trust: WorktreeRow["trust"] = worktree.activeRunId
+    ? { mode: "sandbox", trustTier: "governed" }
+    : session && {
+        mode: session.mode,
+        ...(session.trustTier ? { trustTier: session.trustTier } : {}),
+      };
   const keep = worktree.main
     ? "This is the main checkout"
     : worktree.activeRunId
@@ -503,11 +543,24 @@ function worktreeRow(
     ...(status ? { status } : {}),
     changes,
     dirty,
-    ...(mode ? { mode } : {}),
+    ...(trust ? { trust } : {}),
     sessions: here,
     ...(run ? { run } : {}),
     ...(keep ? { keep } : {}),
   };
+}
+
+/**
+ * How a session starts in a repository. Isolated wherever the host is known to offer it or the
+ * owner hasn't allowed anything else; without isolation only where they did. The host may still
+ * refuse an isolated start, and that refusal is never answered with a Direct Local one (ADR-0033).
+ */
+export function launchMode(
+  repo: { directLocal: boolean },
+  sessions: readonly Pick<DaemonPtySessionView, "mode" | "trustTier">[],
+): "sandbox" | "local_byos" {
+  const isolates = sessions.some((s) => s.trustTier === "local_isolated_subscription");
+  return isolates || !repo.directLocal ? "sandbox" : "local_byos";
 }
 
 /**
@@ -528,7 +581,15 @@ export function repoGroups(input: {
       .map((w) => worktreeRow(w, input.sessions, active, input.statuses.get(w.path)))
       .sort((a, b) => Number(b.worktree.main) - Number(a.worktree.main));
     for (const { run } of worktrees) if (run) placed.add(run.id);
-    return { key: root, name: baseName(root), root, directLocal, worktrees, runs: [] };
+    return {
+      key: root,
+      name: baseName(root),
+      root,
+      directLocal,
+      launch: launchMode({ directLocal }, input.sessions),
+      worktrees,
+      runs: [],
+    };
   });
   for (const run of active) {
     if (placed.has(run.id)) continue;
@@ -537,7 +598,14 @@ export function repoGroups(input: {
       (g) => g.key === repo || g.worktrees.some((w) => w.run?.workItem.repo === repo),
     );
     if (!group) {
-      group = { key: repo, name: repo, directLocal: false, worktrees: [], runs: [] };
+      group = {
+        key: repo,
+        name: repo,
+        directLocal: false,
+        launch: "sandbox",
+        worktrees: [],
+        runs: [],
+      };
       groups.push(group);
     }
     group.runs.push(run);

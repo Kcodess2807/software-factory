@@ -4,6 +4,7 @@
  * spend against the run's limits (`RunDetailResponse.limits`) and the estimate; the older demo
  * runs keep take control and release (thin). Take control is Phase 3 (ADR-0020 §6).
  */
+import type { IsolationTier } from "@agentrail/contracts";
 import { LimitsView } from "../../components/agent/LimitsView.tsx";
 import { LiveSession } from "../../components/agent/LiveSession.tsx";
 import { Previews } from "../../components/agent/Previews.tsx";
@@ -20,12 +21,16 @@ import type { RunDetail } from "../../model/types.ts";
 import { type ConsoleHold, ControlConsole } from "./ControlConsole.tsx";
 import { ReviewPreviewCard } from "./ReviewPreviewCard.tsx";
 
-const ISOLATION: Record<string, string> = {
+const ISOLATION: Record<IsolationTier, string> = {
   container: "container (Docker)",
   microvm: "microVM",
   vm: "virtual machine",
+  os_sandbox: "OS sandbox",
   direct: "none: runs directly on the host",
 };
+/** A newer server may name a tier this build doesn't know. Its raw name says nothing to a person. */
+const isolationText = (tier: IsolationTier | undefined): string =>
+  tier ? (ISOLATION[tier] ?? "not recognized") : "–";
 
 /**
  * Where an agent run's stages ran and what they spent: the runner, its isolation and pool, the
@@ -91,7 +96,7 @@ function AgentSandbox({ run }: { run: RunDetail }) {
             <dt>Runner</dt>
             <dd>{sb.runner || "–"}</dd>
             <dt>Isolation</dt>
-            <dd>{sb.isolation ? (ISOLATION[sb.isolation] ?? sb.isolation) : "–"}</dd>
+            <dd>{isolationText(sb.isolation)}</dd>
             <dt>Pool</dt>
             <dd>{sb.pool || "–"}</dd>
             <dt>Lease</dt>
@@ -183,7 +188,7 @@ function AgentSandbox({ run }: { run: RunDetail }) {
                   {a.runner ?? "–"}
                   {a.pool && <span className="sf-muted"> · {a.pool}</span>}
                 </td>
-                <td>{a.isolation ?? "–"}</td>
+                <td>{isolationText(a.isolation)}</td>
                 <td className="sf-mono">{clock(a.startedAt)}</td>
                 <td>
                   {a.leaseExpiredAt !== undefined ? (

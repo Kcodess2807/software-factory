@@ -265,6 +265,16 @@ export function demoHost(now: () => number = Date.now): WorkspaceHost {
       case "worktrees.remove":
         worktrees = worktrees.filter((w) => w.path !== call.path);
         return { ok: true, value: {} };
+      case "repos.list":
+        return { ok: true, value: [{ root: DEMO_ROOT, directLocal: true }] };
+      case "worktrees.diff":
+      case "worktrees.stage":
+      case "worktrees.unstage":
+      case "worktrees.commit":
+      case "worktrees.gates":
+      case "worktrees.push":
+      case "worktrees.pr":
+        return { ok: false, error: "The demo has no Git repository", status: 409 };
     }
   }
 

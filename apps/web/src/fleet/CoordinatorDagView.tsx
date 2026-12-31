@@ -1,10 +1,11 @@
-import type { DaemonPtySessionView, DaemonSessionMode, RunSummary } from "@agentrail/contracts";
+import type { DaemonPtySessionView, DaemonTrustTier, RunSummary } from "@agentrail/contracts";
 import { useMemo } from "react";
 import { Badge, type BadgeTone } from "../components/ui/badge.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { Card, CardContent, CardHeader } from "../components/ui/card.tsx";
 import { EmptyState } from "../components/ui/empty-state.tsx";
 import { money } from "../lib/format.ts";
+import { sessionTrust, TRUST_TEXT } from "../workspace/model.ts";
 import { buildCoordinatorDag, type CoordinatorDag, type CoordinatorTreeNode } from "./model.ts";
 
 export type CoordinatorDagViewProps = {
@@ -17,11 +18,37 @@ export type CoordinatorDagViewProps = {
   className?: string;
 };
 
-const MODE_BADGE: Record<DaemonSessionMode, { label: string; tone: BadgeTone }> = {
-  sandbox: { label: "Governed Sandbox", tone: "info" },
-  local_byos: { label: "Direct Local", tone: "warning" },
-  ssh: { label: "Remote SSH", tone: "purple" },
+const TIER_TONE: Record<DaemonTrustTier, BadgeTone> = {
+  governed: "info",
+  local_isolated_subscription: "warning",
+  direct_local: "warning",
+  cloud_microvm: "purple",
 };
+type TrustBadge = { label: string; detail: string; tone: BadgeTone };
+
+/**
+ * The trust of everything a node stands for (ADR-0033). A run is governed. Sessions say what their
+ * host recorded, so one that is attached to a run and isn't governed shows beside it.
+ */
+export function trustBadges(
+  node: Pick<CoordinatorTreeNode, "kind" | "attachedSessions">,
+): TrustBadge[] {
+  const badges = new Map<string, TrustBadge>();
+  if (node.kind === "run")
+    badges.set(TRUST_TEXT.governed.label, { ...TRUST_TEXT.governed, tone: TIER_TONE.governed });
+  for (const session of node.attachedSessions) {
+    const text = sessionTrust(session);
+    badges.set(text.label, {
+      ...text,
+      tone: session.trustTier
+        ? (TIER_TONE[session.trustTier] ?? "neutral")
+        : session.mode === "local_byos"
+          ? "warning"
+          : "neutral",
+    });
+  }
+  return [...badges.values()];
+}
 
 function statusTone(status: string): BadgeTone {
   switch (status) {
@@ -63,7 +90,6 @@ function DagNodeCard({
   onSelectNode?: (node: CoordinatorTreeNode) => void;
   onCompareNodes?: (left: CoordinatorTreeNode, right: CoordinatorTreeNode) => void;
 }) {
-  const modeInfo = MODE_BADGE[node.mode];
   const tone = statusTone(node.status);
   const live = isLiveStatus(node.status);
   const canCompareChildren = node.children.length >= 2 && Boolean(onCompareNodes);
@@ -100,7 +126,11 @@ function DagNodeCard({
           }
           action={
             <div className="sf-dag__badges">
-              <Badge tone={modeInfo.tone}>{modeInfo.label}</Badge>
+              {trustBadges(node).map((b) => (
+                <Badge key={b.label} tone={b.tone} title={b.detail}>
+                  {b.label}
+                </Badge>
+              ))}
               <Badge tone={tone} dot={live} live={live}>
                 {node.status.replaceAll("_", " ")}
               </Badge>

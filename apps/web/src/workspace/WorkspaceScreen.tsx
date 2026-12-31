@@ -364,8 +364,8 @@ function Workspace({
       reloadWorktrees();
       return result;
     },
-    onLaunch: async (input: Omit<Parameters<typeof createSession>[1], "mode">) => {
-      const result = await createSession(host, { ...input, mode: "local_byos" });
+    onLaunch: async (input: Parameters<typeof createSession>[1]) => {
+      const result = await createSession(host, input);
       if (result.ok) open(sessionTab(result.value));
       reloadSessions();
       return result;

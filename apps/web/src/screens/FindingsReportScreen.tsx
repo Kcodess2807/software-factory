@@ -16,7 +16,7 @@ export function FindingsReportScreen() {
   return (
     <div className="sf-page sf-findings-report">
       <nav className="sf-crumbs" aria-label="Breadcrumb">
-        <Link to="/">Needs you</Link> <span aria-hidden="true">/</span> <code>{reportId}</code>
+        <Link to="/inbox">Needs you</Link> <span aria-hidden="true">/</span> <code>{reportId}</code>
       </nav>
       <header className="sf-page__head">
         <h1>{item?.title ?? "Findings report"}</h1>
