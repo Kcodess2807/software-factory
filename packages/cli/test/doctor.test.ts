@@ -1,5 +1,5 @@
 /** `factory doctor`: every probe is a fake, so no git, Docker daemon or network is needed. */
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { USAGE } from "../src/args.ts";

@@ -2258,7 +2258,7 @@ button.sf-tw__grip {
 }
 .sf-ph__row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 92px 74px 104px 150px 96px;
+  grid-template-columns: minmax(0, 1fr) 136px 74px 104px 150px 96px;
   align-items: center;
   gap: 14px;
   min-height: 68px;
@@ -2294,6 +2294,7 @@ button.sf-tw__grip {
 .sf-ph__order .sf-fx-status {
   max-width: 100%;
   white-space: normal;
+  overflow-wrap: normal;
 }
 /* Read out always, shown where the columns no longer line up */
 .sf-ph__label {
@@ -2442,7 +2443,7 @@ button.sf-tw__grip {
     width: min(560px, 100%);
   }
   .sf-ph__row {
-    grid-template-columns: minmax(0, 1fr) 84px 66px 90px 92px;
+    grid-template-columns: minmax(0, 1fr) 124px 66px 90px 92px;
   }
   .sf-ph__row [data-cell="steward"] {
     grid-column: 1;
