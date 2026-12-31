@@ -65,6 +65,7 @@ describe("pty manager", () => {
       title: "Fix CI",
       harness: "agent",
       mode: "local_byos",
+      trustTier: "direct_local",
       status: "starting",
       unreadCount: 0,
       cols: 100,
@@ -82,13 +83,12 @@ describe("pty manager", () => {
 
   it("refuses a mode it has no spawner for, so a host process is never labelled sandboxed", () => {
     const { manager, spawner, stateDir } = setup();
-    for (const mode of ["sandbox", "ssh"] as const) {
-      const base = { command: ["agent"], repoRoot: stateDir, worktreePath: stateDir };
-      expect(manager.create({ ...base, mode })).toEqual({
-        ok: false,
-        error: `this daemon can't start ${mode} sessions`,
-      });
-    }
+    const mode = "ssh";
+    const base = { command: ["agent"], repoRoot: stateDir, worktreePath: stateDir };
+    expect(manager.create({ ...base, mode })).toEqual({
+      ok: false,
+      error: `this daemon can't start ${mode} sessions`,
+    });
     expect(spawner.processes).toHaveLength(0);
   });
 

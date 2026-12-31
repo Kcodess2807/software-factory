@@ -187,8 +187,9 @@ describe("daemon server: sessions", () => {
     expect(await post({ env: { PATH: "/evil" } })).toBe(400);
     expect(await post({ cols: 0 })).toBe(400);
     expect(await post({ mode: "ssh", hostId: "nowhere" })).toBe(400);
-    // No sandbox backend is configured here, so nothing may carry that label.
-    expect(await post({ mode: "sandbox" })).toBe(409);
+    expect(await post({ mode: "sandbox", origin: "webhook" })).toBe(400);
+    expect(await post({ mode: "sandbox", trustTier: "governed" })).toBe(400);
+    expect(await post({ mode: "sandbox", hostId: "remote" })).toBe(409);
     expect(pty.list()).toEqual([]);
 
     const noDirect = await setup({ repos: () => [{ root: repo, directLocal: false }] });

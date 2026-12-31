@@ -10,7 +10,11 @@ import { existsSync } from "node:fs";
 import { constants } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 
+import type { DaemonTrustTier } from "@agentrail/contracts";
+
 export type PtySpawnOptions = {
+  /** Trusted checkout root for validating linked worktree metadata. */
+  repoRoot?: string;
   /** Program and arguments. Never passed through a shell. */
   command: readonly string[];
   cwd: string;
@@ -32,6 +36,8 @@ export interface PtyProcess {
 }
 
 export interface PtySpawner {
+  /** Authority comes from the installed backend, never from a session request. */
+  readonly trustTier?: DaemonTrustTier;
   /** Throws when the process can't be started. */
   spawn(options: PtySpawnOptions): PtyProcess;
 }
