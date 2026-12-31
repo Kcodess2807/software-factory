@@ -143,3 +143,80 @@ describe("daemonClient", () => {
     expect(signal?.aborted).toBe(true);
   });
 });
+
+describe("workspace operations", () => {
+  it("defaults to the sandbox and never treats a trust label as a launch mode", () => {
+    const call = { op: "sessions.create", repoRoot: "/r", profile: "codex" };
+    expect(daemonRequest(call)?.body).toMatchObject({ mode: "sandbox" });
+    expect(daemonRequest({ ...call, mode: "direct_local" })).toBeUndefined();
+    expect(daemonRequest({ ...call, mode: "sandbox", trustTier: "direct_local" })?.body).toEqual({
+      repoRoot: "/r",
+      mode: "sandbox",
+      command: ["codex"],
+      harness: "codex",
+    });
+  });
+
+  it("maps only the fixed routes and preserves signoff and optional fields", () => {
+    expect(daemonRequest({ op: "repos.list" })).toEqual({ method: "GET", path: "/repos" });
+    expect(daemonRequest({ op: "worktrees.diff", path: "/a b&x", staged: true })).toEqual({
+      method: "GET",
+      path: "/worktrees/diff?path=%2Fa+b%26x&staged=true",
+    });
+    for (const [op, request] of Object.entries({
+      stage: { path: "/w", files: ["dir/a b"] },
+      unstage: { path: "/w", files: ["a"] },
+      commit: { path: "/w", message: "Change", all: false, signoff: true },
+      push: { path: "/w", remote: "origin", setUpstream: true },
+      pr: { path: "/w", title: "Change", body: "", baseRef: "release/test" },
+      gates: { path: "/w", gates: ["unit-tests"] },
+    })) {
+      expect(daemonRequest({ op: "worktrees." + op, request })).toEqual({
+        method: "POST",
+        path: "/worktrees/" + op,
+        body: request,
+      });
+    }
+  });
+
+  it("rejects malformed requests, options outside the contract, and non-repository files", () => {
+    expect(daemonRequest({ op: "worktrees.diff", path: "/w", staged: "yes" })).toBeUndefined();
+    for (const [op, fields] of [
+      ["stage", { files: ["../other"] }],
+      ["stage", { files: [] }],
+      ["unstage", { files: ["/root"] }],
+      ["stage", { files: [":(glob)*"] }],
+      ["commit", { message: "change", signoff: 1 }],
+      ["commit", { message: "change", allowHooks: true }],
+      ["gates", { gates: [1] }],
+      ["push", { remote: "--mirror" }],
+      ["push", { force: true }],
+      ["push", { setUpstream: 1 }],
+      ["pr", { title: "ok", baseRef: "--bad" }],
+      ["pr", { title: "", body: "test" }],
+    ] as const)
+      expect(
+        daemonRequest({ op: "worktrees." + op, request: { path: "/w", ...fields } }),
+      ).toBeUndefined();
+  });
+
+  it("ends an already exited session without reconnecting", async () => {
+    let requests = 0;
+    const client = daemonClient({
+      connection: () => connection,
+      fetch: async () =>
+        ++requests === 1
+          ? sse({ kind: "snapshot", session: { status: "exited" }, seq: 1, data: "done" })
+          : new Response(null, { status: 404 }),
+    });
+    await new Promise<void>((resolve) => {
+      client.stream("s_1", {
+        onFrame: () => {},
+        onState: (state) => {
+          if (state === "ended") resolve();
+        },
+      });
+    });
+    expect(requests).toBe(1);
+  });
+});

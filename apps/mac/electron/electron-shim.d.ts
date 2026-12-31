@@ -177,7 +177,7 @@ declare module "electron" {
       title?: string;
       message?: string;
       buttonLabel?: string;
-      properties?: "openDirectory"[];
+      properties?: ("openDirectory" | "showHiddenFiles")[];
     }): Promise<{ canceled: boolean; filePaths: string[] }>;
   };
   interface MessageBoxOptions {
@@ -206,7 +206,7 @@ declare module "electron" {
   };
   const session: {
     defaultSession: {
-      fetch(input: string | URL, init?: RequestInit): Promise<Response>;
+      fetch(input: string | Request, init?: RequestInit): Promise<Response>;
       cookies: {
         get(filter: { url?: string }): Promise<Array<{ name: string }>>;
         remove(url: string, name: string): Promise<void>;
@@ -258,6 +258,7 @@ declare module "electron" {
     focus(options?: { steal: boolean }): void;
   };
 
+  const webUtils: { getPathForFile(file: File): string };
   const contextBridge: { exposeInMainWorld(key: string, api: unknown): void };
   const ipcRenderer: {
     invoke(channel: string, payload?: unknown): Promise<unknown>;

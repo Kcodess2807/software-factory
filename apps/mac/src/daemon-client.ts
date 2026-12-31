@@ -5,12 +5,25 @@
  * main process checks it here and adds the token. A page can therefore work with terminals and
  * worktrees, but it can't choose a program to start, force-delete work or reach another route.
  */
+
 import type {
   DaemonPtySessionView,
   DaemonSessionMode,
   PtyClientFrame,
   PtyServerFrame,
+  WorktreeCommitRequest,
   WorktreeCreateRequest,
+  WorktreeDraftPrRequest,
+  WorktreeGateRunRequest,
+  WorktreePushRequest,
+  WorktreeStageRequest,
+} from "@agentrail/contracts";
+import {
+  isClosedArray,
+  isPlainClosedRecord,
+  isRepositoryRelativePath,
+  parseWorktreeCommitRequest,
+  parseWorktreeCreateRequest,
 } from "@agentrail/contracts";
 import type { DaemonConnection } from "./daemon-supervisor.ts";
 import { sseParser } from "./sse.ts";
@@ -34,7 +47,7 @@ export type DaemonCall =
       profile: LaunchProfile;
       repoRoot: string;
       worktreePath?: string;
-      mode: DaemonSessionMode;
+      mode?: DaemonSessionMode;
       title?: string;
       cols?: number;
       rows?: number;
@@ -42,6 +55,13 @@ export type DaemonCall =
     }
   | { op: "sessions.remove"; sessionId: string }
   | { op: "sessions.frame"; frame: PtyClientFrame }
+  | { op: "repos.list" }
+  | { op: "worktrees.diff"; path: string; staged?: boolean }
+  | { op: "worktrees.stage" | "worktrees.unstage"; request: WorktreeStageRequest }
+  | { op: "worktrees.commit"; request: WorktreeCommitRequest }
+  | { op: "worktrees.gates"; request: WorktreeGateRunRequest }
+  | { op: "worktrees.push"; request: WorktreePushRequest }
+  | { op: "worktrees.pr"; request: WorktreeDraftPrRequest }
   | { op: "worktrees.list"; repoRoot: string }
   | { op: "worktrees.status"; path: string }
   | { op: "worktrees.create"; request: WorktreeCreateRequest }
@@ -62,6 +82,10 @@ const text = (max: number) => (v: unknown) =>
 const isId = (v: unknown) => typeof v === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(v);
 const isSize = (v: unknown) => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 1000;
 const isPath = text(4096);
+const name = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/.test(value);
+const file = (value: unknown): value is string =>
+  isRepositoryRelativePath(value) && !value.startsWith(":") && !/[\r\n]/.test(value);
 
 const pick = (fields: Fields, ...names: string[]): Fields =>
   Object.fromEntries(names.flatMap((n) => (fields[n] === undefined ? [] : [[n, fields[n]]])));
@@ -94,11 +118,12 @@ export function daemonRequest(
       return { method: "GET", path: "/sessions" };
     case "sessions.create": {
       const profile = c.profile as LaunchProfile;
+      const mode = c.mode === undefined ? "sandbox" : c.mode;
       return when(
         typeof profile === "string" &&
           Object.hasOwn(PROFILE_COMMANDS, profile) &&
           isPath(c.repoRoot) &&
-          ["sandbox", "local_byos", "ssh"].includes(c.mode as string) &&
+          ["sandbox", "local_byos", "ssh"].includes(mode as string) &&
           optional("worktreePath", isPath) &&
           optional("title", text(512)) &&
           optional("hostId", text(253)) &&
@@ -109,7 +134,8 @@ export function daemonRequest(
           path: "/sessions",
           body: {
             command: Object.hasOwn(PROFILE_COMMANDS, profile) ? profileCommand(profile, env) : [],
-            ...pick(c, "repoRoot", "mode", "worktreePath", "title", "hostId", "cols", "rows"),
+            mode,
+            ...pick(c, "repoRoot", "worktreePath", "title", "hostId", "cols", "rows"),
             ...(profile === "shell" ? {} : { harness: profile }),
           },
         },
@@ -122,6 +148,68 @@ export function daemonRequest(
       const frame = c.frame as Fields | null | undefined;
       const id = typeof frame === "object" ? frame?.sessionId : undefined;
       return when(isId(id), { method: "POST", path: `/sessions/${id}/frame`, body: frame });
+    }
+    case "repos.list":
+      return { method: "GET", path: "/repos" };
+    case "worktrees.diff": {
+      if (!isPath(c.path) || !optional("staged", (v) => typeof v === "boolean")) return;
+      const query = new URLSearchParams({ path: c.path as string });
+      if (c.staged !== undefined) query.set("staged", String(c.staged));
+      return { method: "GET", path: `/worktrees/diff?${query}` };
+    }
+    case "worktrees.stage":
+    case "worktrees.unstage": {
+      const body = c.request;
+      if (
+        !isPlainClosedRecord(body, ["path", "files"]) ||
+        !isPath(body.path) ||
+        !isClosedArray(body.files, Number.MAX_SAFE_INTEGER, file) ||
+        !body.files.length
+      )
+        return;
+      return {
+        method: "POST",
+        path: c.op === "worktrees.stage" ? "/worktrees/stage" : "/worktrees/unstage",
+        body,
+      };
+    }
+    case "worktrees.commit": {
+      const body = parseWorktreeCommitRequest(c.request);
+      if (body) return { method: "POST", path: "/worktrees/commit", body };
+      return;
+    }
+    case "worktrees.gates": {
+      const body = c.request;
+      if (
+        !isPlainClosedRecord(body, ["path"], ["gates"]) ||
+        !isPath(body.path) ||
+        ("gates" in body && !isClosedArray(body.gates, Number.MAX_SAFE_INTEGER, name))
+      )
+        return;
+      return { method: "POST", path: "/worktrees/gates", body };
+    }
+    case "worktrees.push": {
+      const body = c.request;
+      if (
+        !isPlainClosedRecord(body, ["path"], ["remote", "setUpstream"]) ||
+        !isPath(body.path) ||
+        ("remote" in body && !name(body.remote)) ||
+        ("setUpstream" in body && typeof body.setUpstream !== "boolean")
+      )
+        return;
+      return { method: "POST", path: "/worktrees/push", body };
+    }
+    case "worktrees.pr": {
+      const body = c.request;
+      if (
+        !isPlainClosedRecord(body, ["path", "title"], ["body", "baseRef"]) ||
+        !isPath(body.path) ||
+        !text(65536)(body.title) ||
+        ("body" in body && (typeof body.body !== "string" || body.body.includes("\0"))) ||
+        ("baseRef" in body && !parseWorktreeCreateRequest({ repoRoot: "/", branch: body.baseRef }))
+      )
+        return;
+      return { method: "POST", path: "/worktrees/pr", body };
     }
     case "worktrees.list":
       return when(isPath(c.repoRoot), {
@@ -262,7 +350,11 @@ export function daemonClient(options: DaemonClientOptions) {
               if (!SERVER_FRAMES.has(frame.kind)) continue;
               if ("seq" in frame) seq = frame.seq;
               listener.onFrame(frame);
-              if (frame.kind === "exit") return true;
+              if (
+                frame.kind === "exit" ||
+                (frame.kind === "snapshot" && frame.session.status === "exited")
+              )
+                return true;
             }
           }
         } finally {

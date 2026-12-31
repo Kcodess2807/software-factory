@@ -8,15 +8,13 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "dev": "bun scripts/dev.ts",
-    "build": "bun scripts/build.ts",
+    "dev": "bun scripts/electron-build.ts --dev",
+    "build": "bun scripts/electron-build.ts --package",
     "electron:build": "bun scripts/electron-build.ts",
     "electron:dev": "bun scripts/electron-build.ts --dev",
     "electron:package": "bun scripts/electron-build.ts --package",
     "electron:typecheck": "tsc -p electron/tsconfig.json",
-    "webkit-check": "bun scripts/webkit-check.ts",
-    "spike:build": "bun spike/spike.ts build",
-    "spike:measure": "bun spike/spike.ts measure"
+    "webkit-check": "bun scripts/webkit-check.ts"
   },
   "dependencies": {
     "@agentrail/contracts": "workspace:*"

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; form-action 'none'" />
+    <title>Add Repository</title>
+    <link rel="stylesheet" href="panel.css" />
+  </head>
+  <body>
+    <form id="repository" class="sheet">
+      <h1>Add a Git repository</h1>
+      <label>Paste a path or drop a folder here
+        <input id="path" type="text" required autocomplete="off" spellcheck="false" placeholder="~/Projects/example" />
+      </label>
+      <label>Recent worktrees
+        <select id="recent"><option value="">Select a worktree…</option></select>
+      </label>
+      <p class="muted">Solo agents need a project initialized with factory init.</p>
+      <p id="status" class="error" role="status"></p>
+      <div class="actions">
+        <button id="browse" type="button">Browse…</button>
+        <button id="cancel" type="button">Cancel</button>
+        <button type="submit" class="primary">Add Repository</button>
+      </div>
+    </form>
+    <script src="repository.js"></script>
+  </body>
+</html>

@@ -2,7 +2,22 @@
 
 Release 0.1's exit test is two weeks of the factory working on this repository: at least 50 runs from a labelled issue to a merged pull request. This page is the owner's runbook for it.
 
-## What's prepared, and why it does nothing yet
+## Choose the execution mode
+
+**Local subscription** uses an installed agent CLI and its existing sign-in. Use a build that supports the OS-isolated subscription spawner. Start in a trusted Git checkout with a commit at HEAD and a `.factory/` configuration. From the repository root, run either command.
+
+```sh
+bun packages/cli/src/bin.ts up --agents --local
+bun run --cwd apps/mac dev --project-dir "$PWD"
+```
+
+Open the workspace and select a sandboxed local session. Confirm the daemon reports `local_isolated_subscription` before using subscription credentials. No model API key or GitHub App is needed for that session. If the build lacks this tier, stop the subscription check. The `--local` flag alone only establishes which checkout is used and does not prove the execution tier. **Direct Local** runs unsandboxed with your account's access and requires an explicit repository grant.
+
+Complete a small edit in a worktree, inspect the diff, stage only the intended files, run the project's gates and commit with sign-off (`git commit -s`). Check the resulting commit and the terminal's exit. A local edit does not count toward the issue-to-merge target. If separately authorized to publish it, review the pull request and merge the approved head with `gh pr merge <number> --merge` after required checks pass.
+
+**Governed mode** uses a model API key through the model proxy, a sandbox, verification gates and human approval. The rest of this runbook describes its GitHub issue-to-merge workflow.
+
+## What's prepared for Governed mode
 
 - **`.factory/`** has the agent workflow next to the verify-only configuration:
   - an issue intake source (an issue labelled `factory`, by someone with write access);
@@ -13,7 +28,7 @@ Release 0.1's exit test is two weeks of the factory working on this repository: 
 - **`action/runner/Dockerfile.agent`** builds the agent runner image: the toolchain, the installed dependencies, git, Python 3.13 and the `claude` CLI 2.1.332.
 - **`packages/cli/test/dogfood-config.test.ts`** keeps the configuration valid. It checks that the configuration validates and compiles, and that it simulates to a merge.
 
-None of it runs on its own. Nothing reads the agent workflow in `.factory/` until the owner runs `factory up --agents` with the GitHub App installed, and an issue carries the `factory` label. Until then:
+GitHub issue intake requires the owner to run `factory up --agents` with the GitHub App installed and apply the `factory` label. Before enabling it, check the following.
 
 - the label doesn't exist;
 - no GitHub workflow uses `.factory/` (the 1a Action examples aren't in `.github/workflows/`);
@@ -55,7 +70,7 @@ Items marked **(owner)** need the owner's approval or the owner's account.
    2. Install it on `agentrail-co/software-factory` only.
    3. Check that the App has **Issues: Read and write**. The `1b` preset asks for it, because the factory comments on issues: it explains a rejected label, and keeps one status comment per run. An App created before this preset changed asks only for read; raise it in the App's settings and accept the new permission on the installation.
 5. **(owner) Branch protection on `main`.** It already requires `CI passed` (docs/ci.md); keep that. The App has to be able to merge:
-   - allow squash merges (the factory squashes);
+   - allow merge commits and verify the installed factory uses the merge method (`--merge` for a manual GitHub CLI merge);
    - if pushes to `main` are restricted, add the App;
    - if you require an approving review, approve on GitHub (the factory reads GitHub reviews as approvals too).
 6. **Build what `factory up --agents` needs.** This needs Docker, is local, and needs no approval. Run it from the root of a clean checkout of `main`:

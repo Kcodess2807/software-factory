@@ -6,6 +6,7 @@ import { API_ROUTES } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
 import {
   type ChildLike,
+  ENGINE_START_TIMEOUT_MS,
   type EngineStatus,
   parseReady,
   type Spawn,
@@ -415,39 +416,43 @@ function waitUntil(pred: () => boolean, logs: string[], ms = 15_000) {
 describe("superviseEngine with the real factory up", () => {
   const bin = join(import.meta.dirname, "..", "..", "..", "packages", "cli", "src", "bin.ts");
 
-  it("reads the JSON ready line, and the engine exits by itself when its parent dies", async () => {
-    // Stands in for the app: the engine's --parent-pid. Killed without any cleanup.
-    const parent = spawnProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-      stdio: "ignore",
-    });
-    const dir = mkdtempSync(join(tmpdir(), "sf-p1-27-sup-"));
-    const statuses: EngineStatus[] = [];
-    const logs: string[] = [];
-    const sup = superviseEngine({
-      command: [process.execPath, bin],
-      args: ["--demo"],
-      cwd: dir,
-      parentPid: parent.pid as number,
-      // Long enough that the test sees the exit before any restart.
-      minBackoffMs: 60_000,
-      onStatus: (s) => statuses.push(s),
-      log: (l) => logs.push(l),
-    });
-    try {
-      sup.start();
-      await waitUntil(() => sup.status.state === "running", logs);
-      expect(sup.status).toMatchObject({ protocol: "ready-json" });
-      expect(sup.status.version).toMatch(/^\d+\.\d+\.\d+/);
-      const res = await fetch(`${sup.status.url}${API_ROUTES.runs}`);
-      expect(res.status).toBe(200);
-      parent.kill("SIGKILL");
-      await waitUntil(() => sup.status.state === "restarting", logs);
-      expect(sup.status.lastExit).toMatchObject({ code: 0 });
-      expect(logs.some((l) => l.includes(`parent process ${parent.pid} exited`))).toBe(true);
-    } finally {
-      parent.kill("SIGKILL");
-      await sup.stop();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, 40_000);
+  it(
+    "reads the JSON ready line, and the engine exits by itself when its parent dies",
+    async () => {
+      // Stands in for the app: the engine's --parent-pid. Killed without any cleanup.
+      const parent = spawnProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        stdio: "ignore",
+      });
+      const dir = mkdtempSync(join(tmpdir(), "sf-p1-27-sup-"));
+      const statuses: EngineStatus[] = [];
+      const logs: string[] = [];
+      const sup = superviseEngine({
+        command: [process.execPath, bin],
+        args: ["--demo"],
+        cwd: dir,
+        parentPid: parent.pid as number,
+        // Long enough that the test sees the exit before any restart.
+        minBackoffMs: 60_000,
+        onStatus: (s) => statuses.push(s),
+        log: (l) => logs.push(l),
+      });
+      try {
+        sup.start();
+        await waitUntil(() => sup.status.state === "running", logs, ENGINE_START_TIMEOUT_MS);
+        expect(sup.status).toMatchObject({ protocol: "ready-json" });
+        expect(sup.status.version).toMatch(/^\d+\.\d+\.\d+/);
+        const res = await fetch(`${sup.status.url}${API_ROUTES.runs}`);
+        expect(res.status).toBe(200);
+        parent.kill("SIGKILL");
+        await waitUntil(() => sup.status.state === "restarting", logs);
+        expect(sup.status.lastExit).toMatchObject({ code: 0 });
+        expect(logs.some((l) => l.includes(`parent process ${parent.pid} exited`))).toBe(true);
+      } finally {
+        parent.kill("SIGKILL");
+        await sup.stop();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    ENGINE_START_TIMEOUT_MS + 25_000,
+  );
 });

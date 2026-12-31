@@ -1,6 +1,6 @@
 # The web app in WebKit (ADR-0010, condition 4)
 
-Every screen of `apps/web`, opened in the system WKWebView (the view the Mac app's window uses) with `factory up --demo` data, in light and dark. Checked on 2026-11-25, macOS 27.2.1 (Apple M4 Pro), `apps/web` at the Wave 5 commit.
+Historical prototype check. Every screen of `apps/web` opened in the system WKWebView with `factory up --demo` data, in light and dark. Checked on 2026-11-25, macOS 27.2.1 (Apple M4 Pro), `apps/web` at the Wave 5 commit.
 
 ```sh
 bun run --cwd apps/mac webkit-check            # snapshots and report in $TMPDIR/sf-p1-27-webkit-check
@@ -11,7 +11,7 @@ bun run --cwd apps/mac webkit-check -- --docs  # also refreshes apps/mac/docs/we
 
 `scripts/webkit-check.ts` starts the checkout's `factory up --demo --port 0 --ready-json --parent-pid <its pid>`, then runs `scripts/webkit-check.swift` (built with `xcrun swiftc`). That loads each page in a fresh WKWebView at 1280 × 840 in an off-screen window, with the theme set the way the web app's own switch stores it (`localStorage["sf.theme"]`) and the view's appearance to match. After the load event and 2.5 s to settle, it records script errors, unhandled rejections, `console.error` and `console.warn`, some measurements, and the view's own snapshot. It needs no screen-recording permission (the Mac app's window itself can't be captured here: screen capture is refused for this session, as in P1-16).
 
-This is the same WebKit and the same view class as the app, not the app's window. The app adds nothing that changes rendering (no custom CSS, user agent or preferences; `sandbox: true` only removes the RPC bridge).
+The current Mac app uses Electron and Chromium. These snapshots cover the earlier WebKit prototype.
 
 For comparison, the screens that looked wrong were also opened in headless Chrome (Google Chrome on this Mac).
 

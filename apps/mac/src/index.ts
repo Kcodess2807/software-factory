@@ -1,7 +1,4 @@
 // The Mac app's logic, kept free of the shell's APIs so it runs and is tested on Bun and Node.
-// The Electron main process (../electron/main.ts) and, until it is removed, the Electrobun one
-// (../shell/src/bun/index.ts) wire it to windows, the menu bar and notifications.
-
 export * from "./bridge.ts";
 export * from "./daemon-client.ts";
 export * from "./daemon-supervisor.ts";
@@ -47,7 +44,6 @@ export {
   type LoginItemApi,
   type LoginItemOutcome,
   type LoginItemStatus,
-  loginItemStatus,
   reconcileLoginItem,
 } from "./login-item.ts";
 export * from "./notifications.ts";

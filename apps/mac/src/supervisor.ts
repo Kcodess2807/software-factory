@@ -73,13 +73,16 @@ export interface SupervisorOptions {
   maxBackoffMs?: number;
   /** A run at least this long resets the backoff (default 60 s). */
   stableMs?: number;
-  /** No "serving" line within this long counts as a failed start (default 20 s). */
+  /** No "serving" line within this long counts as a failed start (default 120 s). */
   startTimeoutMs?: number;
   /** After SIGTERM, wait this long before SIGKILL (default 5 s). */
   killTimeoutMs?: number;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => () => void;
 }
+
+// A cold CLI launch loads the workflow toolchain, then probes providers before listening.
+export const ENGINE_START_TIMEOUT_MS = 120_000;
 
 const SERVING = /^factory up: serving (http:\/\/127\.0\.0\.1:(\d+))\s*$/;
 const PORT_TAKEN = /already in use/;
@@ -151,7 +154,7 @@ export function superviseEngine(options: SupervisorOptions) {
   const minBackoff = options.minBackoffMs ?? 1000;
   const maxBackoff = options.maxBackoffMs ?? 30_000;
   const stableMs = options.stableMs ?? 60_000;
-  const startTimeoutMs = options.startTimeoutMs ?? 20_000;
+  const startTimeoutMs = options.startTimeoutMs ?? ENGINE_START_TIMEOUT_MS;
   const killTimeoutMs = options.killTimeoutMs ?? 5000;
 
   let status: EngineStatus = { state: "idle", restarts: 0 };

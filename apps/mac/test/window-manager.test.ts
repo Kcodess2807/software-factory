@@ -79,6 +79,16 @@ describe("opening windows", () => {
     expect(events).toEqual(["open main"]);
   });
 
+  it("reopens without resetting the page, including after close, but still follows explicit routes", () => {
+    const { manager } = setup();
+    const route = "/runs/r_a1?tab=gates#results";
+    manager.navigated(MAIN_WINDOW_ID, route);
+    expect(manager.openMain().route).toBe(route);
+    manager.closed(MAIN_WINDOW_ID);
+    expect(manager.openMain().route).toBe(route);
+    expect(manager.openMain("/").route).toBe("/");
+  });
+
   it("refuses a route that leaves the app", () => {
     const { manager } = setup();
     expect(manager.open({ kind: "preview", route: "https://evil.example/" }).ok).toBe(false);

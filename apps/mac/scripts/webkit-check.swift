@@ -1,5 +1,4 @@
-// Loads pages in the system WKWebView, the view the Mac app's window uses (Electrobun's
-// BrowserWindow on macOS is a WKWebView), and records what each one rendered: a PNG snapshot,
+// Loads pages in the system WKWebView and records a PNG snapshot,
 // script errors and console errors, and a few measurements. Run by webkit-check.ts, which starts
 // `factory up --demo` and writes the report; see apps/mac/docs/webkit-check.md.
 //

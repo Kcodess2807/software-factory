@@ -1,11 +1,5 @@
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import {
-  type LoginItemApi,
-  type LoginItemStatus,
-  loginItemStatus,
-  reconcileLoginItem,
-} from "../src/login-item.ts";
+import { type LoginItemApi, type LoginItemStatus, reconcileLoginItem } from "../src/login-item.ts";
 
 function fakeApi(initial: LoginItemStatus, fail?: string) {
   let status = initial;
@@ -60,27 +54,4 @@ describe("reconcileLoginItem", () => {
       error: "Operation not permitted",
     });
   });
-
-  it("maps SMAppServiceStatus", () => {
-    expect([0, 1, 2, 3, 9].map(loginItemStatus)).toEqual([
-      "not-registered",
-      "enabled",
-      "requires-approval",
-      "not-found",
-      "not-registered",
-    ]);
-  });
 });
-
-// Only that the FFI module finds SMAppService: status, register and unregister are not called,
-// because they would read or change this Mac's login items, and register needs a signed app.
-describe.skipIf(!(process.versions.bun && process.platform === "darwin"))(
-  "SMAppService over FFI (Bun on macOS)",
-  () => {
-    it("loads ServiceManagement and finds the class", async () => {
-      const path = join(import.meta.dirname, "..", "shell", "src", "bun", "login-item.ts");
-      const mod = (await import(path)) as { smAppServiceClassFound(): boolean };
-      expect(mod.smAppServiceClassFound()).toBe(true);
-    });
-  },
-);

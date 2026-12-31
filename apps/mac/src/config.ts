@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { normalizeHostedOrigin } from "./hosted.ts";
+import { repositoryRoot } from "./repositories.ts";
 
 export type Mode = "solo" | "coordinator" | "replica" | "remote" | "hosted";
 
@@ -90,6 +92,7 @@ export function connectionConfig(argv: string[], defaultState: string, cwd = pro
   return {
     mode: mode as Mode,
     stateDir,
+    explicitState: values["state-dir"] !== undefined,
     origin,
     workspaceId,
     demo: values.demo === true,
@@ -100,4 +103,33 @@ export function connectionConfig(argv: string[], defaultState: string, cwd = pro
         ? resolve(cwd, values["owner-socket"] ?? join(stateDir, "owner.sock"))
         : undefined,
   };
+}
+
+/** Explicit projects take precedence. Never pick up an enclosing checkout's configuration. */
+export function soloProject(projectDir: string | undefined, repos: readonly { root: string }[]) {
+  for (const path of projectDir ? [projectDir] : repos.map((repo) => repo.root)) {
+    const root = repositoryRoot(path);
+    if (root.ok && existsSync(join(root.value, ".factory", "factory.yaml"))) return root.value;
+  }
+  return undefined;
+}
+
+export function engineLaunch(
+  config: ReturnType<typeof connectionConfig>,
+  demo: boolean,
+  support: string,
+  project: string | undefined,
+) {
+  if (config.origin) return { args: [], attachUrl: config.origin, cwd: support };
+  if (demo) return { args: ["--demo"], cwd: support };
+  if (config.mode === "coordinator")
+    return {
+      args: ["--state-dir", config.stateDir, ...config.coordinatorArgs],
+      cwd: config.projectDir ?? dirname(config.stateDir),
+    };
+  if (!project) return undefined;
+  // --local binds a store to one checkout. Never replay another project's pending work.
+  const key = createHash("sha256").update(project).digest("hex");
+  const state = config.explicitState ? config.stateDir : join(config.stateDir, "projects", key);
+  return { args: ["--agents", "--local", "--state-dir", state], cwd: project };
 }

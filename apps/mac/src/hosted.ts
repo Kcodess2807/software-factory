@@ -20,7 +20,7 @@ import type {
 import type { Transport } from "./auth.ts";
 
 // Copied from @agentrail/contracts (checked against it at compile time) so apps/mac avoids
-// pulling the schema loader into the Electrobun bundle.
+// pulling the schema loader into the desktop bundle.
 const LOGIN_ROUTE: (typeof HOSTED_MOBILE_ROUTES)["login"] = "/api/hosted/mobile/auth/login";
 const REFRESH_ROUTE: (typeof HOSTED_MOBILE_ROUTES)["refresh"] = "/api/hosted/mobile/auth/refresh";
 const LOGOUT_ROUTE: (typeof HOSTED_MOBILE_ROUTES)["logout"] = "/api/hosted/mobile/auth/logout";
