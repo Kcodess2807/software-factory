@@ -1401,6 +1401,11 @@ export function useAddressed(key: string, target: string, text: string) {
   };
 }
 
+/** What is being written. Every change makes a new one, so only what was sent is ever retired. */
+export type Words = { text: string };
+const NO_WORDS: Words = { text: "" };
+export const spent = (now: Words, sent: unknown): Words => (now === sent ? NO_WORDS : now);
+
 function Composer({
   detail,
   run: runKey,
@@ -1426,13 +1431,13 @@ function Composer({
   const guard = useContext(ShellGuardContext);
   const [asking, setAsking] = useState(false);
   // A question is never one keystroke away from being guidance, so each has a draft of its own
-  const [guidance, writeGuidance] = useKept(keyOf("act", runKey), "");
-  const [question, writeQuestion] = useKept(keyOf("ask", runKey), "");
+  const [guidance, writeGuidance] = useKept<Words>(keyOf("act", runKey), NO_WORDS);
+  const [question, writeQuestion] = useKept<Words>(keyOf("ask", runKey), NO_WORDS);
   const sending = useSend(onAct, detail.run.id, keyOf("act", runKey));
   const { busy, blocked, outcome, send } = sending;
-  const retire = (sent: unknown) => writeGuidance((now) => (now === sent ? "" : now));
+  const retire = (sent: unknown) => writeGuidance((now) => spent(now, sent));
   const asked = useHandoff(state, detail.run.id, keyOf("ask", runKey), (sent) =>
-    writeQuestion((now) => (now === sent ? "" : now)),
+    writeQuestion((now) => spent(now, sent)),
   );
   // Two pastes can arrive before the owner has re-rendered, so remember what was asked for last
   const wanted = useRef<readonly string[]>([]);
@@ -1460,9 +1465,9 @@ function Composer({
     mode === "blocked"
       ? keyOf("blocked", stop ? stageKey(stop.stage) : "")
       : keyOf("live", targetKey(targets)),
-    guidance,
+    guidance.text,
   );
-  const text = asking ? question : guidance;
+  const { text } = asking ? question : guidance;
   const hold =
     holdReason(guard, state, asking && asked.refused) ??
     ((state.pending && !asked.waiting) || (asking ? asked.elsewhere : sending.elsewhere)
@@ -1498,7 +1503,7 @@ function Composer({
   const submit = async (intent: ComposerIntent | "resume") => {
     if (off) return;
     if (intent === "ask") {
-      if (asking && onAsk && asked.start(question)) onAsk(question);
+      if (asking && onAsk && asked.start(question)) onAsk(question.text);
       return;
     }
     if (asking || blocked) return;
@@ -1511,7 +1516,7 @@ function Composer({
       next_turn: "Accepted. The agent gets it when its turn ends.",
       interrupt: "Accepted. The running turn is being stopped.",
     }[intent];
-    if (await send(request, accepted, text)) retire(text);
+    if (await send(request, accepted, guidance)) retire(guidance);
   };
 
   return (
@@ -1543,9 +1548,9 @@ function Composer({
         error={over ? problem : undefined}
         onChange={(e) => {
           const next = e.target.value;
-          if (asking) return writeQuestion(() => next);
+          if (asking) return writeQuestion(() => (next === "" ? NO_WORDS : { text: next }));
           to.typed(next);
-          writeGuidance(() => next);
+          writeGuidance(() => (next === "" ? NO_WORDS : { text: next }));
         }}
         onPaste={(e) => {
           const next = onSources && withSources(wanted.current, e.clipboardData.getData("text"));
@@ -1677,6 +1682,16 @@ export function reconcile(edited: readonly Step[], live: readonly Step[]): Step[
   return edited.map((s) => {
     const l = now.get(s.id);
     return l && !isEditable(l) ? l : s;
+  });
+}
+
+/** New names for steps that have started since, which the run will never carry. */
+export function lateNames(d: Pick<PlanDraft, "from" | "steps">, live: readonly Step[]): Step[] {
+  const before = new Map(d.from.map((s) => [s.id, s.label]));
+  const now = new Map(live.map((s) => [s.id, s]));
+  return d.steps.filter((s) => {
+    const l = now.get(s.id);
+    return l && !isEditable(l) && s.label !== before.get(s.id) && s.label !== l.label;
   });
 }
 
@@ -1993,6 +2008,7 @@ function PlanPanel({
       known.has(id) ? [] : [{ what: "remarks" as const, id, text }],
     ),
   ];
+  const late = draft ? lateNames(draft, steps) : [];
   const labelOf = (id: string) =>
     [...shown, ...(draft?.from ?? [])].find((s) => s.id === id)?.label ?? "a step that is gone";
   const states = attemptStates(detail);
@@ -2343,6 +2359,30 @@ function PlanPanel({
                 </Button>
               </p>
             ))}
+          {!replaced &&
+            late.map((s) => (
+              <p key={s.id} className="sf-fx-note sf-s" data-s="waiting">
+                <Icon name="warn" />
+                <span>
+                  {labelOf(s.id)} started before it could be renamed to <q>{s.label}</q>
+                </span>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!editing}
+                  onClick={() =>
+                    change((d) => ({
+                      ...d,
+                      steps: d.steps.map(
+                        (x) => steps.find((l) => l.id === s.id && x.id === l.id) ?? x,
+                      ),
+                    }))
+                  }
+                >
+                  Keep the old name
+                </Button>
+              </p>
+            ))}
           {readOnly && <p className="sf-muted">{readOnly}</p>}
           {locked !== null && <p className="sf-muted">{locked} Your edits are kept.</p>}
           {clash && (
@@ -2358,9 +2398,11 @@ function PlanPanel({
                   ? "Accepted. Waiting for the new version."
                   : waiting
                     ? "Sent. Waiting for the factory to confirm."
-                    : unfinished
-                      ? "Finish or cancel what you are typing before you save."
-                      : (hold ?? "Not saved. Saving replaces the version you reviewed.")}
+                    : late.length > 0
+                      ? "A step you renamed has started under its old name."
+                      : unfinished
+                        ? "Finish or cancel what you are typing before you save."
+                        : (hold ?? "Not saved. Saving replaces the version you reviewed.")}
               </p>
               {saving.phase === "sent" && (
                 <Button size="sm" variant="ghost" onClick={saving.stopWaiting}>
@@ -2383,7 +2425,13 @@ function PlanPanel({
                 size="sm"
                 loading={state.pending}
                 disabled={
-                  !editing || waiting || saving.blocked || clash || unfinished || hold !== null
+                  !editing ||
+                  waiting ||
+                  saving.blocked ||
+                  clash ||
+                  late.length > 0 ||
+                  unfinished ||
+                  hold !== null
                 }
                 onClick={() => {
                   if (!saving.start(draft)) return;
@@ -2604,7 +2652,9 @@ export function ThreadWorkspace(props: Props) {
     [fold, messages, runId],
   );
   const entries = useMemo(() => conversation(detail, log.lines), [detail, log]);
-  const runKey = keyOf("run", scope.repo, scope.worktree?.path ?? "", runId ?? "");
+  // What is kept about a run is kept once. Reached through another worktree it is the same run, and
+  // an answer nobody has confirmed yet has to be found there as well.
+  const runKey = keyOf("run", runId ?? "");
   // The record of an answer takes the place of what was kept about giving it
   const forget = useForget();
   const answered = useMemo(

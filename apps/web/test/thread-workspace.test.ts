@@ -23,6 +23,7 @@ import {
   isEditable,
   isLocked,
   keyOf,
+  lateNames,
   liveAttempts,
   moveStep,
   nextHandoff,
@@ -34,6 +35,7 @@ import {
   sessionFolder,
   sourceRef,
   sourcesIn,
+  spent,
   stillOffered,
   ThreadWorkspace,
   tabTarget,
@@ -463,6 +465,13 @@ describe("what may be sent, and when", () => {
     for (const state of [quiet, busy, bad]) expect(phase(at("unsure"), state)).toBe("unsure");
   });
 
+  it("retires exactly the words that were sent, not the same words written again", () => {
+    const sent = { text: "go" };
+    expect(spent(sent, sent)).toEqual({ text: "" });
+    const again = { text: "go" };
+    expect(spent(again, sent)).toBe(again);
+  });
+
   it("ends a refusal with the next thing the owner says", () => {
     const refused: Handoff = { phase: "refused", draft: "t", error: "no" };
     const said = { loading: false, pending: false, error: "no" as string | null };
@@ -624,6 +633,23 @@ describe("plan edits", () => {
     expect(isDirtyPlan({ ...fresh, remarks: new Map([["2", ""]]) })).toBe(true);
     expect(isDirtyPlan({ ...fresh, steps: [...steps] })).toBe(true);
     expect(isDirtyPlan({ ...fresh, adding: "T" })).toBe(true);
+  });
+
+  it("reports a new name that came too late, until the person lets it go", () => {
+    const from = [step("1", { label: "Deploy" }), step("2")];
+    const renamed = [step("1", { label: "Deploy only to staging" }), step("2")];
+    const live = [started("1"), step("2")].map((s) =>
+      s.id === "1" ? { ...s, label: "Deploy" } : s,
+    );
+    expect(lateNames({ from, steps: renamed }, from)).toEqual([]);
+    expect(lateNames({ from, steps: renamed }, live).map((s) => s.label)).toEqual([
+      "Deploy only to staging",
+    ]);
+    expect(lateNames({ from, steps: from }, live)).toEqual([]);
+    expect(lateNames({ from, steps: live }, live)).toEqual([]);
+    // The run took the same name, so nothing was lost
+    const same = live.map((s) => ({ ...s, label: renamed[Number(s.id) - 1]?.label ?? s.label }));
+    expect(lateNames({ from, steps: renamed }, same)).toEqual([]);
   });
 
   it("draws a step whatever its id is called", () => {
