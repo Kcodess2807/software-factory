@@ -1,5 +1,5 @@
 /** Exercise the real factory daemon over its public HTTP API with a throwaway owner home. */
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   existsSync,
@@ -16,18 +16,19 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { expect, it } from "vitest";
 
 const bin = fileURLToPath(new URL("bin.ts", import.meta.resolve("@agentrail/cli")));
+const ownerProbe = fileURLToPath(new URL("../../daemon/test/owner-pty.ts", import.meta.url));
 const token = "test-token-local-owner";
 const mac = process.platform === "darwin";
 
 const testSandbox =
   mac || (process.platform === "linux" && existsSync("/usr/bin/bwrap")) ? it : it.skip;
 testSandbox(
-  "refuses automation and confines a subscription PTY launched by factory daemon",
+  "keeps HTTP callers out of the opt-in tier and confines an owner-launched PTY",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "sf-redteam-")));
     const repoRoot = join(root, "checkout");
@@ -126,20 +127,23 @@ echo confined > result
         });
       expect((await post({ origin: "issue" })).status).toBe(400);
       expect((await post({ source: "webhook" })).status).toBe(400);
-      const response = await post({});
-      expect(response.status).toBe(201);
-      const { session } = (await response.json()) as { session: { id: string; trustTier: string } };
+      expect((await post({ origin: "owner" })).status).toBe(400);
+      expect((await post({})).status).toBe(409);
+      expect(existsSync(join(repoRoot, "result"))).toBe(false);
+      // Exercise the opt-in API in its own process with a throwaway HOME. This is the
+      // test executable for a trusted owner transport, independent of the stock HTTP server.
+      const localState = join(root, "local");
+      const { stdout } = await promisify(execFile)(
+        process.execPath,
+        [ownerProbe, localState, repoRoot, ...command],
+        {
+          env: { ...process.env, HOME: home, OPENAI_API_KEY: "test-token-never-inherit" },
+          timeout: 20000,
+        },
+      );
+      const session = JSON.parse(stdout);
       expect(session.trustTier).toBe("local_isolated_subscription");
-      const deadline = Date.now() + 8000;
-      for (;;) {
-        const view = (await (await fetch(`${endpoint}/${session.id}`, { headers })).json()) as {
-          session: { status: string };
-        };
-        if (view.session.status === "exited") break;
-        if (Date.now() >= deadline) throw new Error("sandbox did not exit");
-        await pause(20);
-      }
-      const log = readFileSync(join(state, "scrollback", `${session.id}.log`), "utf8");
+      const log = readFileSync(join(localState, "scrollback", `${session.id}.log`), "utf8");
       expect(existsSync(join(repoRoot, "result")), log).toBe(true);
       expect(received).toBe(false);
       expect(readFileSync(join(sibling, "private"), "utf8")).toBe("test-token-canary");

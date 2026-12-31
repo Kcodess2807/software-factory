@@ -1,4 +1,6 @@
 /** Local owner terminals only. No provider token is read or transported by the daemon. */
+import { execFile, execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -53,7 +55,8 @@ function pointer(path: string) {
 /** A checkout-controlled .git file alone cannot confer write access to another directory. */
 function linkedGit(cwd: string, repoRoot: string | undefined) {
   const dot = join(cwd, ".git");
-  if (!existsSync(dot) || lstatSync(dot).isDirectory()) return;
+  const stat = lstatSync(dot, { throwIfNoEntry: false });
+  if (!stat || stat.isDirectory()) return;
   const target = /^gitdir: (.+)$/.exec(pointer(dot))?.[1];
   if (!target) throw new Error("invalid worktree metadata");
   const dir = realpathSync(resolve(cwd, target));
@@ -65,7 +68,7 @@ function linkedGit(cwd: string, repoRoot: string | undefined) {
     realpathSync(resolve(dir, pointer(join(dir, "gitdir")))) !== dot
   )
     throw new Error("worktree metadata does not belong to this checkout");
-  return { dir, common: checkSandboxRoot(common) };
+  return checkSandboxRoot(common);
 }
 
 type Access = {
@@ -85,8 +88,8 @@ function access(options: PtySpawnOptions, cwd: string, scratch: string): Access 
   if (!program || program.startsWith("-")) throw new Error("invalid sandbox program");
   const policy: Access = {
     cwd,
-    read: git ? [git.common] : [],
-    write: [cwd, scratch, ...(git ? [git.dir] : [])],
+    read: git ? [git] : [],
+    write: [cwd, scratch],
     command: [program, ...args],
     env: {
       HOME: scratch,
@@ -96,6 +99,7 @@ function access(options: PtySpawnOptions, cwd: string, scratch: string): Access 
       PATH: BIN.join(":"),
       LANG: "en_US.UTF-8",
       TERM: "xterm-256color",
+      GIT_OPTIONAL_LOCKS: "0",
       GIT_CONFIG_GLOBAL: "/dev/null",
       GIT_CONFIG_NOSYSTEM: "1",
     },
@@ -131,7 +135,7 @@ function access(options: PtySpawnOptions, cwd: string, scratch: string): Access 
   return policy;
 }
 
-function seatbelt(policy: Access) {
+function seatbelt(policy: Access, tag: string) {
   // Parameters, never Scheme interpolation, even for paths containing quotes or parentheses.
   const params: string[] = [];
   function path(value: string) {
@@ -141,17 +145,39 @@ function seatbelt(policy: Access) {
   }
   const subpaths = (paths: string[]) => paths.map((value) => `(subpath ${path(value)})`).join(" ");
   if (policy.auth) symlinkSync(policy.auth.source, policy.auth.target);
+  const ancestors = new Set<string>(["/", "/opt", "/private", "/var", "/tmp", "/Library"]);
+  for (const root of [
+    ...policy.read,
+    ...policy.write,
+    ...(policy.auth ? [policy.auth.source] : []),
+  ]) {
+    for (let parent = dirname(root); parent !== "/"; parent = dirname(parent))
+      ancestors.add(parent);
+  }
+  const tty = '(literal (param "PTY"))';
   const profile = `(version 1)
     (deny default)
     (import "system.sb")
     (allow process-exec process-fork sysctl-read)
+    (allow signal (target same-sandbox))
+    (allow mach-lookup (global-name "${tag}"))
+    (deny mach-lookup (global-name "${tag}.control"))
+    (allow file-read-metadata ${[...ancestors].map((dir) => `(literal ${path(dir)})`).join(" ")})
+    (deny file-read* file-write* file-ioctl (subpath "/dev"))
+    ; ttyname enumerates the directory. This literal does not grant access to its entries.
+    (allow file-read-data file-read-metadata (literal "/dev"))
+    (allow file-read* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random")
+      (literal "/dev/urandom") (literal "/dev/tty") (literal "/dev/ptmx") (subpath "/dev/fd") ${tty})
+    (allow file-ioctl (literal "/dev/tty") ${tty})
     (allow file-read*
-      (subpath "/bin") (subpath "/usr") (subpath "/sbin") (subpath "/dev")
+      (subpath "/bin") (subpath "/usr") (subpath "/sbin")
       (subpath "/Library/Developer") (subpath "/opt/homebrew")
       (literal "/private/var/select/sh") (subpath "/private/etc/ssl")
       ${subpaths([...policy.read, ...policy.write])}
       ${policy.auth ? `(literal ${path(policy.auth.source)})` : ""})
-    (allow file-write* (literal "/dev/null") (literal "/dev/tty") ${subpaths(policy.write)})
+    (allow file-write* (literal "/dev/null") (literal "/dev/tty") ${tty} ${subpaths(policy.write)})
+    (deny file-write* (subpath ${path(join(policy.cwd, ".git"))}))
+    (deny file-write-unlink ${policy.write.map((dir) => `(literal ${path(dir)})`).join(" ")})
     (deny file-read* file-write* (subpath "/Library/Keychains"))
     (deny network*)
     ${
@@ -162,7 +188,9 @@ function seatbelt(policy: Access) {
         : ""
     }
     ${policy.cli === "claude" ? '(allow mach-lookup (global-name "com.apple.securityd"))' : ""}`;
-  return [SEATBELT, ...params, "-p", profile, "--", ...policy.command];
+  // script(1) has allocated the slave at this point. No user string is evaluated by the shell.
+  const launch = 'pty=$(/usr/bin/tty) || exit 1; exec /usr/bin/sandbox-exec -D "PTY=$pty" "$@"';
+  return ["/bin/sh", "-c", launch, "sh", ...params, "-p", profile, "--", ...policy.command];
 }
 
 function bubblewrap(policy: Access) {
@@ -188,12 +216,90 @@ function bubblewrap(policy: Access) {
   }
   args.push("--proc", "/proc", "--dev", "/dev");
   for (const path of policy.write) args.push("--bind", path, path);
+  const dot = join(policy.cwd, ".git");
+  if (existsSync(dot)) args.push("--ro-bind", dot, dot);
   if (policy.auth) args.push("--ro-bind", policy.auth.source, policy.auth.target);
   return [...args, "--remount-ro", "/", "--chdir", policy.cwd, "--", ...policy.command];
 }
 
+// A process that calls setsid and is reparented loses both the PTY group and its original
+// parent. Its Seatbelt policy is inherited across fork, exec and setsid. Identify that policy
+// with a unique pair of unused Mach names, one allowed and one denied. No service is created.
+// Node and Bun have no sandbox_check binding. The system Python bridge loads no user modules,
+// reads no arguments/environments from other processes, and operates only on this uid.
+const MAC_SWEEP = `
+import ctypes as c, os, signal, sys, time
+check = c.CDLL("/usr/lib/libsandbox.dylib").sandbox_check
+check.argtypes = [c.c_int, c.c_char_p, c.c_int]
+listpids = c.CDLL("/usr/lib/libproc.dylib").proc_listpids
+tag = sys.argv[1].encode()
+def belongs(pid):
+    # SANDBOX_FILTER_GLOBAL_NAME | SANDBOX_CHECK_NO_REPORT
+    def lookup(name):
+        return check(pid, b"mach-lookup", 2 | 0x40000000, name)
+    return lookup(tag + b".control") == 1 and lookup(tag) == 0 and lookup(tag + b".control") == 1
+def owned():
+    size = 1024
+    while True:
+        ids = (c.c_int * size)()
+        n = listpids(4, os.getuid(), ids, c.sizeof(ids)) # PROC_UID_ONLY
+        if n >= c.sizeof(ids):
+            size *= 2
+            continue
+        if n <= 0 or os.getpid() not in ids:
+            raise RuntimeError("cannot enumerate owned processes")
+        return ids[:n // c.sizeof(c.c_int)]
+if len(sys.argv) == 3:
+    sys.exit(0 if belongs(os.getpid()) and os.getpid() in owned() else 1)
+if belongs(os.getpid()):
+    raise RuntimeError("invalid Seatbelt marker")
+empty = 0
+while empty < 2:
+    found = False
+    for pid in owned():
+        if pid > 1 and belongs(pid):
+            found = True
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    empty = 0 if found else empty + 1
+    time.sleep(0.025)
+`;
+
+const python = "/usr/bin/python3";
+const sweepOptions = { cwd: "/", env: { PATH: "/usr/bin:/bin" }, timeout: 10000 };
+let probed = false;
+function macCleanup(tag: string) {
+  const args = ["-I", "-S", "-c", MAC_SWEEP, tag];
+  if (!probed) {
+    // Fail before launch if this OS lacks the bridge or treats the two filters identically.
+    const profile = `(version 1)(allow default)(deny mach-lookup (global-name "${tag}.control"))`;
+    try {
+      execFileSync(SEATBELT, ["-p", profile, "--", python, ...args, "probe"], {
+        ...sweepOptions,
+        stdio: "ignore",
+      });
+    } catch {
+      throw new Error(
+        "macOS sandbox cleanup requires system Python 3 and working Seatbelt process checks",
+      );
+    }
+    probed = true;
+  }
+  return (done: () => void) => {
+    function sweep() {
+      execFile(python, args, sweepOptions, (error) => {
+        // Never announce exit or recycle the slot on an inconclusive sweep.
+        if (error) setTimeout(sweep, 1000);
+        else done();
+      });
+    }
+    sweep();
+  };
+}
+
 export function spawnOsSandboxBackend(): PtySpawner {
-  const backend = spawnSubprocessBackend();
   return {
     trustTier: "local_isolated_subscription",
     spawn(options) {
@@ -212,7 +318,12 @@ export function spawnOsSandboxBackend(): PtySpawner {
       };
       try {
         const policy = access(options, cwd, scratch);
-        const command = mac ? seatbelt(policy) : bubblewrap(policy);
+        const tag = `org.agentrail.pty.${randomUUID()}`;
+        const command = mac ? seatbelt(policy, tag) : bubblewrap(policy);
+        const backend = spawnSubprocessBackend({
+          isolated: true,
+          ...(mac ? { beforeExit: macCleanup(tag) } : {}),
+        });
         const child = backend.spawn({ ...options, cwd, env: policy.env, command });
         child.onExit(clean);
         return child;

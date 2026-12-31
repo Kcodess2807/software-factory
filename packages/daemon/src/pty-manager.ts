@@ -36,7 +36,7 @@ export type PtyCreateInput = {
   repoRoot: string;
   worktreePath: string;
   mode: DaemonSessionMode;
-  /** Only the authenticated local owner path may omit this. */
+  /** Required for local subscriptions. Set by the trusted transport, never by a wire field. */
   origin?: string;
   title?: string;
   branch?: string;
@@ -53,7 +53,8 @@ export type PtyManagerOptions = {
   stateDir: string;
   /** Hard limits per manager. A turn is a terminal submission, including queued input. */
   subscriptionLimits?: { maxDurationMs?: number; maxTurns?: number; maxConcurrent?: number };
-  /** Only Direct Local and OS-isolated local subscriptions have built-in backends. */
+  /** Opt in only on a surface that displays the authoritative trust tier. */
+  enableLocalOsSandbox?: boolean;
   spawners?: Partial<Record<DaemonSessionMode, PtySpawner>>;
   maxLines?: number;
   maxBytes?: number;
@@ -122,6 +123,7 @@ type Session = {
   bracketedPaste: boolean;
   deadline?: ReturnType<typeof setTimeout>;
   turns: number;
+  enterPrefix?: string;
   capped?: boolean;
   settleTimer?: ReturnType<typeof setTimeout>;
   idleTimer?: ReturnType<typeof setTimeout>;
@@ -202,7 +204,7 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
   const now = options.now ?? Date.now;
   const spawners: Partial<Record<DaemonSessionMode, PtySpawner>> = {
     local_byos: spawnSubprocessBackend(),
-    sandbox: spawnOsSandboxBackend(),
+    ...(options.enableLocalOsSandbox ? { sandbox: spawnOsSandboxBackend() } : {}),
     ...options.spawners,
   };
   const newRing = () =>
@@ -366,6 +368,7 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
     session.capped = true;
     session.queue = [];
     session.view.queuedPrompts = 0;
+    clearTimers(session);
     session.process?.kill("SIGKILL");
   }
 
@@ -375,6 +378,16 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
     session.turns += extra;
     for (const char of text) {
       if (char === "\r" || char === "\n" || char === "\u0004") session.turns++;
+    }
+    // Kitty CSI-u and xterm modifyOtherKeys can encode Enter without CR or LF.
+    // Retain only the incomplete control sequence, never the typed prompt.
+    if (!extra) {
+      const bytes = (session.enterPrefix ?? "") + text;
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: CSI starts with Escape.
+      const enter = /\x1b\[(?:(?:13|57414)(?:[;:][0-9:;]*)?u|27;\d+;13~)/g;
+      session.turns += bytes.match(enter)?.length ?? 0;
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: an incomplete CSI starts with Escape.
+      session.enterPrefix = /\x1b(?:\[[0-9:;]{0,60})?$/.exec(bytes)?.[0] ?? "";
     }
     if (session.turns <= limits.maxTurns) return true;
     stopAtLimit(session);
@@ -398,7 +411,7 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
   }
 
   function onData(session: Session, data: string) {
-    if (!session.process) return;
+    if (!session.process || session.capped) return;
     session.seq++;
     session.ring?.append(data);
     session.recent.push({ seq: session.seq, data });
@@ -484,9 +497,11 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
             ["mode", "command", "repoRoot", "worktreePath"],
             ["title", "branch", "harness", "cols", "rows", "origin"],
           ) ||
-          (Object.hasOwn(input, "origin") && input.origin !== "owner")
+          !Object.hasOwn(input, "origin") ||
+          input.origin !== "owner"
         )
           return fail("local subscription sessions require owner input");
+        if (!options.enableLocalOsSandbox) return fail("local OS sandbox is disabled");
         if (activeSubscriptions >= limits.maxConcurrent)
           return fail("subscription concurrency limit reached");
       }
@@ -494,11 +509,12 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
       if (!program) return fail("the command is empty");
       const cols = input.cols ?? 80;
       const rows = input.rows ?? 24;
+      const hostEnv = input.mode === "local_byos" || (input.mode === "ssh" && tier === undefined);
       const env: Record<string, string> = {};
       for (const [key, value] of Object.entries({
-        ...(input.mode === "local_byos" ? (options.env ?? process.env) : {}),
+        ...(hostEnv ? (options.env ?? process.env) : {}),
         TERM: "xterm-256color",
-        ...(input.mode === "local_byos" ? input.env : {}),
+        ...(hostEnv ? input.env : {}),
       })) {
         if (value !== undefined) env[key] = value;
       }

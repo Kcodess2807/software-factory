@@ -113,6 +113,10 @@ function signalAll(pids: readonly number[], signal: NodeJS.Signals): void {
 
 export function spawnSubprocessBackend(
   settings: {
+    /** Kill the wrapper group as well as the PTY process tree on forced shutdown. */
+    isolated?: boolean;
+    /** Hold exit notification until the isolation backend has reaped detached children. */
+    beforeExit?: (done: () => void) => void;
     /** Default true. False uses pipes: no echo, no window size, no line editing. */ pty?: boolean;
   } = {},
 ): PtySpawner {
@@ -149,7 +153,11 @@ export function spawnSubprocessBackend(
       const report = (exitCode: number) => {
         if (reported) return;
         reported = true;
-        for (const listener of exitListeners) listener(exitCode);
+        const finish = () => {
+          for (const listener of exitListeners) listener(exitCode);
+        };
+        if (settings.beforeExit) settings.beforeExit(finish);
+        else finish();
       };
       child.on("error", (error) => {
         exited = true;
@@ -211,6 +219,7 @@ export function spawnSubprocessBackend(
             const command = wrapped ? tree.filter((row) => TERMINAL.test(row.tty)) : tree;
             const rows = signal === "SIGKILL" || command.length === 0 ? tree : command;
             signalAll(rows.length > 0 ? rows.map((row) => row.pid).reverse() : [pid], signal);
+            if (settings.isolated && signal === "SIGKILL") signalAll([-pid], signal);
           });
         },
         onData(listener) {
