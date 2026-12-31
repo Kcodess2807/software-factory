@@ -12,21 +12,28 @@ import {
   addressee,
   branchRows,
   cameraKey,
+  checksFor,
+  comesAfter,
   crewNodes,
   fitCamera,
   frames,
-  isLocked,
   mentionAt,
   moments,
   type Props,
   RunCanvas,
-  replacedBinding,
   reveal,
   streamItems,
   type Transfer,
   transferLabel,
+  unreadAfter,
   zoomAt,
 } from "../src/components/factory/RunCanvas.tsx";
+import {
+  conversation,
+  isLocked,
+  replacedBinding,
+  sessionFolder,
+} from "../src/components/factory/ThreadWorkspace.tsx";
 import { createDemoBackend } from "../src/data/demo/backend.ts";
 import { demoRuns, OWNER } from "../src/data/demo/scenarios.ts";
 import { FANOUT_RUN, SPAWN_RUN, wave4Runs } from "../src/data/demo/wave4.ts";
@@ -160,10 +167,43 @@ describe("the crew", () => {
 
   it("links a retry to the attempt before it, and the next stage to the last attempt", () => {
     const [first, second] = nodes.filter((n) => n.stageId === "plan");
-    expect(second?.after).toEqual([{ id: first?.id, retry: true }]);
+    expect(second?.after).toEqual([{ id: first?.id, how: "retry" }]);
     expect(nodes.find((n) => n.stageId === "plan_review")?.after).toEqual([
-      { id: second?.id, retry: false },
+      { id: second?.id, how: "order" },
     ]);
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    expect(second && comesAfter(second, byId)).toBe("retries plan");
+    expect(html()).toContain("follows plan, attempt 2");
+    expect(html()).toContain("Arrows show the workflow");
+  });
+
+  it("tells another iteration from a retry", () => {
+    const start = (iteration: number) => ({
+      type: "stage.started",
+      occurredAt: new Date(NOW).toISOString(),
+      payload: { kind: "agent", stage: { id: "loop.try", iteration, attempt: 1 } },
+    });
+    const looped = crewNodes({
+      run: { id: "r", stages: [{ id: "loop", kind: "loop", state: "running" }] },
+      events: [start(1), start(2)],
+    } as unknown as RunDetailResponse);
+    expect(looped[1]?.after).toEqual([{ id: looped[0]?.id, how: "iteration" }]);
+  });
+
+  it("stays quick with hundreds of attempts", () => {
+    const stages = Array.from({ length: 400 }, (_, i) => ({
+      id: `s${i}`,
+      kind: "agent",
+      state: "done",
+    }));
+    const events = stages.map((s) => ({
+      type: "stage.started",
+      occurredAt: new Date(NOW).toISOString(),
+      payload: { kind: "agent", stage: { id: s.id, attempt: 1 } },
+    }));
+    const drawn = crewNodes({ run: { id: "r", stages }, events } as unknown as RunDetailResponse);
+    expect(drawn).toHaveLength(400);
+    expect(drawn.every((n) => n.after.length <= 1)).toBe(true);
   });
 
   it("lays nodes out without overlap, in the same place every time", () => {
@@ -247,12 +287,28 @@ describe("handoffs and decisions", () => {
       status: "open",
       bindsTo: [{ name: "spec", hash: HASH }],
     } as unknown as ApprovalView;
-    const artifacts = [{ hash: HASH, supersededBy: HASH2 }] as RunDetailResponse["artifacts"];
+    const artifacts = [
+      { name: "spec", hash: HASH, supersededBy: HASH2 },
+    ] as RunDetailResponse["artifacts"];
     expect(replacedBinding(approval, { artifacts })).toBe(HASH2);
     expect(isLocked(approval, { artifacts }, false)).toBe(true);
     expect(isLocked(approval, { artifacts: [] }, false)).toBe(false);
     expect(isLocked(approval, { artifacts: [] }, true)).toBe(true);
     expect(isLocked({ ...approval, status: "invalidated" }, { artifacts: [] }, false)).toBe(true);
+  });
+
+  it("shows checks only for exactly the version under review", () => {
+    const summary = (passed: number) => ({ total: 9, passed }) as never;
+    const approval = { bindsTo: [{ name: "spec", hash: HASH }] } as unknown as ApprovalView;
+    const detail = (over: object) =>
+      ({ run: { gates: summary(9) }, evidence: [], ...over }) as unknown as RunDetailResponse;
+    expect(checksFor(approval, detail({}))).toBeUndefined();
+    const newer = { gates: summary(9), artifact: { name: "spec", hash: HASH2 } };
+    expect(checksFor(approval, detail({ run: newer }))).toBeUndefined();
+    const same = { gates: summary(9), artifact: { name: "spec", hash: HASH } };
+    expect(checksFor(approval, detail({ run: same }))?.passed).toBe(9);
+    const card = { approving: [{ name: "spec", hash: HASH }], gateSummary: summary(3) };
+    expect(checksFor(approval, detail({ run: newer, evidence: [card] }))?.passed).toBe(3);
   });
 
   it("locks every diamond when the view is out of date", () => {
@@ -291,6 +347,44 @@ describe("messages", () => {
     expect(addressee("@planner go", null, lanes, 1, false)).toHaveProperty("why");
   });
 
+  it("takes no longer name for the chosen one, and no @ anywhere for nothing", () => {
+    const ann = lane("Ann");
+    const send = (text: string, picked: ActorLane | null = ann) =>
+      addressee(text, picked, [ann, lane("Anna")], 1, true);
+    expect(send("wait @Ann, please")).toEqual({ to: ann });
+    expect(send("@Ann.")).toEqual({ to: ann });
+    for (const text of [
+      "@Anna wait",
+      "@Ann-Marie wait",
+      "@Ann.smith wait",
+      "@Ann and @Anna wait",
+      "please @Unknown help",
+      "(@Unknown) help",
+    ])
+      expect(send(text)).toHaveProperty("why");
+    expect(send("please @Unknown help", null)).toHaveProperty("why");
+    // An address and a package in backticks are not mentions
+    expect(send("mail me@example.com about `@types/node`", null)).toEqual({ to: "current" });
+  });
+
+  it("checks run, attempt and routing again, not only the lease", () => {
+    const picked = lane("planner");
+    expect(say("@planner go", picked, { runId: "r_other" })).toHaveProperty("why");
+    expect(say("@planner go", picked, { stage: { id: "planner", attempt: 2 } })).toHaveProperty(
+      "why",
+    );
+    expect(addressee("@planner go", picked, [picked], 1, false)).toHaveProperty("why");
+  });
+
+  it("counts news after the last line read, also once old lines roll off", () => {
+    const keys = (from: number, to: number) =>
+      Array.from({ length: to - from }, (_, i) => ({ key: `k${from + i}` }));
+    expect(unreadAfter(keys(0, 400), "k399")).toBe(0);
+    expect(unreadAfter(keys(3, 403), "k399")).toBe(3);
+    expect(unreadAfter(keys(500, 900), "k399")).toBe(400);
+    expect(unreadAfter(keys(0, 2), undefined)).toBe(2);
+  });
+
   it("guides the current attempt only when there is exactly one", () => {
     expect(say("go", null)).toEqual({ to: "current" });
     expect(say("go", null, {}, 0)).toHaveProperty("why");
@@ -299,24 +393,12 @@ describe("messages", () => {
     expect(say("x".repeat(4001), null)).toHaveProperty("why");
   });
 
-  it("offers a diff only for a path inside the repository", () => {
-    const items = (path: string) =>
-      streamItems(
+  it("offers a diff only for this run's files, inside the repository", () => {
+    const file = (runId: string, path: string) => {
+      const session = sessionFolder()(
         [
           {
-            key: "r|implement|||1|l:file:1",
-            at: 1,
-            from: "agent",
-            who: "i",
-            text: "x",
-            kind: "file",
-          },
-        ],
-        [],
-        [],
-        [
-          {
-            runId: "r",
+            runId,
             stage: { id: "implement", attempt: 1 },
             leaseId: "l",
             seq: 1,
@@ -324,9 +406,14 @@ describe("messages", () => {
             event: { type: "file.changed", path },
           },
         ],
+        ["r", "r_child"],
       );
-    expect(items("src/a.ts")[0]?.path).toBe("src/a.ts");
-    expect(items("../../etc/passwd")[0]?.path).toBeUndefined();
+      return streamItems(conversation(null, session.lines), [], [], session, "r")[0];
+    };
+    expect(file("r", "src/a.ts")?.path).toBe("src/a.ts");
+    expect(file("r", "../../etc/passwd")?.path).toBeUndefined();
+    expect(file("r_child", "src/a.ts")).toMatchObject({ kind: "file" });
+    expect(file("r_child", "src/a.ts")?.path).toBeUndefined();
   });
 });
 

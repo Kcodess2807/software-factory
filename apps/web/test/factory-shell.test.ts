@@ -8,6 +8,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
+  byGroup,
   type Choice,
   createBlock,
   DESTINATIONS,
@@ -25,7 +26,9 @@ import {
   trustFacts,
   waitingForViewer,
   withRepo,
+  withText,
 } from "../src/components/factory/FactoryShell.tsx";
+import { ThreadWorkspace } from "../src/components/factory/ThreadWorkspace.tsx";
 import { createDemoBackend } from "../src/data/demo/backend.ts";
 import { OWNER } from "../src/data/demo/scenarios.ts";
 import { NOW } from "./helpers.ts";
@@ -291,6 +294,18 @@ describe("a new task", () => {
     ).toMatchObject({ ok: false, why: expect.stringContaining("gone") });
   });
 
+  it("keeps a removed link off until it leaves the text and comes back", () => {
+    const link = "https://github.com/acme/web/issues/1";
+    const off = { ...withText(draft, `Fix ${link}`), dropped: ["github:acme/web#1"] };
+    expect(withText(off, `Fix this ${link}`).dropped).toEqual(["github:acme/web#1"]);
+    expect(withText(withText(off, "Fix"), `Fix ${link}`).dropped).toEqual([]);
+  });
+
+  it("moves through rows in the order they are drawn", () => {
+    const rows = ["a1", "b1", "a2", "b2"].map((id) => ({ id, label: id, group: id.slice(0, 1) }));
+    expect(byGroup(rows).map((r) => r.id)).toEqual(["a1", "a2", "b1", "b2"]);
+  });
+
   it("finds commands by any of their words", () => {
     const rows = [
       { id: "1", group: "Go to", label: "Pull requests" },
@@ -301,14 +316,49 @@ describe("a new task", () => {
   });
 });
 
+describe("what the shell knows and its views don't", () => {
+  const thread = createElement(ThreadWorkspace, {
+    state: props().state,
+    scope,
+    detail: backend.detail("r_a03", OWNER),
+    messages: [],
+    choices: [],
+    choice: null,
+    sources: [],
+    plan: null,
+    steps: [],
+    context: null,
+    onChoice: () => {},
+    onReview: () => {},
+    onNewTask: () => {},
+    canGuide: true,
+    canAnswer: true,
+    onAct: async () => ({ ok: true as const }),
+    onReload: () => {},
+  });
+  const under = (over: Partial<Props>) => html({ ...over, children: thread });
+
+  it("holds back every send under it on a replica, without a viewer and offline", () => {
+    expect(under({})).toContain("Goes to implement");
+    const health = { ...props().health, node: { id: "n2", role: "replica" } } as Props["health"];
+    expect(under({ health })).not.toContain("Goes to implement");
+    expect(under({ viewer: null })).toContain("Sign in to act on this");
+    const state = { loading: false, pending: false, error: "offline", stale: false };
+    expect(under({ state })).toContain("can&#x27;t be reached");
+    expect(under({ state: { ...state, error: null, stale: true } })).not.toContain("Goes to");
+  });
+});
+
 describe("tokens and widths", () => {
   const src = new URL("../src/", import.meta.url);
   const read = (path: string) => readFileSync(new URL(path, src), "utf8");
   const css = read("styles/factory.css");
-  const factory = readdirSync(new URL("components/factory/", src)).map((f) => ({
-    name: f,
-    text: read(`components/factory/${f}`),
-  }));
+  const factory = readdirSync(new URL("components/factory/", src))
+    .filter((f) => f.endsWith(".tsx"))
+    .map((f) => ({
+      name: f,
+      text: read(`components/factory/${f}`),
+    }));
 
   it("leaves no reference to a variable the app never defined", () => {
     const legacy =
@@ -326,7 +376,7 @@ describe("tokens and widths", () => {
       (t) => t.match(/(?<=var\()--sf-[\w-]+/g) ?? [],
     );
     expect(used.length).toBeGreaterThan(50);
-    const local = new Set(["--sf-under-header"]);
+    const local = new Set(["--sf-under-header", "--sf-cam"]);
     expect([...new Set(used)].filter((t) => !loaded.has(t) && !local.has(t))).toEqual([]);
     expect(css).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(/i);
   });

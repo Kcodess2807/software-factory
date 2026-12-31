@@ -8,6 +8,7 @@
  */
 import {
   type ApprovalView,
+  type GateSummary,
   type HandoffBinding,
   isRepositoryRelativePath,
   type RunActionRequest,
@@ -17,8 +18,10 @@ import {
   type StageInstance,
 } from "@agentrail/contracts";
 import {
+  memo,
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
+  useCallback,
   useContext,
   useEffect,
   useId,
@@ -41,17 +44,21 @@ import { TextArea } from "../ui/text-area.tsx";
 import { Tooltip } from "../ui/tooltip.tsx";
 import type { Act, ViewState } from "./FactoryShell.tsx";
 import {
+  attemptStates,
   conversation,
   type Entry,
+  holdReason,
   Icon,
-  isStreaming,
+  isLocked,
   type KeyPress,
   LoadError,
   liveAttempts,
   OutcomeNote,
   pressOf,
-  ReviewLock,
   railTone,
+  replacedBinding,
+  type Session,
+  ShellGuardContext,
   StaleNote,
   Status,
   sessionFolder,
@@ -59,6 +66,10 @@ import {
   stageKey,
   stageName,
   type Tone,
+  targetKey,
+  useAddressed,
+  useHandoff,
+  useKept,
   useMedia,
   useSend,
   useTabLink,
@@ -179,8 +190,11 @@ export type CrewNode = Rect & {
   state: string;
   started: Started | null;
   completed: Completed | null;
-  /** The nodes that had to come first: the step before it, or the attempt it retries */
-  after: { id: string; retry: boolean }[];
+  /**
+   * The nodes before it. The run records the workflow's order, retries and iterations, and no more
+   * than that: an order is not a dependency.
+   */
+  after: { id: string; how: "order" | "retry" | "iteration" }[];
 };
 
 const NODE = { w: 204, h: 130, gapX: 24, gapY: 36 };
@@ -197,36 +211,34 @@ export function crewNodes(detail: RunDetailResponse): CrewNode[] {
     if (e.type === "stage.started" && e.payload.stage.branch === undefined) starts.push(e.payload);
     else if (e.type === "stage.completed") ends.set(stageKey(e.payload.stage), e.payload);
   }
+  const index = new Map(rail.map((s, i) => [s.id, i]));
   const depthOf = (id: string) => {
-    const exact = rail.findIndex((s) => s.id === id);
-    if (exact >= 0) return exact;
-    const parent = rail.findIndex((s) => id.startsWith(`${s.id}.`));
-    return parent >= 0 ? parent : rail.length;
+    for (let at = id; at !== ""; at = at.slice(0, Math.max(at.lastIndexOf("."), 0))) {
+      const depth = index.get(at);
+      if (depth !== undefined) return depth;
+    }
+    return rail.length;
   };
+  const states = attemptStates(detail);
   const drafts: Omit<CrewNode, keyof Rect | "after">[] = [];
+  const reached = new Set<number>();
   for (const p of starts) {
+    const id = stageKey(p.stage);
     const depth = depthOf(p.stage.id);
-    const completed = ends.get(stageKey(p.stage)) ?? null;
-    const latest = starts.findLast((s) => s.stage.id === p.stage.id) === p;
+    reached.add(depth);
     drafts.push({
-      id: stageKey(p.stage),
+      id,
       stageId: p.stage.id,
       depth,
       stage: p.stage,
       kind: p.kind,
       started: p,
-      completed,
-      state: completed
-        ? completed.outcome === "succeeded"
-          ? "done"
-          : completed.outcome
-        : latest
-          ? (rail[depth]?.state ?? "running")
-          : "ended",
+      completed: ends.get(id) ?? null,
+      state: states.get(id) ?? "running",
     });
   }
   rail.forEach((s, depth) => {
-    if (drafts.some((d) => d.depth === depth)) return;
+    if (reached.has(depth)) return;
     drafts.push({
       id: `stage:${s.id}`,
       stageId: s.id,
@@ -243,22 +255,23 @@ export function crewNodes(detail: RunDetailResponse): CrewNode[] {
     (a, b) =>
       a.depth - b.depth || a.stageId.localeCompare(b.stageId) || order(a.stage) - order(b.stage),
   );
+  let previous: string[] = [];
+  let ending: string[] = [];
   return drafts.map((d, i) => {
     const before = drafts[i - 1];
-    const retry = before?.stageId === d.stageId;
-    const lastDepth = drafts.findLast((x) => x.depth < d.depth)?.depth;
-    const after = retry
-      ? [{ id: before.id, retry: true }]
-      : drafts
-          .filter(
-            (x, at) =>
-              x.depth === lastDepth &&
-              !(drafts[at + 1]?.stageId === x.stageId && drafts[at + 1]?.depth === x.depth),
-          )
-          .map((x) => ({ id: x.id, retry: false }));
+    if (before && before.depth !== d.depth) {
+      previous = ending;
+      ending = [];
+    }
+    const again = before?.depth === d.depth && before.stageId === d.stageId;
+    const how = before?.stage?.iteration === d.stage?.iteration ? "retry" : "iteration";
+    if (again) ending.pop();
+    ending.push(d.id);
     return {
       ...d,
-      after,
+      after: again
+        ? [{ id: before.id, how }]
+        : previous.map((id) => ({ id, how: "order" as const })),
       x: PAD + (i % COLUMNS) * (NODE.w + NODE.gapX),
       y: HEAD + Math.floor(i / COLUMNS) * (NODE.h + NODE.gapY),
       w: NODE.w,
@@ -446,23 +459,23 @@ export function frames(size: {
 
 /* ------------------------------------------------------------------ decisions */
 
-/** The newer version of anything this approval was opened for. */
-export function replacedBinding(
+/** The check results of exactly the version an approval was opened for, or undefined. */
+export function checksFor(
   a: ApprovalView,
-  detail: Pick<RunDetailResponse, "artifacts">,
-): string | undefined {
-  for (const b of a.bindsTo) {
-    const newer = detail.artifacts?.find((x) => x.hash === b.hash)?.supersededBy;
-    if (newer) return newer;
-  }
-  return undefined;
+  detail: Pick<RunDetailResponse, "run" | "evidence">,
+): GateSummary | undefined {
+  const covers = (artifacts: readonly { name: string; hash: string }[]) =>
+    a.bindsTo.length > 0 &&
+    a.bindsTo.every((b) => artifacts.some((x) => x.name === b.name && x.hash === b.hash));
+  const card = detail.evidence.find((c) => covers(c.approving));
+  if (card) return card.gateSummary;
+  return detail.run.artifact && covers([detail.run.artifact]) ? detail.run.gates : undefined;
 }
 
-export const isLocked = (
-  a: ApprovalView,
-  detail: Pick<RunDetailResponse, "artifacts">,
-  stale: boolean,
-): boolean => stale || a.status === "invalidated" || replacedBinding(a, detail) !== undefined;
+const lockText = (a: ApprovalView, detail: RunDetailResponse): string =>
+  a.status === "invalidated" || replacedBinding(a, detail) !== undefined
+    ? "a newer version exists"
+    : "this view is out of date";
 
 const APPROVAL_TONE: Record<ApprovalView["status"], Tone> = {
   open: "waiting",
@@ -524,7 +537,7 @@ function ReviewPanel({
   const panel = useRef<HTMLDivElement>(null);
   useEffect(() => panel.current?.focus(), []);
   const locked = isLocked(approval, detail, stale);
-  const { gates } = detail.run;
+  const checks = checksFor(approval, detail);
   const { canDecide, refusal } = approval.viewer;
   return (
     <div
@@ -551,15 +564,17 @@ function ReviewPanel({
         />
       </header>
       <Status tone={locked ? "stale" : APPROVAL_TONE[approval.status]}>
-        {locked ? "Locked: a newer version exists" : approval.status.replaceAll("_", " ")}
+        {locked ? `Locked: ${lockText(approval, detail)}` : approval.status.replaceAll("_", " ")}
       </Status>
       <Bindings approval={approval} detail={detail} locked={locked} />
       <p>
-        {gates.total === 0
-          ? "No checks are recorded for this version"
-          : `${gates.passed} of ${plural(gates.total, "check")} passed`}
-        {gates.failed > 0 && `, ${gates.failed} failed`}
-        {gates.pending > 0 && `, ${gates.pending} pending`}
+        {!checks
+          ? "The checks of this version aren't available here"
+          : checks.total === 0
+            ? "No checks are recorded for this version"
+            : `${checks.passed} of ${plural(checks.total, "check")} passed`}
+        {checks && checks.failed > 0 && `, ${checks.failed} failed`}
+        {checks && checks.pending > 0 && `, ${checks.pending} pending`}
       </p>
       <ul className="sf-rc__bindings">
         {approval.quorum.map((q) => (
@@ -578,7 +593,9 @@ function ReviewPanel({
       )}
       {locked ? (
         <Button size="sm" onClick={onReload}>
-          Load new version
+          {approval.status === "invalidated" || replacedBinding(approval, detail)
+            ? "Load new version"
+            : "Reload"}
         </Button>
       ) : (
         <Button size="sm" onClick={() => onReview(approval.approvalId)}>
@@ -595,7 +612,7 @@ function Inspector({
   node,
   detail,
   lanes,
-  messages,
+  session,
   stale,
   onOpenFile,
   onClose,
@@ -603,7 +620,7 @@ function Inspector({
   node: CrewNode;
   detail: RunDetailResponse;
   lanes: readonly ActorLane[];
-  messages: readonly SessionEvent[];
+  session: Session;
   stale: boolean;
   onOpenFile: (path: string) => void;
   onClose: () => void;
@@ -612,7 +629,7 @@ function Inspector({
   const tools = new Map<string, number>();
   const files = new Set<string>();
   let steps: string | undefined;
-  for (const { runId, stage, event } of messages) {
+  for (const { runId, stage, event } of session.events) {
     if (!node.stage || runId !== detail.run.id || stageKey(stage) !== node.id) continue;
     if (event.type === "tool.started" && typeof event.name === "string")
       tools.set(event.name, (tools.get(event.name) ?? 0) + 1);
@@ -626,7 +643,9 @@ function Inspector({
       steps = `${done.length} of ${items.length} done`;
     }
   }
-  const lane = lanes.find((l) => node.stage && stageKey(l.stage) === node.id);
+  const lane = lanes.find(
+    (l) => node.stage && l.runId === detail.run.id && stageKey(l.stage) === node.id,
+  );
   const facts: [string, string | undefined][] = [
     ["Participant", lane?.label],
     ["Agent", started?.profile ?? started?.harness],
@@ -646,7 +665,9 @@ function Inspector({
     ],
     ["Error", completed?.error?.message],
   ];
-  const approvals = (detail.approvals ?? []).filter((a) => a.stage.id === node.stageId);
+  const approvals = (detail.approvals ?? []).filter((a) =>
+    node.stage ? stageKey(a.stage) === node.id : a.stage.id === node.stageId,
+  );
   return (
     <Card as="section" className="sf-rc__inspector" aria-label={`Details of ${node.stageId}`}>
       <CardHeader
@@ -689,12 +710,10 @@ function Inspector({
           </ul>
         )}
         {approvals.map((a) => (
-          <Bindings
-            key={a.approvalId}
-            approval={a}
-            detail={detail}
-            locked={isLocked(a, detail, stale)}
-          />
+          <div key={a.approvalId}>
+            <p className="sf-muted">Decision on {stageName(a.stage)}</p>
+            <Bindings approval={a} detail={detail} locked={isLocked(a, detail, stale)} />
+          </div>
         ))}
       </CardContent>
     </Card>
@@ -710,15 +729,14 @@ export function streamItems(
   entries: readonly Entry[],
   transfers: readonly Transfer[],
   lanes: readonly ActorLane[],
-  messages: readonly SessionEvent[],
+  session: Pick<Session, "paths">,
+  runId: RunId,
 ): StreamItem[] {
-  const name = (id: string) => lanes.find((l) => l.id === id)?.label ?? "Unknown participant";
-  const paths = new Map<string, string>();
-  for (const m of messages)
-    if (m.event.type === "file.changed" && isRepositoryRelativePath(m.event.path))
-      paths.set(`${m.runId}|${stageKey(m.stage)}|${m.leaseId}:file:${m.seq}`, m.event.path);
+  const labels = new Map(lanes.map((l) => [l.id, l.label]));
+  const name = (id: string) => labels.get(id) ?? "Unknown participant";
   const items: StreamItem[] = entries.map((e) => {
-    const path = paths.get(e.key);
+    // Only this run's diff can be opened from here
+    const path = e.key.startsWith(`${runId}|`) ? session.paths.get(e.key) : undefined;
     return {
       ...e,
       group: e.from === "person" || e.kind === "question" ? "you" : "agent",
@@ -744,9 +762,19 @@ export const mentionAt = (text: string, caret: number): string | undefined =>
 
 const canReach = (l: ActorLane): boolean => l.targetable && l.leaseId !== null;
 
+const NOT_IN_A_WORD = "(?<![\\w`./:-])";
+const ANY_MENTION = new RegExp(`${NOT_IN_A_WORD}@[\\p{L}\\p{N}_-]`, "u");
+/** Exactly this name after an @: not the start of a longer one. */
+const mentionOf = (label: string): RegExp =>
+  new RegExp(
+    `${NOT_IN_A_WORD}@${label.replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&")}(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])`,
+    "gu",
+  );
+
 /**
- * Who a message goes to right now, or why it can't be sent. A mention that no longer points at the
- * attempt it was chosen for is refused. It is never sent to everyone instead.
+ * Who a message goes to right now, or why it can't be sent. Any @ in the text has to be the one
+ * agent that was chosen, still on the same run, attempt and lease. Anything else is refused. It is
+ * never sent to everyone instead.
  */
 export function addressee(
   text: string,
@@ -757,18 +785,28 @@ export function addressee(
 ): { to: ActorLane | "current" } | { why: string } {
   const problem = guidanceProblem(text);
   if (problem) return { why: problem };
-  if (picked && text.includes(`@${picked.label}`)) {
+  if (ANY_MENTION.test(text) && !canMention)
+    return {
+      why: "Messages can't be addressed to one agent here. Remove the @, or put the name in backticks.",
+    };
+  const rest = picked ? text.replace(mentionOf(picked.label), " ") : text;
+  if (ANY_MENTION.test(rest))
+    return {
+      why:
+        rest === text
+          ? "Choose who the @ stands for from the list, remove it, or put the name in backticks."
+          : "A message goes to one agent. Remove the other @, or put the name in backticks.",
+    };
+  if (picked && rest !== text) {
     const now = lanes.find((l) => l.id === picked.id);
-    return now && canReach(now) && now.leaseId === picked.leaseId
+    return now &&
+      canReach(now) &&
+      now.leaseId === picked.leaseId &&
+      now.runId === picked.runId &&
+      stageKey(now.stage) === stageKey(picked.stage)
       ? { to: now }
       : { why: `${picked.label} has moved on since you chose it. Choose it again.` };
   }
-  if (/^\s*@\S/.test(text) || lanes.some((l) => text.includes(`@${l.label}`)))
-    return {
-      why: canMention
-        ? "Choose who the @ stands for from the list, or remove it."
-        : "Messages can't be addressed to one agent here. Remove the @ to guide the current attempt.",
-    };
   if (running === 0) return { why: "No agent attempt is running, so there is nobody to tell." };
   if (running > 1)
     return {
@@ -806,14 +844,19 @@ function Messenger({
 }) {
   const id = useId();
   const field = useRef<HTMLTextAreaElement>(null);
-  const [text, setText] = useState("");
+  const keep = `${detail.run.id}|say`;
+  const [text, setText] = useKept(keep, "");
   const [caret, setCaret] = useState(0);
-  const [picked, setPicked] = useState<ActorLane | null>(null);
+  const [picked, setPicked] = useKept<ActorLane | null>(`${keep}|picked`, null);
   const [at, setAt] = useState(0);
   const [closed, setClosed] = useState(false);
-  /** The mention that was handed over, until the owner says how it went */
-  const [handed, setHanded] = useState<{ text: string; seen: boolean } | null>(null);
-  const { busy, outcome, send } = useSend(onAct, detail.run.id);
+  const clear = (sent: string) => setText((now) => (now === sent ? "" : now));
+  const { busy, blocked, outcome, send, settle } = useSend(onAct, detail.run.id, keep);
+  const mention = useHandoff(state, keep, (sent) => {
+    clear(sent);
+    setPicked(() => null);
+  });
+  const guard = useContext(ShellGuardContext);
 
   const query = mentionAt(text, caret)?.toLowerCase();
   const found =
@@ -823,26 +866,27 @@ function Messenger({
   const marked = Math.min(at, found.length - 1);
   const running = liveAttempts(detail);
   const to = addressee(text, picked, lanes, running.length, onMention !== undefined);
-  const why = hold ?? ("why" in to ? to.why : null);
-  const waiting = busy || state.pending || handed !== null;
-
+  const address = useAddressed(keep, targetKey(running), text);
+  const held =
+    holdReason(guard, state, mention.phase === "refused") ??
+    hold ??
+    (state.pending && !mention.waiting ? "Waiting for the last request to finish." : null);
+  const changed = "to" in to && to.to === "current" && address.changed;
+  const why =
+    held ??
+    ("why" in to ? to.why : changed ? "Who gets this changed while you were writing." : null);
+  const waiting = busy || mention.waiting;
+  const active = found.length > 0 ? `${id}-${marked}` : undefined;
   useEffect(() => {
-    if (!handed) return;
-    if (state.pending) {
-      if (!handed.seen) setHanded({ ...handed, seen: true });
-    } else if (state.error !== null) setHanded(null);
-    else if (handed.seen) {
-      setText((now) => (now === handed.text ? "" : now));
-      setPicked(null);
-      setHanded(null);
-    }
-  }, [handed, state.pending, state.error]);
+    if (active) document.getElementById(active)?.scrollIntoView({ block: "nearest" });
+  }, [active]);
 
   const choose = (lane: ActorLane) => {
     const start = text.slice(0, caret).lastIndexOf("@");
     const head = `${text.slice(0, start)}@${lane.label} `;
-    setText(head + text.slice(caret));
-    setPicked(lane);
+    const next = head + text.slice(caret);
+    setText(() => next);
+    setPicked(() => lane);
     setCaret(head.length);
     requestAnimationFrame(() => {
       field.current?.focus();
@@ -850,16 +894,15 @@ function Messenger({
     });
   };
   const submit = async () => {
-    if (why !== null || waiting || !("to" in to)) return;
+    if (why !== null || waiting || blocked || !("to" in to)) return;
     const request = { kind: "guide", message: text, live: "next_turn" } as const;
     if (to.to !== "current") {
       if (!onMention) return;
-      setHanded({ text, seen: false });
+      mention.start(text);
       onMention(to.to, request);
       return;
     }
-    if (await send(request, "Accepted. The agent gets it when its turn ends."))
-      setText((now) => (now === text ? "" : now));
+    if (await send(request, "Accepted. The agent gets it when its turn ends.")) clear(text);
   };
   const name =
     "to" in to
@@ -901,7 +944,7 @@ function Messenger({
               "aria-autocomplete": "list" as const,
               "aria-expanded": found.length > 0,
               "aria-controls": `${id}-list`,
-              "aria-activedescendant": found.length > 0 ? `${id}-${marked}` : undefined,
+              "aria-activedescendant": active,
             }
           : {})}
         minRows={1}
@@ -909,10 +952,10 @@ function Messenger({
         placeholder={onMention ? "Message, or @ an agent" : "Guide the current attempt"}
         value={text}
         onChange={(e) => {
-          setText(e.target.value);
+          const next = e.target.value;
+          address.typed(next);
+          setText(() => next);
           setCaret(e.target.selectionStart);
-          // An owner that never reported on the last message doesn't hold up the next one
-          setHanded((h) => (h?.seen ? h : null));
           setClosed(false);
           setAt(0);
         }}
@@ -943,27 +986,46 @@ function Messenger({
       />
       <div className="sf-tw__send">
         <p className="sf-muted" role="status">
-          {waiting ? "Sending" : (hold ?? (text ? (why ?? `Goes to ${name}`) : "Enter sends"))}
+          {mention.waiting
+            ? "Sent. Waiting for the factory to confirm."
+            : (held ?? (text ? (why ?? `Goes to ${name}`) : "Enter sends"))}
         </p>
+        {changed && held === null && (
+          <Button size="sm" variant="secondary" onClick={address.confirm}>
+            Send it to {name}
+          </Button>
+        )}
+        {mention.phase === "sent" && (
+          <Button size="sm" variant="ghost" onClick={mention.release}>
+            Don't wait
+          </Button>
+        )}
         <Button
           size="sm"
           loading={waiting}
-          disabled={why !== null}
+          disabled={why !== null || blocked}
           aria-keyshortcuts="Enter"
           onClick={() => void submit()}
         >
           Send
         </Button>
       </div>
-      <OutcomeNote outcome={outcome} onReload={onReload} />
+      <OutcomeNote outcome={outcome} state={state} onReload={onReload} onSettle={settle} />
     </div>
   );
+}
+
+/** How many came after the last one that was read. The log rolls, so its length says nothing. */
+export function unreadAfter(items: readonly { key: string }[], read: string | undefined): number {
+  const at = items.findLastIndex((i) => i.key === read);
+  return items.length - 1 - at;
 }
 
 type Filter = "all" | "handoff" | "you";
 const NEAR = 60;
 
 function Stream({
+  hidden,
   items,
   streaming,
   missed,
@@ -973,6 +1035,7 @@ function Stream({
   onReload,
   children,
 }: {
+  hidden: boolean;
   items: readonly StreamItem[];
   streaming: boolean;
   missed: number;
@@ -983,27 +1046,27 @@ function Stream({
   children: ReactNode;
 }) {
   const [filter, setFilter] = useState<Filter>("all");
-  const [read, setRead] = useState(items.length);
+  const [read, setRead] = useState(items.at(-1)?.key);
   const log = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const shown = filter === "all" ? items : items.filter((i) => i.group === filter);
   const last = shown[shown.length - 1];
-  const unread = Math.max(shown.length - read, 0);
+  const unread = unreadAfter(shown, read);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a longer last message is news as well
   useLayoutEffect(() => {
     const el = log.current;
     if (!el || !following.current) return;
     el.scrollTop = el.scrollHeight;
-    setRead(shown.length);
-  }, [shown.length, last?.text]);
+    setRead(last?.key);
+  }, [last?.key, last?.text, hidden]);
   const { tone, text } = CONNECTION[connection];
   const toEnd = () => {
     following.current = true;
-    setRead(shown.length);
+    setRead(last?.key);
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
   };
   return (
-    <aside className="sf-rc__stream" aria-label="Stream">
+    <aside className="sf-rc__stream" aria-label="Stream" hidden={hidden}>
       <header>
         <h3>Stream</h3>
         <span role="status">
@@ -1049,7 +1112,7 @@ function Stream({
         onScroll={(e) => {
           const el = e.currentTarget;
           following.current = el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR;
-          if (following.current) setRead(shown.length);
+          if (following.current) setRead(last?.key);
         }}
       >
         {trimmed && <p className="sf-muted">Earlier lines are in the recorded transcript.</p>}
@@ -1147,6 +1210,321 @@ const branchFacts = (r: BranchRow): string =>
     .filter(Boolean)
     .join(" · ");
 
+const nodeName = (n: CrewNode): string =>
+  `${n.stageId}${n.stage && n.stage.attempt > 1 ? `, attempt ${n.stage.attempt}` : ""}`;
+
+const HOW = { order: "follows", retry: "retries", iteration: "repeats" } as const;
+/** What came before a node, in the words of what was recorded. */
+export const comesAfter = (n: CrewNode, byId: ReadonlyMap<string, CrewNode>): string => {
+  const names = n.after.flatMap((a) => {
+    const before = byId.get(a.id);
+    return before ? [nodeName(before)] : [];
+  });
+  return names.length > 0 ? `${HOW[n.after[0]?.how ?? "order"]} ${names.join(", ")}` : "";
+};
+
+const laneY = (i: number) => HEAD + i * LANE + LANE / 2;
+const columnX = (i: number) => GUTTER + i * MOMENT + MOMENT / 2;
+/** Keeps a frame's labels at the left edge while the frame runs out of view beside them. */
+const pinned = (f: Rect, width: number) =>
+  `clamp(0px, calc(var(--sf-cam) - ${f.x}px), ${Math.max(f.w - width, 0)}px)`;
+
+function Diamond({
+  id,
+  approval,
+  detail,
+  stale,
+  open,
+  onFocus,
+  onToggle,
+}: {
+  id: string;
+  approval: ApprovalView;
+  detail: RunDetailResponse;
+  stale: boolean;
+  open: boolean;
+  onFocus?: () => void;
+  onToggle: (approvalId: string) => void;
+}) {
+  const locked = isLocked(approval, detail, stale);
+  const status = approval.status.replaceAll("_", " ");
+  return (
+    <>
+      <button
+        type="button"
+        id={id}
+        className="sf-rc__diamond"
+        data-locked={locked || undefined}
+        data-status={approval.status}
+        aria-expanded={open}
+        aria-label={`${approval.policy}, ${locked ? `locked, ${lockText(approval, detail)}` : status}`}
+        onFocus={onFocus}
+        onClick={() => onToggle(approval.approvalId)}
+      >
+        <Icon name={locked ? "lock" : approval.status === "satisfied" ? "check" : "clock"} />
+      </button>
+      <span className="sf-rc__caption">{locked ? "Locked" : status}</span>
+    </>
+  );
+}
+
+/** The three frames. Panning and zooming only move them, so they are not drawn again for it. */
+const Scene = memo(function Scene({
+  id,
+  detail,
+  world,
+  nodes,
+  byId,
+  rows,
+  spawned,
+  events,
+  lanes,
+  active,
+  inspected,
+  reviewing,
+  stale,
+  onShow,
+  onInspect,
+  onReviewing,
+}: {
+  id: string;
+  detail: RunDetailResponse;
+  world: Record<FrameId, Rect>;
+  nodes: readonly CrewNode[];
+  byId: ReadonlyMap<string, CrewNode>;
+  rows: readonly BranchRow[];
+  spawned: readonly Child[];
+  events: readonly Moment[];
+  lanes: readonly ActorLane[];
+  active: string | undefined;
+  inspected: string | null;
+  reviewing: string | null;
+  stale: boolean;
+  onShow: (r: Rect) => void;
+  onInspect: (id: string) => void;
+  onReviewing: (approvalId: string) => void;
+}) {
+  const { run } = detail;
+  const reviewers = lanes.length;
+  const places = new Map(lanes.map((l, i) => [l.id, i]));
+  const lane = (key: string) => places.get(key) ?? -1;
+  const now = Date.parse(run.completedAt ?? run.updatedAt);
+  let from = now;
+  let until = now;
+  for (const r of rows) {
+    if (r.from !== undefined) from = Math.min(from, r.from);
+    if (r.to !== undefined) until = Math.max(until, r.to);
+  }
+  const span = until - from || 1;
+  return (
+    <>
+      <div className="sf-rc__area" style={place(world.crew)}>
+        <h3>
+          Crew <span className="sf-muted">Arrows show the workflow's order</span>
+        </h3>
+        <svg width={world.crew.w} height={world.crew.h} aria-hidden="true">
+          <defs>
+            {["edge", "active"].map((m) => (
+              <marker
+                key={m}
+                id={`${id}-${m}`}
+                viewBox="0 0 8 8"
+                refX="6"
+                refY="4"
+                markerWidth="7"
+                markerHeight="7"
+                orient="auto"
+              >
+                <path d="M0 0L8 4L0 8z" data-active={m === "active" || undefined} />
+              </marker>
+            ))}
+          </defs>
+          {nodes.flatMap((n) =>
+            n.after.map((a) => {
+              const p = byId.get(a.id);
+              const on = n.state === "running" || undefined;
+              return p ? (
+                <path
+                  key={`${a.id}>${n.id}`}
+                  className="sf-rc__edge"
+                  data-active={on}
+                  data-how={a.how}
+                  d={edgePath(p, n)}
+                  markerEnd={`url(#${id}-${on ? "active" : "edge"})`}
+                />
+              ) : null;
+            }),
+          )}
+        </svg>
+        {nodes.map((n) => (
+          <button
+            key={n.id}
+            type="button"
+            className="sf-rc__node"
+            data-active={n.id === active || undefined}
+            data-isolation={
+              !n.started?.isolation
+                ? undefined
+                : n.started.isolation === "direct"
+                  ? "direct"
+                  : "confirmed"
+            }
+            aria-expanded={inspected === n.id}
+            aria-describedby={n.after.length > 0 ? `${id}-after-${n.id}` : undefined}
+            style={place(n)}
+            onFocus={() => onShow({ ...n, y: n.y + world.crew.y })}
+            onClick={() => onInspect(n.id)}
+          >
+            <strong>{nodeName(n)}</strong>
+            <Status tone={railTone(n.state)}>{n.state}</Status>
+            <span>
+              {n.started?.kind === "agent"
+                ? (n.started.profile ?? n.started.harness ?? "Agent not reported")
+                : n.kind?.replaceAll("_", " ")}
+            </span>
+            {n.started?.model && <span className="sf-muted">{n.started.model}</span>}
+            {n.started && <small>{isolationText(n)}</small>}
+            {n.after.length > 0 && (
+              <span id={`${id}-after-${n.id}`} hidden>
+                {comesAfter(n, byId)}
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
+
+      <div className="sf-rc__area" style={place(world.branches)}>
+        <h3>Branches</h3>
+        {rows.length + spawned.length === 0 && (
+          <p className="sf-muted">This run has no branches or child runs.</p>
+        )}
+        {rows.map((r, i) => (
+          <div key={r.key} className="sf-rc__track" style={{ top: HEAD + i * TRACK }}>
+            <span
+              className="sf-rc__pin"
+              style={{ width: 150, left: pinned(world.branches, 150) }}
+              title={branchName(r)}
+            >
+              {branchName(r)}
+            </span>
+            <div className="sf-rc__time">
+              {r.from === undefined ? (
+                <em>Time not recorded</em>
+              ) : (
+                <i
+                  data-state={BRANCH_TONE[r.state] ?? "neutral"}
+                  style={{
+                    left: `${((r.from - from) / span) * 100}%`,
+                    width: `${(((r.to ?? now) - r.from) / span) * 100}%`,
+                  }}
+                />
+              )}
+            </div>
+            <span className="sf-rc__result" title={branchFacts(r)}>
+              <Status tone={BRANCH_TONE[r.state] ?? "neutral"}>{r.state}</Status>
+              <span>{branchFacts(r)}</span>
+            </span>
+          </div>
+        ))}
+        {spawned.map((c, i) => (
+          <div
+            key={c.runId}
+            className="sf-rc__track"
+            style={{ top: HEAD + (rows.length + i) * TRACK }}
+          >
+            <span
+              className="sf-rc__pin"
+              style={{ width: 150, left: pinned(world.branches, 150) }}
+              title={c.title}
+            >
+              {c.title}
+            </span>
+            <span className="sf-rc__result" data-wide="">
+              <Badge tone="neutral">Child run</Badge>
+              <span>
+                {c.runId}
+                {c.dependsOn.length > 0 && ` · after ${c.dependsOn.join(", ")}`}
+              </span>
+            </span>
+          </div>
+        ))}
+      </div>
+
+      <div className="sf-rc__area" style={place(world.handoffs)}>
+        <h3>Handoffs</h3>
+        {[...lanes.map((l) => ({ id: l.id, label: l.label })), { id: "", label: "Reviewers" }].map(
+          (l, i) => (
+            <div
+              key={l.id || "reviewers"}
+              className="sf-rc__lane"
+              style={{ top: HEAD + i * LANE, height: LANE }}
+            >
+              <span
+                className="sf-rc__pin"
+                style={{ width: GUTTER, left: pinned(world.handoffs, GUTTER) }}
+                title={l.label}
+              >
+                {l.label}
+              </span>
+            </div>
+          ),
+        )}
+        <svg width={world.handoffs.w} height={world.handoffs.h} aria-hidden="true">
+          {events.map((m, i) => {
+            if (m.kind !== "transfer") return null;
+            const [a, b] = [lane(m.transfer.from), lane(m.transfer.to)];
+            if (a < 0 || b < 0 || a === b) return null;
+            const end = laneY(b) + (b > a ? -6 : 6);
+            return (
+              <path
+                key={m.key}
+                className="sf-rc__edge"
+                d={`M${columnX(i)} ${laneY(a)}V${end}`}
+                markerEnd={`url(#${id}-edge)`}
+              />
+            );
+          })}
+        </svg>
+        {events.map((m, i) => {
+          if (m.kind === "approval") {
+            const at = { x: columnX(i) - 22, y: laneY(reviewers) - 28, w: 44, h: 44 };
+            return (
+              <div key={m.key} className="sf-rc__decision" style={{ left: at.x, top: at.y }}>
+                <Diamond
+                  id={`${id}-${m.approval.approvalId}`}
+                  approval={m.approval}
+                  detail={detail}
+                  stale={stale}
+                  open={reviewing === m.approval.approvalId}
+                  onFocus={() => onShow({ ...at, y: at.y + world.handoffs.y })}
+                  onToggle={onReviewing}
+                />
+              </div>
+            );
+          }
+          const [a, b] = [lane(m.transfer.from), lane(m.transfer.to)];
+          const known = a >= 0 && b >= 0;
+          return (
+            <p
+              key={m.key}
+              className="sf-rc__artifact"
+              data-restricted={m.transfer.input?.classification === "restricted" || undefined}
+              style={{
+                left: columnX(i) + 8,
+                top: known ? (laneY(a) + laneY(b)) / 2 - 16 : HEAD - 30,
+                width: MOMENT - 16,
+              }}
+            >
+              {transferLabel(m.transfer)}
+              <span>{known ? clock(m.at) : "Unknown participant"}</span>
+            </p>
+          );
+        })}
+      </div>
+    </>
+  );
+});
+
 const STREAM_ROOM = 344;
 
 export function RunCanvas(props: Props) {
@@ -1154,8 +1532,8 @@ export function RunCanvas(props: Props) {
   const { onReview, onOpenFile, onReload } = props;
   const { run } = detail;
   const id = useId();
-  const shellStale = useContext(ReviewLock);
-  const stale = shellStale || state.stale;
+  const guard = useContext(ShellGuardContext);
+  const stale = guard.stale || state.stale;
   const stacked = useMedia("(max-width: 900px)");
   const phone = useMedia("(max-width: 640px)");
   const compact = useMedia("(max-width: 1180px)");
@@ -1176,36 +1554,74 @@ export function RunCanvas(props: Props) {
   const rows = useMemo(() => branchRows(detail), [detail]);
   const children = useMemo(() => childrenOf(detail), [detail]);
   const events = useMemo(() => moments(detail, transfers), [detail, transfers]);
-  const log = useMemo(() => fold(messages), [fold, messages]);
-  const items = useMemo(
-    () => streamItems(conversation(detail, log.lines), transfers, lanes, messages),
-    [detail, log, transfers, lanes, messages],
+  const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const labels = useMemo(() => new Map(lanes.map((l) => [l.id, l.label])), [lanes]);
+  // Other runs speak here only through a participant the owner has confirmed
+  const session = useMemo(
+    () => fold(messages, [...new Set([run.id, ...lanes.map((l) => l.runId)])]),
+    [fold, messages, run.id, lanes],
   );
-  const streaming = useMemo(() => isStreaming(messages), [messages]);
+  const items = useMemo(
+    () => streamItems(conversation(detail, session.lines), transfers, lanes, session, run.id),
+    [detail, session, transfers, lanes, run.id],
+  );
 
-  const world = frames({
-    nodes: nodes.length,
-    tracks: rows.length + children.length,
-    lanes: lanes.length + 1,
-    moments: events.length,
-  });
+  const [tracks, columns] = [rows.length + children.length, events.length];
+  const world = useMemo(
+    () =>
+      frames({
+        nodes: nodes.length,
+        tracks,
+        lanes: lanes.length + 1,
+        moments: columns,
+      }),
+    [nodes.length, tracks, lanes.length, columns],
+  );
   const reserved = stream && !stacked ? STREAM_ROOM : 0;
   const active = nodes.find((n) => n.state === "running" || n.state === "waiting");
   const auto = fitCamera(world[frame], view, reserved, frame === "crew" ? active : undefined);
   const camera = moved ?? auto;
   const latest = useRef(camera);
-  latest.current = camera;
-  const moveTo = (next: Camera) => {
+  const seen = useRef({ view, reserved });
+  useLayoutEffect(() => {
+    latest.current = camera;
+    seen.current = { view, reserved };
+  });
+  const moveTo = useCallback((next: Camera) => {
     latest.current = next;
     setMoved(next);
-  };
+  }, []);
+  const show = useCallback(
+    (r: Rect) => {
+      const next = reveal(latest.current, r, seen.current.view, seen.current.reserved);
+      if (next !== latest.current) moveTo(next);
+    },
+    [moveTo],
+  );
+  const inspect = useCallback(
+    (key: string) => setInspected((was) => (was === key ? null : key)),
+    [],
+  );
+  const toggleReview = useCallback(
+    (key: string) => setReviewing((was) => (was === key ? null : key)),
+    [],
+  );
+  const release = useCallback(() => {
+    const el = viewport.current;
+    for (const pointer of pointers.current.keys())
+      if (el?.hasPointerCapture(pointer)) el.releasePointerCapture(pointer);
+    pointers.current.clear();
+  }, []);
 
   const drawn = layout === "map" && nodes.length > 0;
   useEffect(() => {
     const el = viewport.current;
     // The viewport comes and goes with the layout
     if (!drawn || !el) return;
-    const size = new ResizeObserver(() => setView({ w: el.clientWidth, h: el.clientHeight }));
+    const size = new ResizeObserver(() => {
+      // Hidden, it has no size, and what it had is still the best guess
+      if (el.clientWidth > 0) setView({ w: el.clientWidth, h: el.clientHeight });
+    });
     size.observe(el);
     // React listens to wheel passively, so it can't keep a pinch from zooming the whole page
     const wheel = (e: WheelEvent) => {
@@ -1218,22 +1634,19 @@ export function RunCanvas(props: Props) {
         e.clientY - box.top,
         Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.005)),
       );
-      latest.current = next;
-      setMoved(next);
+      moveTo(next);
     };
     el.addEventListener("wheel", wheel, { passive: false });
+    // A drag must not go on where the pointer can no longer be seen to end it
+    window.addEventListener("blur", release);
     return () => {
       size.disconnect();
       el.removeEventListener("wheel", wheel);
+      window.removeEventListener("blur", release);
+      release();
     };
-  }, [drawn]);
+  }, [drawn, moveTo, release]);
 
-  const release = () => {
-    const el = viewport.current;
-    for (const pointer of pointers.current.keys())
-      if (el?.hasPointerCapture(pointer)) el.releasePointerCapture(pointer);
-    pointers.current.clear();
-  };
   const onPointerDown = (e: ReactPointerEvent<HTMLElement>) => {
     if (e.button !== 0 || (e.target as Element).closest("button, a, [data-solid]")) return;
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -1263,10 +1676,6 @@ export function RunCanvas(props: Props) {
     }
     moveTo(next);
   };
-  const show = (r: Rect) => {
-    const next = reveal(latest.current, r, view, reserved);
-    if (next !== latest.current) moveTo(next);
-  };
   const zoom = (factor: number) =>
     moveTo(zoomAt(camera, (view.w - reserved) / 2, view.h / 2, factor));
 
@@ -1278,56 +1687,30 @@ export function RunCanvas(props: Props) {
     if (approval) document.getElementById(diamondId(approval))?.focus();
   };
   const offline = connection === "offline" || connection === "reconnecting";
-  const hold = stale
-    ? "This view is out of date. Reload before you send anything."
-    : offline || connection === "connecting"
+  const hold =
+    offline || connection === "connecting"
       ? "Not connected, so nothing can be sent."
       : connection === "ended"
         ? "The session has ended."
-        : state.loading
-          ? "Refreshing. Sending is back in a moment."
-          : null;
+        : null;
 
-  const lane = (key: string) => lanes.findIndex((l) => l.id === key);
-  const laneY = (i: number) => HEAD + i * LANE + LANE / 2;
-  const columnX = (i: number) => GUTTER + i * MOMENT + MOMENT / 2;
-  const reviewers = lanes.length;
   const reviewAt = events.findIndex(
     (m) => m.kind === "approval" && m.approval.approvalId === reviewing,
   );
   const anchor = {
     x: camera.x + (world.handoffs.x + columnX(reviewAt)) * camera.k,
-    y: camera.y + (world.handoffs.y + laneY(reviewers)) * camera.k,
+    y: camera.y + (world.handoffs.y + laneY(lanes.length)) * camera.k,
   };
   const below = anchor.y < view.h / 2;
+  const gap = Math.max((below ? anchor.y : view.h - anchor.y) + 30, EDGE);
   const reviewStyle =
     phone || layout === "list"
       ? undefined
       : {
           left: clampTo(anchor.x - 160, EDGE, Math.max(view.w - reserved - 320 - EDGE, EDGE)),
-          ...(below
-            ? { top: Math.max(anchor.y + 30, EDGE) }
-            : { bottom: Math.max(view.h - anchor.y + 30, EDGE) }),
+          ...(below ? { top: gap } : { bottom: gap }),
+          maxHeight: view.h - gap - EDGE,
         };
-  /** Keeps a frame's labels at the left edge while the frame runs out of view beside them. */
-  const pinned = (f: Rect, width: number) =>
-    clampTo(-camera.x / camera.k - f.x, 0, Math.max(f.w - width, 0));
-
-  const now = Date.parse(run.completedAt ?? run.updatedAt);
-  const from = Math.min(...rows.flatMap((r) => (r.from === undefined ? [] : [r.from])), now);
-  const span = Math.max(...rows.map((r) => r.to ?? now), now) - from || 1;
-  const nameOf = (n: CrewNode) =>
-    `${n.stageId}${n.stage && n.stage.attempt > 1 ? `, attempt ${n.stage.attempt}` : ""}`;
-  const beforeOf = (n: CrewNode) =>
-    n.after
-      .map((a) => {
-        const p = nodes.find((x) => x.id === a.id);
-        return p ? `${a.retry ? "retry of " : ""}${nameOf(p)}` : "";
-      })
-      .filter(Boolean)
-      .join(", ");
-  const inspect = (n: CrewNode) => setInspected((was) => (was === n.id ? null : n.id));
-
   const review = approval && (
     <ReviewPanel
       key={approval.approvalId}
@@ -1340,32 +1723,10 @@ export function RunCanvas(props: Props) {
       onClose={closeReview}
     />
   );
-  const approvalButton = (a: ApprovalView, onFocus?: () => void) => {
-    const locked = isLocked(a, detail, stale);
-    return (
-      <>
-        <button
-          type="button"
-          id={diamondId(a)}
-          className="sf-rc__diamond"
-          data-locked={locked || undefined}
-          data-status={a.status}
-          aria-expanded={reviewing === a.approvalId}
-          aria-label={`${a.policy}, ${locked ? "locked, a newer version exists" : a.status.replaceAll("_", " ")}`}
-          onFocus={onFocus}
-          onClick={() => setReviewing((was) => (was === a.approvalId ? null : a.approvalId))}
-        >
-          <Icon name={locked ? "lock" : a.status === "satisfied" ? "check" : "clock"} />
-        </button>
-        <span className="sf-rc__caption">{locked ? "Locked" : a.status.replaceAll("_", " ")}</span>
-      </>
-    );
-  };
-
   return (
     <div className="sf-rc" data-stale={stale || undefined} aria-busy={state.loading}>
       {state.error !== null && <LoadError text={state.error} onReload={onReload} />}
-      {state.stale && !shellStale && <StaleNote onReload={onReload} />}
+      {state.stale && !guard.stale && <StaleNote onReload={onReload} />}
       <div className="sf-rc__bar">
         {/* biome-ignore lint/a11y/useSemanticElements: a group of buttons is not a fieldset */}
         <div role="group" aria-label="Frame" className="sf-fx-row">
@@ -1477,15 +1838,13 @@ export function RunCanvas(props: Props) {
                     type="button"
                     className="sf-link"
                     aria-expanded={inspected === n.id}
-                    onClick={() => inspect(n)}
+                    onClick={() => inspect(n.id)}
                   >
-                    {nameOf(n)}
+                    {nodeName(n)}
                   </button>
                   <Status tone={railTone(n.state)}>{n.state}</Status>
                   <span className="sf-muted">
-                    {[isolationText(n), beforeOf(n) && `after ${beforeOf(n)}`]
-                      .filter(Boolean)
-                      .join(" · ")}
+                    {[isolationText(n), comesAfter(n, byId)].filter(Boolean).join(" · ")}
                   </span>
                 </li>
               ))}
@@ -1518,15 +1877,22 @@ export function RunCanvas(props: Props) {
               {events.map((m) =>
                 m.kind === "approval" ? (
                   <li key={m.key} className="sf-rc__decision">
-                    {approvalButton(m.approval)}
+                    <Diamond
+                      id={`${id}-${m.approval.approvalId}`}
+                      approval={m.approval}
+                      detail={detail}
+                      stale={stale}
+                      open={reviewing === m.approval.approvalId}
+                      onToggle={toggleReview}
+                    />
                     <strong>{m.approval.policy}</strong>
                   </li>
                 ) : (
                   <li key={m.key}>
                     <strong>{transferLabel(m.transfer)}</strong>
                     <span className="sf-muted">
-                      {lanes[lane(m.transfer.from)]?.label ?? "Unknown participant"} to{" "}
-                      {lanes[lane(m.transfer.to)]?.label ?? "unknown participant"} · {clock(m.at)}
+                      {labels.get(m.transfer.from) ?? "Unknown participant"} to{" "}
+                      {labels.get(m.transfer.to) ?? "unknown participant"} · {clock(m.at)}
                     </span>
                   </li>
                 ),
@@ -1534,300 +1900,123 @@ export function RunCanvas(props: Props) {
             </ol>
           </div>
         ) : (
-          <section
-            ref={viewport}
-            className="sf-rc__viewport"
-            aria-label="Run canvas"
-            aria-describedby={`${id}-help`}
-            aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown + - 0"
-            // biome-ignore lint/a11y/noNoninteractiveTabindex: the keyboard pans and zooms it
-            tabIndex={0}
-            onPointerDown={onPointerDown}
-            onPointerMove={onPointerMove}
-            onPointerUp={(e) => pointers.current.delete(e.pointerId)}
-            onPointerCancel={release}
-            onLostPointerCapture={(e) => pointers.current.delete(e.pointerId)}
-            onBlur={release}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") release();
-              if (e.target !== e.currentTarget) return;
-              const next = cameraKey(pressOf(e), camera, view);
-              if (!next) return;
-              e.preventDefault();
-              if (next === "fit") moveTo(auto);
-              else moveTo(next);
-            }}
-          >
-            <p id={`${id}-help`} className="sf-sr">
-              Arrow keys pan, plus and minus zoom, 0 fits the frame. The list layout has the same
-              actions.
-            </p>
-            <div
-              className="sf-rc__world"
-              style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.k})` }}
+          <div className="sf-rc__stage">
+            <section
+              ref={viewport}
+              className="sf-rc__viewport"
+              aria-label="Run canvas"
+              aria-describedby={`${id}-help`}
+              aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown + - 0"
+              // biome-ignore lint/a11y/noNoninteractiveTabindex: the keyboard pans and zooms it
+              tabIndex={0}
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={(e) => pointers.current.delete(e.pointerId)}
+              onPointerCancel={release}
+              onLostPointerCapture={(e) => pointers.current.delete(e.pointerId)}
+              onBlur={release}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") release();
+                if (e.target !== e.currentTarget) return;
+                const next = cameraKey(pressOf(e), camera, view);
+                if (!next) return;
+                e.preventDefault();
+                if (next === "fit") moveTo(auto);
+                else moveTo(next);
+              }}
             >
-              <div className="sf-rc__area" style={place(world.crew)}>
-                <h3>Crew</h3>
-                <svg width={world.crew.w} height={world.crew.h} aria-hidden="true">
-                  <defs>
-                    {["edge", "active"].map((m) => (
-                      <marker
-                        key={m}
-                        id={`${id}-${m}`}
-                        viewBox="0 0 8 8"
-                        refX="6"
-                        refY="4"
-                        markerWidth="7"
-                        markerHeight="7"
-                        orient="auto"
-                      >
-                        <path d="M0 0L8 4L0 8z" data-active={m === "active" || undefined} />
-                      </marker>
-                    ))}
-                  </defs>
-                  {nodes.flatMap((n) =>
-                    n.after.map((a) => {
-                      const p = nodes.find((x) => x.id === a.id);
-                      const on = n.state === "running" || undefined;
-                      return p ? (
-                        <path
-                          key={`${a.id}>${n.id}`}
-                          className="sf-rc__edge"
-                          data-active={on}
-                          data-retry={a.retry || undefined}
-                          d={edgePath(p, n)}
-                          markerEnd={`url(#${id}-${on ? "active" : "edge"})`}
-                        />
-                      ) : null;
-                    }),
-                  )}
-                </svg>
-                {nodes.map((n) => (
-                  <button
-                    key={n.id}
-                    type="button"
-                    className="sf-rc__node"
-                    data-active={n === active || undefined}
-                    data-isolation={
-                      !n.started?.isolation
-                        ? undefined
-                        : n.started.isolation === "direct"
-                          ? "direct"
-                          : "confirmed"
-                    }
-                    aria-expanded={inspected === n.id}
-                    aria-describedby={n.after.length > 0 ? `${id}-after-${n.id}` : undefined}
-                    style={place(n)}
-                    onFocus={() => show({ ...n, y: n.y + world.crew.y })}
-                    onClick={() => inspect(n)}
-                  >
-                    <strong>{nameOf(n)}</strong>
-                    <Status tone={railTone(n.state)}>{n.state}</Status>
-                    <span>
-                      {n.started?.kind === "agent"
-                        ? (n.started.profile ?? n.started.harness ?? "Agent not reported")
-                        : n.kind?.replaceAll("_", " ")}
-                    </span>
-                    {n.started?.model && <span className="sf-muted">{n.started.model}</span>}
-                    {n.started && <small>{isolationText(n)}</small>}
-                    {n.after.length > 0 && (
-                      <span id={`${id}-after-${n.id}`} hidden>
-                        After {beforeOf(n)}
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-
-              <div className="sf-rc__area" style={place(world.branches)}>
-                <h3>Branches</h3>
-                {rows.length + children.length === 0 && (
-                  <p className="sf-muted">This run has no branches or child runs.</p>
-                )}
-                {rows.map((r, i) => (
-                  <div key={r.key} className="sf-rc__track" style={{ top: HEAD + i * TRACK }}>
-                    <span
-                      className="sf-rc__pin"
-                      style={{ width: 150, left: pinned(world.branches, 150) }}
-                      title={branchName(r)}
-                    >
-                      {branchName(r)}
-                    </span>
-                    <div className="sf-rc__time">
-                      {r.from === undefined ? (
-                        <em>Time not recorded</em>
-                      ) : (
-                        <i
-                          data-state={BRANCH_TONE[r.state] ?? "neutral"}
-                          style={{
-                            left: `${((r.from - from) / span) * 100}%`,
-                            width: `${(((r.to ?? now) - r.from) / span) * 100}%`,
-                          }}
-                        />
-                      )}
-                    </div>
-                    <span className="sf-rc__result" title={branchFacts(r)}>
-                      <Status tone={BRANCH_TONE[r.state] ?? "neutral"}>{r.state}</Status>
-                      <span>{branchFacts(r)}</span>
-                    </span>
-                  </div>
-                ))}
-                {children.map((c, i) => (
-                  <div
-                    key={c.runId}
-                    className="sf-rc__track"
-                    style={{ top: HEAD + (rows.length + i) * TRACK }}
-                  >
-                    <span
-                      className="sf-rc__pin"
-                      style={{ width: 150, left: pinned(world.branches, 150) }}
-                      title={c.title}
-                    >
-                      {c.title}
-                    </span>
-                    <span className="sf-rc__result" data-wide="">
-                      <Badge tone="neutral">Child run</Badge>
-                      <span>
-                        {c.runId}
-                        {c.dependsOn.length > 0 && ` · after ${c.dependsOn.join(", ")}`}
-                      </span>
-                    </span>
-                  </div>
-                ))}
-              </div>
-
-              <div className="sf-rc__area" style={place(world.handoffs)}>
-                <h3>Handoffs</h3>
-                {[
-                  ...lanes.map((l) => ({ id: l.id, label: l.label })),
-                  { id: "", label: "Reviewers" },
-                ].map((l, i) => (
-                  <div
-                    key={l.id || "reviewers"}
-                    className="sf-rc__lane"
-                    style={{ top: HEAD + i * LANE, height: LANE }}
-                  >
-                    <span
-                      className="sf-rc__pin"
-                      style={{ width: GUTTER, left: pinned(world.handoffs, GUTTER) }}
-                      title={l.label}
-                    >
-                      {l.label}
-                    </span>
-                  </div>
-                ))}
-                <svg width={world.handoffs.w} height={world.handoffs.h} aria-hidden="true">
-                  {events.map((m, i) => {
-                    if (m.kind !== "transfer") return null;
-                    const [a, b] = [lane(m.transfer.from), lane(m.transfer.to)];
-                    if (a < 0 || b < 0 || a === b) return null;
-                    const end = laneY(b) + (b > a ? -6 : 6);
-                    return (
-                      <path
-                        key={m.key}
-                        className="sf-rc__edge"
-                        d={`M${columnX(i)} ${laneY(a)}V${end}`}
-                        markerEnd={`url(#${id}-edge)`}
-                      />
-                    );
-                  })}
-                </svg>
-                {events.map((m, i) => {
-                  if (m.kind === "approval") {
-                    const at = { x: columnX(i) - 22, y: laneY(reviewers) - 28, w: 44, h: 44 };
-                    return (
-                      <div
-                        key={m.key}
-                        className="sf-rc__decision"
-                        style={{ left: at.x, top: at.y }}
-                      >
-                        {approvalButton(m.approval, () =>
-                          show({ ...at, y: at.y + world.handoffs.y }),
-                        )}
-                      </div>
-                    );
-                  }
-                  const [a, b] = [lane(m.transfer.from), lane(m.transfer.to)];
-                  const known = a >= 0 && b >= 0;
-                  return (
-                    <p
-                      key={m.key}
-                      className="sf-rc__artifact"
-                      data-restricted={
-                        m.transfer.input?.classification === "restricted" || undefined
-                      }
-                      style={{
-                        left: columnX(i) + 8,
-                        top: known ? (laneY(a) + laneY(b)) / 2 - 16 : HEAD - 30,
-                        width: MOMENT - 16,
-                      }}
-                    >
-                      {transferLabel(m.transfer)}
-                      <span>{known ? clock(m.at) : "Unknown participant"}</span>
-                    </p>
-                  );
-                })}
-              </div>
-            </div>
-            <svg
-              className="sf-rc__minimap"
-              viewBox={`0 0 ${Math.max(...FRAMES.map((f) => world[f.id].w))} ${world.handoffs.y + world.handoffs.h}`}
-              aria-hidden="true"
-            >
-              {FRAMES.map(({ id: f }) => (
-                <rect
-                  key={f}
-                  data-on={f === frame || undefined}
-                  x={world[f].x}
-                  y={world[f].y}
-                  width={world[f].w}
-                  height={world[f].h}
+              <p id={`${id}-help`} className="sf-sr">
+                Arrow keys pan, plus and minus zoom, 0 fits the frame. The list layout has the same
+                actions.
+              </p>
+              <div
+                className="sf-rc__world"
+                style={
+                  {
+                    transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.k})`,
+                    "--sf-cam": `${-camera.x / camera.k}px`,
+                  } as React.CSSProperties
+                }
+              >
+                <Scene
+                  id={id}
+                  detail={detail}
+                  world={world}
+                  nodes={nodes}
+                  byId={byId}
+                  rows={rows}
+                  spawned={children}
+                  events={events}
+                  lanes={lanes}
+                  active={active?.id}
+                  inspected={inspected}
+                  reviewing={reviewing}
+                  stale={stale}
+                  onShow={show}
+                  onInspect={inspect}
+                  onReviewing={toggleReview}
                 />
-              ))}
-              <rect
-                data-view=""
-                x={-camera.x / camera.k}
-                y={-camera.y / camera.k}
-                width={(view.w - reserved) / camera.k}
-                height={view.h / camera.k}
-              />
-            </svg>
-          </section>
+              </div>
+              <svg
+                className="sf-rc__minimap"
+                viewBox={`0 0 ${Math.max(...FRAMES.map((f) => world[f.id].w))} ${world.handoffs.y + world.handoffs.h}`}
+                aria-hidden="true"
+              >
+                {FRAMES.map(({ id: f }) => (
+                  <rect
+                    key={f}
+                    data-on={f === frame || undefined}
+                    x={world[f].x}
+                    y={world[f].y}
+                    width={world[f].w}
+                    height={world[f].h}
+                  />
+                ))}
+                <rect
+                  data-view=""
+                  x={-camera.x / camera.k}
+                  y={-camera.y / camera.k}
+                  width={(view.w - reserved) / camera.k}
+                  height={view.h / camera.k}
+                />
+              </svg>
+            </section>
+            {review}
+          </div>
         )}
-        {review}
+        {!drawn && review}
         {node && (
           <Inspector
             node={node}
             detail={detail}
             lanes={lanes}
-            messages={messages}
+            session={session}
             stale={stale}
             onOpenFile={onOpenFile}
             onClose={() => setInspected(null)}
           />
         )}
-        {(stream || stacked) && (
-          <Stream
-            items={items}
-            streaming={streaming}
-            missed={log.missed}
-            trimmed={log.lines.length >= SESSION_LINES}
-            connection={connection}
-            onOpenFile={onOpenFile}
+        <Stream
+          hidden={!stream && !stacked}
+          items={items}
+          streaming={session.streaming}
+          missed={session.missed}
+          trimmed={session.lines.length >= SESSION_LINES}
+          connection={connection}
+          onOpenFile={onOpenFile}
+          onReload={onReload}
+        >
+          <Messenger
+            key={run.id}
+            state={state}
+            detail={detail}
+            lanes={lanes}
+            hold={hold}
+            onAct={props.onAct}
+            onMention={props.onMention}
             onReload={onReload}
-          >
-            <Messenger
-              key={run.id}
-              state={state}
-              detail={detail}
-              lanes={lanes}
-              hold={hold}
-              onAct={props.onAct}
-              onMention={props.onMention}
-              onReload={onReload}
-            />
-          </Stream>
-        )}
+          />
+        </Stream>
       </div>
     </div>
   );

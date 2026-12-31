@@ -902,9 +902,17 @@ button.sf-tw__grip {
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
-.sf-rc__frame {
+.sf-rc__frame,
+.sf-rc__stage {
   position: relative;
   min-width: 0;
+}
+.sf-rc__stream[hidden] {
+  display: none;
+}
+.sf-rc__area > h3 .sf-muted {
+  margin-left: 8px;
+  font: 400 12px / 20px var(--sf-font);
 }
 .sf-rc__viewport,
 .sf-rc__empty {
@@ -966,7 +974,7 @@ button.sf-tw__grip {
   stroke: var(--sf-muted);
   stroke-width: 1.5;
 }
-.sf-rc__edge[data-retry] {
+.sf-rc__edge:is([data-how="retry"], [data-how="iteration"]) {
   stroke-dasharray: 5 4;
 }
 .sf-rc__edge[data-active] {
@@ -1267,6 +1275,7 @@ button.sf-tw__grip {
   gap: 10px;
   width: 320px;
   max-width: 100%;
+  overflow-y: auto;
   padding: 14px;
   border: 1px solid var(--sf-border-strong);
   border-radius: var(--sf-radius-lg);
@@ -1303,7 +1312,7 @@ button.sf-tw__grip {
   border-radius: var(--sf-radius-lg);
   background: var(--sf-surface);
 }
-.sf-rc__frame[data-layout="list"]:has(.sf-rc__stream) .sf-rc__list {
+.sf-rc__frame[data-layout="list"]:has(.sf-rc__stream:not([hidden])) .sf-rc__list {
   margin-right: 344px;
 }
 .sf-rc__list ol {
@@ -1408,7 +1417,7 @@ button.sf-tw__grip {
   .sf-rc__list {
     min-height: 0;
   }
-  .sf-rc__frame[data-layout="list"]:has(.sf-rc__stream) .sf-rc__list {
+  .sf-rc__frame[data-layout="list"]:has(.sf-rc__stream:not([hidden])) .sf-rc__list {
     margin-right: 0;
   }
 }

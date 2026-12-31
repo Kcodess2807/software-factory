@@ -28,6 +28,8 @@ import {
   type ReactNode,
   useEffect,
   useId,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -54,11 +56,12 @@ import {
   Icon,
   type IconName,
   isMac,
+  KeepDrafts,
   type KeyPress,
   LoadError,
   modeLabel,
   pressOf,
-  ReviewLock,
+  ShellGuardContext,
   type Source,
   SourceChips,
   StaleNote,
@@ -145,13 +148,18 @@ const reposOf = (scopes: readonly Scope[]): string[] => [...new Set(scopes.map((
  * The repository a run belongs to, as recorded: its change's, or the scope that names the run. A
  * factory with one repository has only that one. Never guessed from a local path.
  */
-export function repoOfRun(run: RunSummary, scopes: readonly Scope[]): string | undefined {
-  const recorded = run.artifact?.git?.repo;
-  if (recorded) return recorded;
-  const named = scopes.find((s) => s.runId === run.id || s.worktree?.activeRunId === run.id);
-  if (named) return named.repo;
+export const repoOfRun = (run: RunSummary, scopes: readonly Scope[]): string | undefined =>
+  placeRuns(scopes)(run);
+
+/** `repoOfRun` for many runs: the scopes are read once. */
+export function placeRuns(scopes: readonly Scope[]): (run: RunSummary) => string | undefined {
+  const named = new Map<string, string>();
+  for (const s of scopes)
+    for (const id of [s.runId, s.worktree?.activeRunId])
+      if (id && !named.has(id)) named.set(id, s.repo);
   const repos = reposOf(scopes);
-  return repos.length === 1 ? repos[0] : undefined;
+  const only = repos.length === 1 ? repos[0] : undefined;
+  return (run) => run.artifact?.git?.repo ?? named.get(run.id) ?? only;
 }
 
 export function scopedRuns(
@@ -159,12 +167,18 @@ export function scopedRuns(
   repo: string,
   scopes: readonly Scope[],
 ): { runs: RunSummary[]; live: number; unplaced: number } {
-  const mine = runs.filter((r) => repoOfRun(r, scopes) === repo);
-  return {
-    runs: mine.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
-    live: mine.filter((r) => LIVE.has(r.status)).length,
-    unplaced: runs.filter((r) => LIVE.has(r.status) && repoOfRun(r, scopes) === undefined).length,
-  };
+  const place = placeRuns(scopes);
+  const mine: RunSummary[] = [];
+  let live = 0;
+  let unplaced = 0;
+  for (const r of runs) {
+    const at = place(r);
+    if (at === repo) mine.push(r);
+    if (!LIVE.has(r.status)) continue;
+    if (at === repo) live += 1;
+    else if (at === undefined) unplaced += 1;
+  }
+  return { runs: mine.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), live, unplaced };
 }
 
 /** The rows that wait for this viewer and that they can act on. */
@@ -253,6 +267,8 @@ export type Draft = {
   worktree: string | null;
   mode: Mode;
   providerId: string | null;
+  /** Links in the text that were taken off the task, by id */
+  dropped: readonly string[];
 };
 
 export const emptyDraft = (scope: Scope): Draft => ({
@@ -261,7 +277,14 @@ export const emptyDraft = (scope: Scope): Draft => ({
   worktree: scope.worktree?.path ?? null,
   mode: "local-isolated",
   providerId: null,
+  dropped: [],
 });
+
+/** New text. A link that left it and comes back later is attached again. */
+export const withText = (d: Draft, text: string): Draft => {
+  const links = new Set(sourcesIn(text).map((r) => r.id));
+  return { ...d, text, dropped: d.dropped.filter((id) => links.has(id)) };
+};
 
 const only = (choices: readonly Choice[], repo: string, mode: Mode): string | null => {
   const open = choicesFor(choices, repo, mode).filter((c) => c.unavailable === null);
@@ -346,6 +369,13 @@ export function matching<T extends Row>(rows: readonly T[], query: string): T[] 
   });
 }
 
+/** The rows in the order they are drawn: group by group, each where its first row stood. */
+export function byGroup<T extends Row>(rows: readonly T[]): T[] {
+  const groups = new Map<string, T[]>();
+  for (const r of rows) groups.set(r.group, [...(groups.get(r.group) ?? []), r]);
+  return [...groups.values()].flat();
+}
+
 /** The focus stays in the field; the arrows move the marked row and Enter takes it. */
 function Picker({
   label,
@@ -361,7 +391,7 @@ function Picker({
   const id = useId();
   const [query, setQuery] = useState("");
   const [at, setAt] = useState(0);
-  const found = matching(rows, query);
+  const found = byGroup(matching(rows, query));
   const marked = Math.min(at, found.length - 1);
   const row = found[marked];
   const groups = [...new Set(found.map((r) => r.group))];
@@ -469,26 +499,28 @@ function NewTask({
   onClose: () => void;
 }) {
   const { scopes, choices, onResolveSources } = shell;
-  const [removed, setRemoved] = useState<ReadonlySet<string>>(new Set());
   const [attempt, setAttempt] = useState(0);
   const [found, setFound] = useState<
     Record<string, { title: string | null; error: string | null }>
   >({});
   const [shown, setShown] = useState(false);
   const task = useRef<HTMLTextAreaElement>(null);
-  const refs = sourcesIn(draft.text).filter((r) => !removed.has(r.id));
+  const refs = sourcesIn(draft.text).filter((r) => !draft.dropped.includes(r.id));
   const at = (url: string) => `${draft.repo} ${url}`;
   const wanted = refs.map((r) => r.url).join(" ");
   const resolve = useRef(onResolveSources);
-  resolve.current = onResolveSources;
   const have = useRef(found);
-  have.current = found;
+  useLayoutEffect(() => {
+    resolve.current = onResolveSources;
+    have.current = found;
+  });
+  const canResolve = onResolveSources !== undefined;
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry asks again for the same links
   useEffect(() => {
     const repo = draft.repo;
     const urls = wanted.split(" ").filter((u) => u && !have.current[`${repo} ${u}`]);
-    if (!repo || urls.length === 0 || !resolve.current) return;
+    if (!repo || urls.length === 0 || !canResolve) return;
     let current = true;
     const keep = (rows: readonly { url: string; title: string | null; error: string | null }[]) => {
       // A link that was removed, or a repository that changed, has no use for a late answer
@@ -516,7 +548,7 @@ function NewTask({
       current = false;
       clearTimeout(timer);
     };
-  }, [draft.repo, wanted, attempt]);
+  }, [draft.repo, wanted, attempt, canResolve]);
 
   const sources: Source[] = refs.map((r) => {
     const row = found[at(r.url)];
@@ -530,7 +562,9 @@ function NewTask({
   const attached = onResolveSources ? sources : [];
   const result = launchOf(draft, { scopes, choices }, attached);
   const sending = creating.at === "sending" || shell.state.pending;
-  const mustCheck = creating.at === "unknown" && (!creating.checked || shell.state.loading);
+  const mustCheck =
+    creating.at === "unknown" &&
+    (!creating.checked || shell.state.loading || shell.state.error !== null);
   const why = blocked ?? (result.ok ? undefined : result.why);
   const submit = () => {
     setShown(true);
@@ -552,6 +586,8 @@ function NewTask({
       onOpenChange={(open) => !open && onClose()}
       onKeyDown={(e) => {
         const press = pressOf(e);
+        // An open list takes Enter for itself, and what it chose isn't in this draft yet
+        if (e.defaultPrevented) return;
         if (press.key !== "Enter" || !hasMod(press, isMac()) || press.repeat || press.isComposing)
           return;
         e.preventDefault();
@@ -584,7 +620,7 @@ function NewTask({
           value={draft.text}
           onChange={(e) => {
             const text = e.target.value;
-            onDraft((d) => ({ ...d, text }));
+            onDraft((d) => withText(d, text));
           }}
         />
         <div className="sf-fsh__pair">
@@ -625,7 +661,7 @@ function NewTask({
           }}
           onRemove={(url) => {
             const id = sourceRef(url)?.id;
-            if (id) setRemoved((all) => new Set(all).add(id));
+            if (id) onDraft((d) => ({ ...d, dropped: [...d.dropped, id] }));
           }}
         />
         {!onResolveSources && refs.length > 0 && (
@@ -676,7 +712,20 @@ type Notice = { text: string; open?: Scope };
 const FOCUSABLE =
   'a[href], button:not(:disabled), input:not(:disabled), select, textarea, [tabindex]:not([tabindex="-1"])';
 
+/** Another viewer starts clean: nobody finds, or sends, what the last one left unsent. */
 export function FactoryShell(props: Props) {
+  const viewer = props.viewer?.id;
+  const [last, setLast] = useState({ viewer, turn: 0 });
+  if (viewer !== undefined && viewer !== last.viewer)
+    setLast({ viewer, turn: last.viewer === undefined ? last.turn : last.turn + 1 });
+  return (
+    <KeepDrafts key={last.turn}>
+      <Frame {...props} />
+    </KeepDrafts>
+  );
+}
+
+function Frame(props: Props) {
   const { state, health, viewer, scope, scopes, current, onNavigate, onReload } = props;
   const id = useId();
   const [open, setOpen] = useState<Open>(null);
@@ -690,21 +739,38 @@ export function FactoryShell(props: Props) {
   const rail = useRef<HTMLElement>(null);
   const switched = useRef(false);
   const sending = useRef(false);
-  const here = useRef(scopeKey(scope));
-  const opened = useRef(open);
-  opened.current = open;
   const key = scopeKey(scope);
   useEffect(() => {
-    here.current = key;
-    if (switched.current) heading.current?.focus();
+    if (switched.current && key) heading.current?.focus();
     switched.current = false;
   }, [key]);
+  // Moves on whenever the form is closed or opened, the scope changes or the shell goes away
+  const visit = useRef(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each of these ends a visit
+  useEffect(
+    () => () => {
+      visit.current += 1;
+    },
+    [key, open],
+  );
+  const latest = useRef(draft);
+  useLayoutEffect(() => {
+    latest.current = draft;
+  }, [draft]);
 
-  const { runs, live, unplaced } = scopedRuns(props.runs, scope.repo, scopes);
+  const { runs, live, unplaced } = useMemo(
+    () => scopedRuns(props.runs, scope.repo, scopes),
+    [props.runs, scope.repo, scopes],
+  );
   const waiting = waitingForViewer(props.inbox);
   const run = props.runs.find((r) => r.id === scope.runId);
   const trust = trustFacts(health, viewer, run);
   const blocked = createBlock(props);
+  const reason =
+    readOnlyReason(health) ??
+    (viewer ? null : "Sign in to act on this.") ??
+    (state.error !== null ? "The factory can't be reached, so nothing can be sent." : null);
+  const guard = useMemo(() => ({ stale: state.stale, reason }), [state.stale, reason]);
   const dirty = draft.text.trim() !== "";
   const place = DESTINATIONS.find((d) => d.id === current);
   const branch = scope.worktree?.branch ?? (scope.worktree ? "detached" : null);
@@ -730,10 +796,10 @@ export function FactoryShell(props: Props) {
     setLeaving(null);
     go(current, { ...to, runId: null });
   };
-  const create = async (launch: Launch) => {
+  const create = async (launch: Launch, submitted: Draft) => {
     if (!props.onCreate || sending.current) return;
     sending.current = true;
-    const from = here.current;
+    const from = visit.current;
     setCreating({ at: "sending" });
     setNotice(null);
     let made: WorkItemCreated | ApiError;
@@ -745,18 +811,22 @@ export function FactoryShell(props: Props) {
       return;
     }
     sending.current = false;
+    setCreating({ at: "idle" });
+    /** The form that sent it is still open, on the same scope, for the same viewer */
+    const here = visit.current === from;
     if (!made.ok) {
-      setCreating({ at: "refused", text: made.error });
+      if (here && latest.current === submitted) setCreating({ at: "refused", text: made.error });
+      else setNotice({ text: `“${launch.item.title}” wasn't created: ${made.error}` });
       return;
     }
-    setCreating({ at: "idle" });
-    setDraft((d) => (taskText(d.text).title === launch.item.title ? emptyDraft(scope) : d));
+    // Only the draft that was sent goes. One that changed since is the next task.
+    const unchanged = latest.current === submitted;
+    setDraft((d) => (d === submitted ? emptyDraft(scope) : d));
     const to = { ...launch.scope, runId: made.runId };
     const text = made.duplicate
       ? "An open task with this title already has a run, so no second one was started."
-      : "Task created.";
-    // The person may have closed the form or changed scope while this was on its way
-    if (here.current === from && opened.current === "task") {
+      : `“${launch.item.title}” was created.`;
+    if (here && unchanged) {
       setNotice(made.duplicate ? { text } : null);
       setOpen(null);
       setDrawer(false);
@@ -764,8 +834,7 @@ export function FactoryShell(props: Props) {
     } else setNotice({ text: `${text} It is in ${to.repo}.`, open: to });
   };
 
-  const keys = useRef<(e: KeyboardEvent) => void>(() => {});
-  keys.current = (e) => {
+  const onShellKey = (e: KeyboardEvent) => {
     const el = e.target instanceof Element ? e.target : null;
     const what = shellKey(e, {
       mac: isMac(),
@@ -780,6 +849,10 @@ export function FactoryShell(props: Props) {
     if (what === "new") newTask();
     else setOpen("command");
   };
+  const keys = useRef(onShellKey);
+  useLayoutEffect(() => {
+    keys.current = onShellKey;
+  });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => keys.current(e);
     window.addEventListener("keydown", onKey);
@@ -1062,7 +1135,7 @@ export function FactoryShell(props: Props) {
           {state.stale && <StaleNote onReload={onReload} />}
           {notice && (
             <div className="sf-fx-note sf-s" data-s="running" role="status">
-              <Icon name="check" /> <span>{notice.text}</span>
+              <Icon name="note" /> <span>{notice.text}</span>
               {notice.open && (
                 <Button
                   size="sm"
@@ -1084,7 +1157,7 @@ export function FactoryShell(props: Props) {
               />
             </div>
           )}
-          <ReviewLock.Provider value={state.stale}>
+          <ShellGuardContext.Provider value={guard}>
             {emptyShell && current === "threads" ? (
               <EmptyState
                 title="No repositories yet"
@@ -1110,7 +1183,7 @@ export function FactoryShell(props: Props) {
             ) : (
               props.children
             )}
-          </ReviewLock.Provider>
+          </ShellGuardContext.Provider>
         </main>
       </div>
 
@@ -1205,7 +1278,7 @@ export function FactoryShell(props: Props) {
             setDraft(change);
             setCreating((c) => (c.at === "refused" ? { at: "idle" } : c));
           }}
-          onCreate={(launch) => void create(launch)}
+          onCreate={(launch) => void create(launch, draft)}
           onReload={() => {
             setCreating((c) => (c.at === "unknown" ? { at: "unknown", checked: true } : c));
             onReload();

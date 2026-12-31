@@ -8,14 +8,21 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
+  attemptStates,
+  beginPlan,
   type ContextMeter,
+  clashes,
   composerKey,
   contextView,
   conversation,
+  createKeep,
+  holdReason,
+  isDirtyPlan,
   isEditable,
-  isStreaming,
+  isLocked,
   liveAttempts,
   moveStep,
+  nextHandoff,
   optionKey,
   type Props,
   planBars,
@@ -24,8 +31,10 @@ import {
   sessionFolder,
   sourceRef,
   sourcesIn,
+  stillOffered,
   ThreadWorkspace,
   tabTarget,
+  targetKey,
   WORKSPACE_TABS,
   WorkspaceTabs,
   withSources,
@@ -81,7 +90,11 @@ const choice = {
 const idle = { loading: false, pending: false, error: null, stale: false };
 const props = (over: Partial<Props> = {}): Props => ({
   state: idle,
-  scope: { repo: "acme/web", worktree: null, runId: SESSION_RUN },
+  scope: {
+    repo: "acme/web",
+    worktree: null,
+    runId: over.detail === undefined ? SESSION_RUN : (over.detail?.run.id ?? null),
+  },
   detail: live,
   messages,
   choices: [choice, { ...choice, mode: "direct-local" }],
@@ -275,41 +288,223 @@ describe("the session", () => {
     ...over,
   });
 
+  const RUN = ["r"];
+  const texts = (all: readonly SessionEvent[]) =>
+    sessionFolder()(all, RUN).lines.map((l) => l.text);
+
   it("drops a repeat but keeps the same number from another lease or attempt", () => {
-    const fold = sessionFolder();
     const all = [
       event({}),
       event({}),
       event({ leaseId: "l2" }),
       event({ stage: { id: "implement", attempt: 2 } }),
     ];
-    expect(fold(all).lines).toHaveLength(3);
+    const session = sessionFolder()(all, RUN);
+    expect(session.lines).toHaveLength(3);
+    // Every view that counts events reads the same ones
+    expect(session.events).toHaveLength(3);
+  });
+
+  it("reads only the runs it was asked for", () => {
+    const other = event({ runId: "r_other", event: { type: "file.changed", path: "src/a.ts" } });
+    const session = sessionFolder()([other, event({ seq: 2 })], RUN);
+    expect(session.events.map((e) => e.runId)).toEqual(["r"]);
+    expect(session.paths.size).toBe(0);
+    expect(html({ messages: [other] })).not.toContain("src/a.ts");
   });
 
   it("gives the same lines whether events arrive together or one by one", () => {
     const step = sessionFolder();
-    for (let n = 1; n <= messages.length; n++) step(messages.slice(0, n));
-    expect(step(messages).lines).toEqual(sessionFolder()(messages).lines);
-    expect(step([]).lines).toEqual([]);
+    const run = [SESSION_RUN];
+    for (let n = 1; n <= messages.length; n++) step(messages.slice(0, n), run);
+    expect(step(messages, run).lines).toEqual(sessionFolder()(messages, run).lines);
+    expect(step([], run).lines).toEqual([]);
   });
 
-  it("knows when a message is still arriving", () => {
+  it("never changes what it returned before", () => {
+    const fold = sessionFolder();
+    const tool = event({ event: { type: "tool.started", callId: "c", name: "Bash" } });
+    const before = fold([tool], RUN);
+    const copy = structuredClone(before.lines);
+    const after = fold([tool, event({ seq: 2, event: { type: "turn.completed" } })], RUN);
+    expect(before.lines).toEqual(copy);
+    expect(after.lines.some((l) => l.status === "cancelled")).toBe(true);
+  });
+
+  it("starts over when history is corrected in the middle", () => {
+    const say = (seq: number, text: string) =>
+      event({ seq, event: { type: "message.completed", messageId: `m${seq}`, text } });
+    const [a, b, c] = [say(1, "one"), say(2, "two"), say(3, "three")];
+    const fold = sessionFolder();
+    fold([a, b, c], RUN);
+    expect(fold([a, say(2, "TWO"), c], RUN).lines.map((l) => l.text)).toEqual([
+      "one",
+      "TWO",
+      "three",
+    ]);
+    expect(texts([a, b, c])).toEqual(["one", "two", "three"]);
+  });
+
+  it("knows when a message is still arriving, and a replay doesn't reopen it", () => {
     const delta = event({ event: { type: "message.delta", messageId: "m1", text: "He" } });
-    expect(isStreaming([delta])).toBe(true);
-    expect(isStreaming([delta, event({ seq: 2 })])).toBe(false);
+    const streaming = (all: SessionEvent[]) => sessionFolder()(all, RUN).streaming;
+    expect(streaming([delta])).toBe(true);
+    expect(streaming([delta, event({ seq: 2 })])).toBe(false);
+    expect(streaming([delta, event({ seq: 2 }), delta])).toBe(false);
   });
 
   it("puts people and agents in one time order and invents no speaker", () => {
-    const entries = conversation(live, sessionFolder()(messages).lines);
+    const entries = conversation(live, sessionFolder()(messages, [SESSION_RUN]).lines);
     expect(entries[0]).toMatchObject({ from: "person", who: "Marco Rossi" });
     const times = entries.map((e) => e.at);
     expect(times).toEqual([...times].sort((a, b) => a - b));
     expect(conversation(null, [])).toEqual([]);
   });
 
+  const lease = (type: string, payload: object) =>
+    ({ type, occurredAt: new Date(NOW).toISOString(), payload }) as never;
+  const after = (...events: never[]) =>
+    liveAttempts({ ...live, events: [...live.events, ...events] });
+  const held = liveAttempts(live)[0]?.leaseId;
+
   it("guides only an attempt that is running", () => {
     expect(liveAttempts(live).map((a) => a.stage.id)).toEqual(["implement"]);
     expect(liveAttempts(detailOf("r_a08"))).toEqual([]);
+  });
+
+  it("stops at a lease that ended in any way, until a new one is granted", () => {
+    expect(held).toBeTruthy();
+    const released = lease("lease.released", { leaseId: held, reason: "handed_over" });
+    expect(after(released)).toEqual([]);
+    expect(after(lease("lease.expired", { leaseId: held }))).toEqual([]);
+    expect(after(lease("lease.conflict_detected", { leaseIds: [held] }))).toEqual([]);
+    const granted = lease("lease.granted", {
+      leaseId: "lease_new",
+      stage: { id: "implement", attempt: 1 },
+    });
+    expect(after(released, granted).map((a) => a.leaseId)).toEqual(["lease_new"]);
+  });
+
+  it("tells a draft's recipient apart by attempt and by lease", () => {
+    const [now] = liveAttempts(live);
+    if (!now) throw new Error("no attempt");
+    const keys = [
+      targetKey([]),
+      targetKey([now]),
+      targetKey([{ ...now, leaseId: "lease_new" }]),
+      targetKey([{ ...now, stage: { ...now.stage, attempt: 2 } }]),
+      targetKey([now, { ...now, stage: { ...now.stage, branch: "b2" } }]),
+    ];
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it("never lets a retry speak for the attempt before it", () => {
+    const at = (type: string, attempt: number, more: object = {}) =>
+      lease(type, { kind: "agent", stage: { id: "implement", attempt }, ...more });
+    const states = attemptStates({
+      ...live,
+      events: [
+        at("stage.started", 1),
+        at("stage.completed", 1, { outcome: "failed" }),
+        at("stage.started", 2),
+        at("stage.completed", 2, { outcome: "succeeded" }),
+      ],
+    });
+    expect([...states.values()]).toEqual(["failed", "done"]);
+  });
+});
+
+describe("what may be sent, and when", () => {
+  const open = { stale: false, reason: null };
+
+  it("holds everything back when the shell or the view can't be trusted", () => {
+    expect(holdReason(open, idle)).toBeNull();
+    expect(holdReason({ stale: true, reason: null }, idle)).toContain("out of date");
+    expect(holdReason({ stale: false, reason: "Read only" }, idle)).toBe("Read only");
+    expect(holdReason(open, { ...idle, loading: true })).toContain("Refreshing");
+    expect(holdReason(open, { ...idle, error: "offline" })).toContain("refresh failed");
+    // The error is the answer to the last try, so another try is what it asks for
+    expect(holdReason(open, { ...idle, error: "refused" }, true)).toBeNull();
+    expect(html({ state: { ...idle, error: "offline" } })).toContain("The last refresh failed");
+  });
+
+  it("follows a request that was handed over until the owner has answered it", () => {
+    const [quiet, busy, bad] = [
+      { pending: false, error: null },
+      { pending: true, error: null },
+      { pending: false, error: "no" },
+    ];
+    expect(nextHandoff("idle", busy)).toBe("idle");
+    expect(nextHandoff("sent", quiet)).toBe("sent");
+    expect(nextHandoff("sent", busy)).toBe("pending");
+    expect(nextHandoff("pending", quiet)).toBe("accepted");
+    expect(nextHandoff("pending", bad)).toBe("refused");
+    expect(nextHandoff("sent", bad)).toBe("refused");
+    expect(nextHandoff("refused", quiet)).toBe("idle");
+  });
+
+  it("keeps drafts by key, tells who listens, and forgets what went back to nothing", () => {
+    const keep = createKeep();
+    let told = 0;
+    const stop = keep.subscribe(() => {
+      told += 1;
+    });
+    keep.write("a", "", () => "draft");
+    keep.write("a", "", (now) => now);
+    expect([keep.read("a", ""), keep.read("b", ""), told]).toEqual(["draft", "", 1]);
+    keep.write("a", "", () => "");
+    stop();
+    keep.write("a", "", () => "again");
+    expect(told).toBe(2);
+  });
+
+  it("offers nothing for another run than the one in scope", () => {
+    const out = html({ scope: { repo: "acme/web", worktree: null, runId: "r_a08" } });
+    expect(out).toContain("Loading the thread");
+    expect(out).not.toContain("Goes to");
+  });
+
+  it("names every branch a message reaches", () => {
+    const start = live.events.find((e) => e.type === "stage.started" && e.payload.kind === "agent");
+    if (start?.type !== "stage.started") throw new Error("no start");
+    const more = {
+      ...start,
+      id: "e_more",
+      payload: { ...start.payload, leaseId: "l9", stage: { ...start.payload.stage, id: "other" } },
+    };
+    const out = html({ detail: { ...live, events: [...live.events, more] } as never });
+    expect(out).toMatch(/Goes to all \d running attempts: .*other · attempt 1/);
+  });
+
+  it("offers guidance for a failed check only, not for every kind of block", () => {
+    const blocked = detailOf("r_a14");
+    const budget = {
+      ...blocked,
+      run: { ...blocked.run, blocked: { reason: "budget_exceeded" } },
+    } as RunDetailResponse;
+    expect(html({ detail: budget })).toContain("can&#x27;t unblock this");
+    expect(html({ detail: blocked })).not.toContain("can&#x27;t unblock this");
+  });
+
+  it("passes on a choice only while it is offered for the mode on screen", () => {
+    const all = [choice, { ...choice, mode: "direct-local" } as const];
+    expect(stillOffered(all, choice, "acme/web", "local-isolated")).toEqual(choice);
+    expect(stillOffered(all, choice, "acme/web", "direct-local")).toBeNull();
+    expect(stillOffered(all, choice, "acme/billing", "local-isolated")).toBeNull();
+    const gone = [{ ...choice, unavailable: "Signed out" }];
+    expect(stillOffered(gone, choice, "acme/web", "local-isolated")).toBeNull();
+  });
+
+  it("locks a review here as everywhere once its artifact was replaced", () => {
+    const waiting = detailOf("r_a02");
+    const bound = waiting.approvals?.at(-1);
+    const artifacts = bound?.bindsTo.map((b) => ({ ...b, supersededBy: HASH2 })) as never;
+    const replaced = { ...waiting, artifacts };
+    expect(isLocked(bound as never, replaced, false)).toBe(true);
+    expect(button(html({ detail: replaced }), "Review<")).toContain("disabled");
+    // The same bytes under another name are another artifact
+    const renamed = bound?.bindsTo.map((b) => ({ ...b, name: "x", supersededBy: HASH2 })) as never;
+    expect(isLocked(bound as never, { artifacts: renamed }, false)).toBe(false);
   });
 });
 
@@ -341,6 +536,28 @@ describe("plan edits", () => {
         });
       }),
     );
+  });
+
+  it("notices when a step that has started no longer stands where the run has it", () => {
+    const [a, b, c] = [step("a"), step("b"), step("c")];
+    const lockedA = started("a");
+    expect(clashes([b, a, c], [a, b, c])).toBe(false);
+    expect(clashes([b, lockedA, c], [lockedA, b, c])).toBe(true);
+    expect(clashes([lockedA, c, b], [lockedA, b, c])).toBe(false);
+    expect(clashes([b, c], [lockedA, b, c])).toBe(true);
+    expect(clashes([lockedA, c], [lockedA, b, c])).toBe(false);
+    expect(clashes([step("new"), lockedA], [lockedA])).toBe(true);
+    expect(clashes([lockedA, step("new")], [lockedA])).toBe(false);
+  });
+
+  it("ties a comment or a half-typed name to its version like any other edit", () => {
+    const fresh = beginPlan(HASH as never, steps);
+    expect(isDirtyPlan(fresh)).toBe(false);
+    expect(isDirtyPlan(null)).toBe(false);
+    expect(isDirtyPlan({ ...fresh, comments: [{ text: "why" }] })).toBe(true);
+    expect(isDirtyPlan({ ...fresh, rename: { id: "2", text: "" } })).toBe(true);
+    expect(isDirtyPlan({ ...fresh, remark: { id: "2", text: "" } })).toBe(true);
+    expect(isDirtyPlan({ ...fresh, steps: [...steps] })).toBe(true);
   });
 
   it("shows a step that started during the edit as it now is", () => {
@@ -401,6 +618,11 @@ describe("the context window", () => {
   it("hides parts that don't add up instead of scaling them", () => {
     for (const buckets of [{ system: 90, files: 30 }, { system: -1 }, { files: Number.NaN }])
       expect(contextView(meter({ buckets }))?.rows.map((r) => r.label)).toEqual(["Used"]);
+  });
+
+  it("shows no meter of an attempt that isn't the current one", () => {
+    const old = meter({ stage: { id: "triage", attempt: 1 } });
+    expect(html({ context: old })).not.toContain('role="meter"');
   });
 
   it("has no meter without a meaningful capacity", () => {
