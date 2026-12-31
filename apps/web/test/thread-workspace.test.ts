@@ -782,6 +782,21 @@ describe("plan edits", () => {
         dupSeen,
       ),
     ).toBe(true);
+    // Removing b1 from [Build(b1), Build(b2), Ship] must not land if b1 survived instead of b2
+    const removeFirstSent = [
+      { ...step("b2"), label: "Build" },
+      { ...step("s"), label: "Ship" },
+    ];
+    expect(
+      carries(
+        [
+          { ...started("b1"), label: "Build" },
+          { ...step("s"), label: "Ship" },
+        ],
+        removeFirstSent,
+        dupSeen,
+      ),
+    ).toBe(false);
     // Removing B and receiving a replacement where B started/locked must not silently land
     const seen = [step("a"), step("b"), step("c")];
     const withoutB = [step("a"), step("c")];

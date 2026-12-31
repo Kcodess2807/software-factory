@@ -1741,10 +1741,11 @@ export function carries(
   sent: readonly Step[],
   seen: readonly Step[] = sent,
 ): boolean {
-  const names = (steps: readonly Step[]) => JSON.stringify(steps.map((s) => s.label));
-  if (names(live) === names(sent)) return true;
   const sentIds = new Set(sent.map((s) => s.id));
   const seenIds = new Set(seen.map((s) => s.id));
+  if (live.some((l) => seenIds.has(l.id) && !sentIds.has(l.id))) return false;
+  const names = (steps: readonly Step[]) => JSON.stringify(steps.map((s) => s.label));
+  if (!live.some((l) => sentIds.has(l.id)) && names(live) === names(sent)) return true;
   const kept = live.filter((l) => sentIds.has(l.id));
   if (kept.length !== sent.length) return false;
   if (!kept.every((l, i) => l.id === sent[i]?.id && l.label === sent[i]?.label)) return false;
