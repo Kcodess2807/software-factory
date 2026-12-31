@@ -1,8 +1,11 @@
+import { execFileSync } from "node:child_process";
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -16,6 +19,7 @@ import {
   type PtyManager,
   type PtyManagerOptions,
 } from "../src/index.ts";
+import { resolveBubblewrapGitReadOnlyPaths } from "../src/os-sandbox.ts";
 import { fakeSpawner, git, initRepo, pause, tempDirs, until } from "./support.ts";
 
 const temps = tempDirs();
@@ -154,6 +158,41 @@ describe("subscription admission and caps", () => {
       );
     }
   });
+  it("refuses symlinked .git entries, escaping .gitmodules paths and FIFO .gitmodules for Linux binds", () => {
+    const base = temps.make();
+    const checkout = join(base, "repo");
+    const outside = join(base, "outside");
+    mkdirSync(checkout);
+    mkdirSync(outside);
+    initRepo(checkout);
+
+    // Symlinked nested .git pointing outside the checkout must fail closed.
+    const sub = join(checkout, "sub");
+    mkdirSync(sub);
+    symlinkSync("../..", join(sub, ".git"));
+    expect(() => resolveBubblewrapGitReadOnlyPaths(checkout)).toThrow("symlinked .git");
+    rmSync(join(sub, ".git"));
+
+    // Symlinked directory referenced by .gitmodules must fail closed.
+    symlinkSync("..", join(checkout, "up"));
+    writeFileSync(join(checkout, ".gitmodules"), '[submodule "x"]\n\tpath = up/outside\n');
+    expect(() => resolveBubblewrapGitReadOnlyPaths(checkout)).toThrow("outside checkout");
+    rmSync(join(checkout, "up"));
+
+    // Quoted regular uninitialized submodule directory is collected cleanly.
+    const quotedDir = join(checkout, "libs", "sub dir");
+    mkdirSync(quotedDir, { recursive: true });
+    writeFileSync(join(checkout, ".gitmodules"), '[submodule "q"]\n\tpath = "libs/sub dir"\n');
+    const collected = resolveBubblewrapGitReadOnlyPaths(checkout);
+    const realCheckout = realpathSync(checkout);
+    expect(collected).toContain(join(realCheckout, ".git"));
+    expect(collected).toContain(join(realCheckout, "libs", "sub dir"));
+
+    // A FIFO at .gitmodules must be refused immediately without blocking.
+    rmSync(join(checkout, ".gitmodules"));
+    execFileSync("/usr/bin/mkfifo", [join(checkout, ".gitmodules")]);
+    expect(() => resolveBubblewrapGitReadOnlyPaths(checkout)).toThrow("unsafe .gitmodules");
+  });
 });
 
 const mac = process.platform === "darwin";
@@ -246,18 +285,52 @@ if (supported)
       expect(readFileSync(subGit, "utf8")).toBe("gitdir: ../.git/modules/sub\n");
       expect(existsSync(join(repoRoot, "nested/.git"))).toBe(false);
 
-      // Even if a pre-existing nested repo has a clean filter, daemon getGitStatus ignores submodules.
+      // Control + regression: a committed submodule with a clean filter fires under
+      // --ignore-submodules=none, does not fire under daemon getGitStatus, and staged submodule
+      // pointer updates are still reported as staged changes.
       const marker = join(temps.make(), "host-marker");
-      const nestedRepo = join(repoRoot, "vendor-sub");
-      mkdirSync(nestedRepo);
-      initRepo(nestedRepo);
-      git(nestedRepo, "config", "filter.probe.clean", `touch "${marker}" && cat`);
-      writeFileSync(join(nestedRepo, ".gitattributes"), "* filter=probe\n");
-      writeFileSync(join(nestedRepo, "README.md"), "modified\n");
+      const upstreamSub = temps.make();
+      initRepo(upstreamSub);
+      writeFileSync(join(upstreamSub, "data.txt"), "aaaa\n");
+      git(upstreamSub, "add", "data.txt");
+      git(upstreamSub, "commit", "-q", "-m", "sub initial");
+      git(
+        repoRoot,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        upstreamSub,
+        "vendor-sub",
+      );
+      git(repoRoot, "commit", "-q", "-m", "add submodule");
+
+      const subCheckout = join(repoRoot, "vendor-sub");
+      git(subCheckout, "config", "filter.probe.clean", `touch "${marker}" && cat`);
+      writeFileSync(join(subCheckout, ".gitattributes"), "data.txt filter=probe\n");
+      writeFileSync(join(subCheckout, "data.txt"), "bbbb\n");
+
+      // Control proves the filter executes when submodule working trees are inspected.
+      git(repoRoot, "status", "--porcelain", "--ignore-submodules=none");
+      expect(existsSync(marker)).toBe(true);
+      rmSync(marker);
+
+      // Daemon getGitStatus ignores submodule working-tree dirtiness so the filter does not run.
       const worktrees = createWorktreeManager({ worktreeBaseDir: temps.make() });
       const status = await worktrees.getGitStatus(repoRoot);
       expect(status.ok).toBe(true);
       expect(existsSync(marker)).toBe(false);
+
+      // A staged submodule commit change still shows up in getGitStatus.
+      writeFileSync(join(upstreamSub, "data.txt"), "cccc\n");
+      git(upstreamSub, "add", "data.txt");
+      git(upstreamSub, "commit", "-q", "-m", "sub second");
+      git(subCheckout, "fetch", "-q", "origin");
+      git(subCheckout, "checkout", "-q", "--force", "origin/HEAD");
+      git(repoRoot, "add", "vendor-sub");
+      const stagedStatus = await worktrees.getGitStatus(repoRoot);
+      expect(stagedStatus.ok).toBe(true);
+      if (stagedStatus.ok) expect(stagedStatus.value.staged).toBeGreaterThan(0);
     });
     it("allows linked Git status and diff but no changes to metadata or pointers", async () => {
       const { run, output, repoRoot } = setup();

@@ -146,7 +146,7 @@ function git(
   );
 }
 
-/** Whether a worktree has uncommitted or untracked changes without entering submodules. */
+/** Whether a worktree has uncommitted or untracked changes without inspecting submodule worktrees. */
 async function isWorktreeDirtySafe(path: string): Promise<boolean> {
   const outcome = await git(path, [
     "--no-optional-locks",
@@ -154,7 +154,7 @@ async function isWorktreeDirtySafe(path: string): Promise<boolean> {
     "status",
     "--porcelain",
     "--untracked-files=normal",
-    "--ignore-submodules=all",
+    "--ignore-submodules=dirty",
   ]);
   if (!outcome.ok) throw new Error(problem("could not read the status", outcome).error);
   return outcome.stdout.trim() !== "";
@@ -476,7 +476,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions): Worktree
         "--porcelain=v2",
         "--branch",
         "--untracked-files=all",
-        "--ignore-submodules=all",
+        "--ignore-submodules=dirty",
       ]);
       if (!outcome.ok) return problem("could not read the status", outcome);
       return { ok: true, value: parseGitStatus(outcome.stdout) };

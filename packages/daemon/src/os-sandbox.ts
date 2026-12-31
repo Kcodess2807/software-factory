@@ -196,12 +196,40 @@ function seatbelt(policy: Access, tag: string) {
   return ["/bin/sh", "-c", launch, "sh", ...params, "-p", profile, "--", ...policy.command];
 }
 
-function nestedGitPaths(root: string): string[] {
-  const protectedPaths = new Set<string>();
-  const top = join(root, ".git");
-  if (existsSync(top)) protectedPaths.add(top);
+function parseGitmodulesPaths(gitmodulesPath: string): string[] {
+  const stat = lstatSync(gitmodulesPath, { throwIfNoEntry: false });
+  if (!stat) return [];
+  if (!stat.isFile() || stat.size > 65_536) {
+    throw new Error("unsafe .gitmodules file in checkout");
+  }
+  const text = readFileSync(gitmodulesPath, "utf8");
+  const paths: string[] = [];
+  for (const match of text.matchAll(/^\s*path\s*=\s*(.+?)\s*$/gm)) {
+    let raw = match[1]?.trim() ?? "";
+    if (!raw) continue;
+    if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+      raw = raw.slice(1, -1).replace(/\\(["\\])/g, "$1");
+    }
+    paths.push(raw);
+  }
+  return paths;
+}
 
-  const stack = [root];
+/**
+ * Collects existing `.git` paths and uninitialized submodule mount points inside `root`
+ * for Linux bubblewrap `--ro-bind`. Rejects symlinks or escaping paths before launch.
+ */
+export function resolveBubblewrapGitReadOnlyPaths(root: string): string[] {
+  const cwd = realpathSync(root);
+  const protectedPaths = new Set<string>();
+  const top = join(cwd, ".git");
+  const topStat = lstatSync(top, { throwIfNoEntry: false });
+  if (topStat) {
+    if (topStat.isSymbolicLink()) throw new Error("unsafe symlinked .git entry in checkout");
+    protectedPaths.add(top);
+  }
+
+  const stack = [cwd];
   while (stack.length > 0) {
     const dir = stack.pop();
     if (!dir) continue;
@@ -212,34 +240,34 @@ function nestedGitPaths(root: string): string[] {
       continue;
     }
     for (const entry of entries) {
-      const full = join(dir, String(entry.name));
-      if (/^\.git$/i.test(String(entry.name))) {
+      const name = String(entry.name);
+      const full = join(dir, name);
+      if (/^\.git$/i.test(name)) {
+        if (entry.isSymbolicLink()) throw new Error("unsafe symlinked .git entry in checkout");
+        if (realpathSync(full) !== full || !inside(full, cwd)) {
+          throw new Error("unsafe .git path outside checkout");
+        }
         protectedPaths.add(full);
         continue;
       }
-      if (entry.isDirectory() && !entry.isSymbolicLink() && String(entry.name) !== "node_modules") {
+      if (entry.isDirectory() && !entry.isSymbolicLink() && name !== "node_modules") {
         stack.push(full);
       }
     }
   }
 
-  // Also protect uninitialized submodule mount points listed in .gitmodules.
-  const gitmodules = join(root, ".gitmodules");
-  if (existsSync(gitmodules)) {
-    try {
-      const text = readFileSync(gitmodules, "utf8");
-      for (const match of text.matchAll(/^\s*path\s*=\s*(.+?)\s*$/gm)) {
-        const raw = match[1]?.trim();
-        if (!raw) continue;
-        const candidate = resolve(root, raw);
-        if (!inside(candidate, root) || !existsSync(candidate)) continue;
-        const stat = lstatSync(candidate);
-        if (stat.isDirectory() && !existsSync(join(candidate, ".git"))) {
-          protectedPaths.add(candidate);
-        }
-      }
-    } catch {
-      /* Ignore unreadable .gitmodules. */
+  for (const raw of parseGitmodulesPaths(join(cwd, ".gitmodules"))) {
+    const candidate = resolve(cwd, raw);
+    if (!inside(candidate, cwd)) throw new Error("unsafe .gitmodules path outside checkout");
+    const stat = lstatSync(candidate, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (stat.isSymbolicLink()) throw new Error("unsafe symlinked submodule path in checkout");
+    const real = realpathSync(candidate);
+    if (real !== candidate || !inside(real, cwd)) {
+      throw new Error("unsafe .gitmodules path resolves outside checkout");
+    }
+    if (stat.isDirectory() && !existsSync(join(real, ".git"))) {
+      protectedPaths.add(real);
     }
   }
   return [...protectedPaths];
@@ -268,7 +296,7 @@ function bubblewrap(policy: Access) {
   }
   args.push("--proc", "/proc", "--dev", "/dev");
   for (const path of policy.write) args.push("--bind", path, path);
-  for (const dot of nestedGitPaths(policy.cwd)) {
+  for (const dot of resolveBubblewrapGitReadOnlyPaths(policy.cwd)) {
     args.push("--ro-bind", dot, dot);
   }
   if (policy.auth) args.push("--ro-bind", policy.auth.source, policy.auth.target);
