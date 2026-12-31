@@ -10,11 +10,14 @@ import {
   type DaemonPtySessionView,
   type DaemonSessionMode,
   type DaemonSessionStatus,
+  isDaemonTrustTier,
   isId,
+  isPlainClosedRecord,
   type PtyClientFrame,
   type PtyServerFrame,
   parsePtyClientFrame,
 } from "@agentrail/contracts";
+import { checkSandboxRoot, spawnOsSandboxBackend } from "./os-sandbox.ts";
 import { ensurePrivateDir, readPrivateJson, writePrivateFile } from "./private-files.ts";
 import { type PtyProcess, type PtySpawner, spawnSubprocessBackend } from "./pty-backend.ts";
 import { createRingBuffer, DEFAULT_MAX_BYTES, type RingBuffer } from "./ring-buffer.ts";
@@ -33,6 +36,8 @@ export type PtyCreateInput = {
   repoRoot: string;
   worktreePath: string;
   mode: DaemonSessionMode;
+  /** Required for local subscriptions. Set by the trusted transport, never by a wire field. */
+  origin?: string;
   title?: string;
   branch?: string;
   harness?: string;
@@ -46,10 +51,10 @@ export type PtyCreateInput = {
 
 export type PtyManagerOptions = {
   stateDir: string;
-  /**
-   * What starts each kind of session. Only `local_byos` has a default, since the built-in
-   * spawner runs on this host: it must never start something labelled as sandboxed.
-   */
+  /** Hard limits per manager. A turn is a terminal submission, including queued input. */
+  subscriptionLimits?: { maxDurationMs?: number; maxTurns?: number; maxConcurrent?: number };
+  /** Opt in only on a surface that displays the authoritative trust tier. */
+  enableLocalOsSandbox?: boolean;
   spawners?: Partial<Record<DaemonSessionMode, PtySpawner>>;
   maxLines?: number;
   maxBytes?: number;
@@ -92,7 +97,7 @@ export interface PtyManager {
     listener: PtyListener,
     options?: { sinceSeq?: number },
   ): DaemonResult<() => void>;
-  connect(listener: PtyListener): PtyConnection;
+  connect(listener: PtyListener, origin?: "owner"): PtyConnection;
   /** Called when a session goes idle, asks for input or exits: a good time to index it. */
   onSettled(listener: (session: DaemonPtySessionView) => void): () => void;
   /** Ends the process and keeps the session's history. Resolves once it has exited. */
@@ -116,6 +121,10 @@ type Session = {
   /** The program asks something only a person should answer, so queued prompts wait. */
   question: boolean;
   bracketedPaste: boolean;
+  deadline?: ReturnType<typeof setTimeout>;
+  turns: number;
+  enterPrefix?: string;
+  capped?: boolean;
   settleTimer?: ReturnType<typeof setTimeout>;
   idleTimer?: ReturnType<typeof setTimeout>;
   logPending: string;
@@ -159,6 +168,7 @@ function restoreView(value: unknown): DaemonPtySessionView | undefined {
     const text = raw[key];
     if (typeof text === "string") view[key] = text;
   }
+  if (isDaemonTrustTier(raw.trustTier)) view.trustTier = raw.trustTier;
   if (typeof raw.exitCode === "number") view.exitCode = raw.exitCode;
   return view;
 }
@@ -175,6 +185,17 @@ function promptText(text: string): string {
 }
 
 export function createPtyManager(options: PtyManagerOptions): PtyManager {
+  const limits = {
+    maxDurationMs: options.subscriptionLimits?.maxDurationMs ?? 30 * 60_000,
+    maxTurns: options.subscriptionLimits?.maxTurns ?? 50,
+    maxConcurrent: options.subscriptionLimits?.maxConcurrent ?? 2,
+  };
+  for (const value of Object.values(limits)) {
+    if (!Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) {
+      throw new Error("invalid subscription limit");
+    }
+  }
+  let activeSubscriptions = 0;
   const idleAfterMs = options.idleAfterMs ?? 5_000;
   const settleMs = options.settleMs ?? 250;
   const killGraceMs = options.killGraceMs ?? 2_000;
@@ -183,6 +204,7 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
   const now = options.now ?? Date.now;
   const spawners: Partial<Record<DaemonSessionMode, PtySpawner>> = {
     local_byos: spawnSubprocessBackend(),
+    ...(options.enableLocalOsSandbox ? { sandbox: spawnOsSandboxBackend() } : {}),
     ...options.spawners,
   };
   const newRing = () =>
@@ -209,6 +231,7 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
     return {
       view,
       seq: 0,
+      turns: 0,
       listeners: new Set(),
       recent: [],
       recentChars: 0,
@@ -341,6 +364,36 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
     flushPrompt(session);
   }
 
+  function stopAtLimit(session: Session) {
+    session.capped = true;
+    session.queue = [];
+    session.view.queuedPrompts = 0;
+    clearTimers(session);
+    session.process?.kill("SIGKILL");
+  }
+
+  // Reserve before enqueueing. A paste can send several commands in a single frame.
+  function reserve(session: Session, text: string, extra = 0) {
+    if (session.view.trustTier !== "local_isolated_subscription") return true;
+    session.turns += extra;
+    for (const char of text) {
+      if (char === "\r" || char === "\n" || char === "\u0004") session.turns++;
+    }
+    // Kitty CSI-u and xterm modifyOtherKeys can encode Enter without CR or LF.
+    // Retain only the incomplete control sequence, never the typed prompt.
+    if (!extra) {
+      const bytes = (session.enterPrefix ?? "") + text;
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: CSI starts with Escape.
+      const enter = /\x1b\[(?:(?:13|57414)(?:[;:][0-9:;]*)?u|27;\d+;13~)/g;
+      session.turns += bytes.match(enter)?.length ?? 0;
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: an incomplete CSI starts with Escape.
+      session.enterPrefix = /\x1b(?:\[[0-9:;]{0,60})?$/.exec(bytes)?.[0] ?? "";
+    }
+    if (session.turns <= limits.maxTurns) return true;
+    stopAtLimit(session);
+    return false;
+  }
+
   function submit(session: Session, text: string) {
     const body = session.bracketedPaste
       ? `\u001b[200~${text}\u001b[201~`
@@ -358,7 +411,7 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
   }
 
   function onData(session: Session, data: string) {
-    if (!session.process) return;
+    if (!session.process || session.capped) return;
     session.seq++;
     session.ring?.append(data);
     session.recent.push({ seq: session.seq, data });
@@ -378,6 +431,9 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
   }
 
   function onExit(session: Session, exitCode: number) {
+    if (!session.process) return;
+    clearTimeout(session.deadline);
+    if (session.view.trustTier === "local_isolated_subscription") activeSubscriptions--;
     clearTimers(session);
     session.queue = [];
     session.view.queuedPrompts = 0;
@@ -403,6 +459,7 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
     const session = sessions.get(id);
     if (!session) return fail("no such session");
     if (!session.process) return fail("the session has ended");
+    if (session.capped) return fail("subscription limit reached");
     return { ok: true, value: { session, process: session.process } };
   };
 
@@ -423,15 +480,41 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
       if (closed) return fail("the daemon is shutting down");
       const spawner = spawners[input.mode];
       if (!spawner) return fail(`this daemon can't start ${input.mode} sessions`);
+      if (
+        input.mode === "local_byos" &&
+        spawner.trustTier &&
+        spawner.trustTier !== "direct_local"
+      ) {
+        return fail("incorrect backend for Direct Local");
+      }
+      const tier = input.mode === "local_byos" ? "direct_local" : spawner.trustTier;
+      const subscription = tier === "local_isolated_subscription";
+      if (subscription) {
+        if (
+          input.mode !== "sandbox" ||
+          !isPlainClosedRecord(
+            input,
+            ["mode", "command", "repoRoot", "worktreePath"],
+            ["title", "branch", "harness", "cols", "rows", "origin"],
+          ) ||
+          !Object.hasOwn(input, "origin") ||
+          input.origin !== "owner"
+        )
+          return fail("local subscription sessions require owner input");
+        if (!options.enableLocalOsSandbox) return fail("local OS sandbox is disabled");
+        if (activeSubscriptions >= limits.maxConcurrent)
+          return fail("subscription concurrency limit reached");
+      }
       const [program] = input.command;
       if (!program) return fail("the command is empty");
       const cols = input.cols ?? 80;
       const rows = input.rows ?? 24;
+      const hostEnv = input.mode === "local_byos" || (input.mode === "ssh" && tier === undefined);
       const env: Record<string, string> = {};
       for (const [key, value] of Object.entries({
-        ...(options.env ?? process.env),
+        ...(hostEnv ? (options.env ?? process.env) : {}),
         TERM: "xterm-256color",
-        ...input.env,
+        ...(hostEnv ? input.env : {}),
       })) {
         if (value !== undefined) env[key] = value;
       }
@@ -439,7 +522,11 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
       try {
         proc = spawner.spawn({
           command: input.command,
-          cwd: input.worktreePath,
+          cwd:
+            tier === "governed" || tier === "cloud_microvm"
+              ? checkSandboxRoot(input.worktreePath)
+              : input.worktreePath,
+          ...(subscription ? { repoRoot: input.repoRoot } : {}),
           env,
           cols,
           rows,
@@ -454,6 +541,7 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
         repoRoot: input.repoRoot,
         worktreePath: input.worktreePath,
         mode: input.mode,
+        ...(tier ? { trustTier: tier } : {}),
         status: "starting",
         unreadCount: 0,
         cols,
@@ -469,6 +557,10 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
       const session = newSession(view);
       session.ring = newRing();
       session.process = proc;
+      if (subscription) {
+        activeSubscriptions++;
+        session.deadline = setTimeout(() => stopAtLimit(session), limits.maxDurationMs);
+      }
       sessions.set(view.id, session);
       touch(session);
       proc.onData((data) => onData(session, data));
@@ -492,6 +584,7 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
     write(id, data) {
       const found = live(id);
       if (!found.ok) return found;
+      if (!reserve(found.value.session, data)) return fail("subscription turn limit reached");
       found.value.process.write(data);
       setStatus(found.value.session, "running");
       touch(found.value.session);
@@ -518,11 +611,12 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
       if (!text) return fail("the prompt is empty");
       const { status } = session.view;
       const ready = status === "idle" || (status === "waiting_input" && !session.question);
+      if (session.queue.length >= MAX_QUEUED_PROMPTS) return fail("the prompt queue is full");
+      if (!reserve(session, text, 1)) return fail("subscription turn limit reached");
       if (ready && session.queue.length === 0) {
         submit(session, text);
         return { ok: true, value: { sent: true } };
       }
-      if (session.queue.length >= MAX_QUEUED_PROMPTS) return fail("the prompt queue is full");
       session.queue.push(text);
       session.view.queuedPrompts = session.queue.length;
       return { ok: true, value: { sent: false } };
@@ -565,13 +659,21 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
       return { ok: true, value: () => void listeners.delete(listener) };
     },
 
-    connect(listener) {
+    connect(listener, origin) {
       const attached = new Map<string, () => void>();
       const detach = (id: string) => {
         attached.get(id)?.();
         attached.delete(id);
       };
       const apply = (frame: PtyClientFrame): DaemonResult<unknown> => {
+        // Remote pairing uses the same protocol. Only a trusted local transport can opt in.
+        if (
+          origin !== "owner" &&
+          (frame.kind === "input" || frame.kind === "queue_prompt" || frame.kind === "interrupt") &&
+          sessions.get(frame.sessionId)?.view.trustTier === "local_isolated_subscription"
+        ) {
+          return fail("local subscription sessions require owner input");
+        }
         switch (frame.kind) {
           case "ping":
             listener({ kind: "pong" });

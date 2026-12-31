@@ -28,7 +28,6 @@ import {
   type WorktreeResourceView,
 } from "@agentrail/contracts";
 import {
-  isWorktreeDirty,
   materializeSharedCaches,
   parseWorktreePorcelain,
   type SharedCacheEntryResult,
@@ -136,12 +135,29 @@ function git(
 ): Promise<CommandOutcome> {
   // A repository can point core.hooksPath at files in its own tree.
   const hooks = options.allowHooks ? [] : ["-c", "core.hooksPath=/dev/null"];
-  return runCommand(["git", "-c", "core.fsmonitor=false", ...hooks, ...args], {
-    cwd,
-    env: gitEnv(),
-    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
-    ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
-  });
+  return runCommand(
+    ["git", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false", ...hooks, ...args],
+    {
+      cwd,
+      env: gitEnv(),
+      timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+      ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
+    },
+  );
+}
+
+/** Whether a worktree has uncommitted or untracked changes without inspecting submodule worktrees. */
+async function isWorktreeDirtySafe(path: string): Promise<boolean> {
+  const outcome = await git(path, [
+    "--no-optional-locks",
+    "--git-dir=.git",
+    "status",
+    "--porcelain",
+    "--untracked-files=normal",
+    "--ignore-submodules=dirty",
+  ]);
+  if (!outcome.ok) throw new Error(problem("could not read the status", outcome).error);
+  return outcome.stdout.trim() !== "";
 }
 
 function problem(what: string, outcome: CommandOutcome): { ok: false; error: string } {
@@ -310,7 +326,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions): Worktree
       const worktrees = await Promise.all(
         scan.worktrees.map(async (worktree): Promise<WorktreeView> => {
           try {
-            return { ...worktree, dirty: await isWorktreeDirty(worktree.path) };
+            return { ...worktree, dirty: await isWorktreeDirtySafe(worktree.path) };
           } catch {
             return worktree;
           }
@@ -460,6 +476,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions): Worktree
         "--porcelain=v2",
         "--branch",
         "--untracked-files=all",
+        "--ignore-submodules=dirty",
       ]);
       if (!outcome.ok) return problem("could not read the status", outcome);
       return { ok: true, value: parseGitStatus(outcome.stdout) };
@@ -506,7 +523,8 @@ export function createWorktreeManager(options: WorktreeManagerOptions): Worktree
 
       if (!force) {
         try {
-          if (await isWorktreeDirty(target.path)) return fail("worktree has uncommitted changes");
+          if (await isWorktreeDirtySafe(target.path))
+            return fail("worktree has uncommitted changes");
         } catch (error) {
           return fail(`could not check for uncommitted changes: ${(error as Error).message}`);
         }
