@@ -2,6 +2,11 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (local OS sandbox)
+
+`IsolationTier` also accepts `os_sandbox` for local processes isolated by the operating system.
+All four existing values remain valid. Upgrade readers before emitting the new value.
+
 ## Unreleased (Jira webhook intake)
 
 Additive, so every document that validated before still does. `factory.schema.json`'s

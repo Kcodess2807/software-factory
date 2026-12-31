@@ -8,6 +8,7 @@ import {
   createSessionsController,
   type DesktopBackend,
   filterSessions,
+  fromDesktopSession,
   segmentCounts,
 } from "../src/sessions/controller.ts";
 import { createSessionDetail } from "../src/sessions/detail.ts";
@@ -222,6 +223,22 @@ async function fleet(runs: RunSummary[] = [run("r_one", "running")]) {
 }
 
 describe("unified session list", () => {
+  it("keeps desktop connection mode separate from the reported execution tier", () => {
+    const host = { hostId: "h_desk", hostName: "Desk", connected: true };
+    const legacy = fromDesktopSession(terminalView("s_old"), host);
+    expect(legacy.mode).toBe("direct_local");
+    expect(legacy).not.toHaveProperty("trustTier");
+    for (const [mode, trustTier, display] of [
+      ["sandbox", "governed", "sandbox"],
+      ["sandbox", "local_isolated_subscription", "sandbox"],
+      ["local_byos", "direct_local", "direct_local"],
+      ["ssh", "cloud_microvm", "ssh"],
+    ] as const) {
+      const view = terminalView("s_1", { mode, trustTier });
+      expect(fromDesktopSession(view, host)).toMatchObject({ mode: display, trustTier });
+    }
+  });
+
   it("merges hosted runs and desktop terminals into segments per host", async () => {
     const { desk, feed } = await fleet([
       run("r_one", "running"),

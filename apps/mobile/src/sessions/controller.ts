@@ -3,7 +3,12 @@
  *
  * Pure TypeScript: no React Native imports.
  */
-import type { DaemonPtySessionView, RunSummary } from "@agentrail/contracts";
+import type {
+  DaemonPtySessionView,
+  DaemonSessionMode,
+  DaemonTrustTier,
+  RunSummary,
+} from "@agentrail/contracts";
 import type { SemanticStatusKey } from "@agentrail/design-tokens";
 import type { PairedHostMessage, PairedRunnerView } from "@agentrail/relay/e2e-pairing";
 import type { FactoryClient } from "@agentrail/sdk";
@@ -34,6 +39,7 @@ export type LiveSession = {
   branch?: string;
   workflow?: string;
   mode: LiveSessionMode;
+  trustTier?: DaemonTrustTier;
   status: LiveSessionStatus;
   statusLabel: string;
   statusKey: SemanticStatusKey;
@@ -100,6 +106,12 @@ export function fromRunSummary(run: RunSummary, unread = false): LiveSession {
   };
 }
 
+const desktopModes: Record<DaemonSessionMode, LiveSessionMode> = {
+  local_byos: "direct_local",
+  sandbox: "sandbox",
+  ssh: "ssh",
+};
+
 export function fromDesktopSession(
   view: DaemonPtySessionView,
   host: { hostId: string; hostName: string; connected: boolean },
@@ -124,7 +136,8 @@ export function fromDesktopSession(
     title: view.title,
     ...(view.harness ? { harness: view.harness } : {}),
     ...(view.branch ? { branch: view.branch } : {}),
-    mode: view.mode === "local_byos" ? "direct_local" : view.mode,
+    mode: desktopModes[view.mode],
+    ...(view.trustTier === undefined ? {} : { trustTier: view.trustTier }),
     ...current,
     unread: view.unreadCount > 0,
     updatedAt: view.lastActivityAt,

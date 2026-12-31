@@ -52,7 +52,7 @@ export type RiskTier = "low" | "medium" | "high";
 export type Permissions = "read_only" | "workspace_write";
 
 /** How a sandbox is isolated. 'direct' means no isolation and is only for trusted solo runs. */
-export type IsolationTier = "microvm" | "container" | "vm" | "direct";
+export type IsolationTier = "microvm" | "container" | "vm" | "direct" | "os_sandbox";
 
 /**
  * A model as '<vendor>/<model>'. The model part may carry further '/'-separated segments, as

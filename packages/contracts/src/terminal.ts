@@ -1,8 +1,22 @@
 import { isRepositoryRelativePath } from "./api.ts";
+import type { GitSha } from "./generated/index.ts";
 import { isBoundedText, isClosedArray, isId, isPlainClosedRecord, isRunId } from "./mobile.ts";
 
 export type DaemonSessionStatus = "starting" | "running" | "waiting_input" | "idle" | "exited";
+/** A sandbox may use local OS isolation, a container or a microVM. */
 export type DaemonSessionMode = "sandbox" | "local_byos" | "ssh";
+
+const trustTiers = [
+  "governed",
+  "local_isolated_subscription",
+  "direct_local",
+  "cloud_microvm",
+] as const;
+export type DaemonTrustTier = (typeof trustTiers)[number];
+
+export function isDaemonTrustTier(value: unknown): value is DaemonTrustTier {
+  return trustTiers.some((tier) => tier === value);
+}
 
 export type DaemonPtySessionView = {
   id: string;
@@ -12,6 +26,8 @@ export type DaemonPtySessionView = {
   branch?: string;
   harness?: string;
   mode: DaemonSessionMode;
+  /** Reported by the host. Older sessions omit it, so never infer it from mode. */
+  trustTier?: DaemonTrustTier;
   status: DaemonSessionStatus;
   unreadCount: number;
   cols: number;
@@ -93,6 +109,55 @@ export function parsePtyClientFrame(value: unknown): PtyClientFrame | undefined 
       return;
     }
   }
+}
+
+/** A checkout the owner has added to the daemon. */
+export type DaemonRepoView = { root: string; directLocal: boolean };
+
+/** A unified diff for one checkout, against HEAD (index) or the index (working tree). */
+export type WorktreeDiffView = {
+  path: string;
+  headSha: GitSha | null;
+  staged: boolean;
+  unifiedDiff: string;
+  truncated: boolean;
+};
+
+/** Shared by stage and unstage. Files are relative to the selected worktree. */
+export type WorktreeStageRequest = { path: string; files: string[] };
+export type WorktreeCommitRequest = {
+  path: string;
+  message: string;
+  all?: boolean;
+  signoff?: boolean;
+};
+export type WorktreePushRequest = { path: string; remote?: string; setUpstream?: boolean };
+export type WorktreeDraftPrRequest = {
+  path: string;
+  title: string;
+  body?: string;
+  baseRef?: string;
+};
+export type WorktreeGateRunRequest = { path: string; gates?: string[] };
+
+/** Hook consent is always a host decision. */
+export function parseWorktreeCommitRequest(value: unknown): WorktreeCommitRequest | undefined {
+  if (!isPlainClosedRecord(value, ["path", "message"], ["all", "signoff"])) return;
+  const { path, message } = value;
+  if (
+    !isBoundedText(path, 4096) ||
+    path.includes("\0") ||
+    !isBoundedText(message, 65_536) ||
+    message.includes("\0")
+  )
+    return;
+  const request: WorktreeCommitRequest = { path, message };
+  for (const key of ["all", "signoff"] as const) {
+    if (!Object.hasOwn(value, key)) continue;
+    if (typeof value[key] !== "boolean") return;
+    request[key] = value[key];
+  }
+  return request;
 }
 
 export type WorktreeCreateRequest = {

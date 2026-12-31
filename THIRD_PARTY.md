@@ -4,7 +4,7 @@ Code copied or adapted from other projects. Entries identify upstream revisions 
 
 | What | Source | Commit | License | Where it lives here |
 | ---- | ------ | ------ | ------- | ------------------- |
-| affectUI free items (37 components) | https://www.affectui.com/r/{name}.json | hashes in `apps/web/affectui.lock.json` | MIT | `apps/web/src/components/ui/` |
+| affectUI free items (22 components) | https://www.affectui.com/r/{name}.json | hashes in `apps/web/affectui.lock.json` | MIT | `apps/web/src/components/ui/` |
 | Bun 1.4.5 runtime notices | https://github.com/oven-sh/bun/blob/bun-v1.4.5/LICENSE.md | `a7733435cf40429e3b35c36072769df2052b80f1` | MIT and linked library licenses including JavaScriptCore | `scripts/release/licenses/bun-1.4.5.txt` |
 | saxes 6.0.0 license omitted from the npm tarball | https://github.com/lddubeau/saxes/blob/v6.0.0/LICENSE | `211fa0ebec9b628affc09219199639887174bfc3` | ISC | `scripts/release/licenses/saxes-6.0.0.txt` |
 | Go 1.24.1 | https://github.com/golang/go | `339c903a75c3fe936fb4ed6c355d15e6081d6af3` | BSD-3-Clause, IANA zone data public domain | Runtime, standard library and zone data linked into `packages/cel/src/cel.wasm.gz`. Notices in `packages/cel/licenses/`. |
