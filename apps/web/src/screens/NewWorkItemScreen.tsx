@@ -282,10 +282,10 @@ function NewWorkItemForm({
                   style={{
                     textAlign: "left",
                     padding: "0.65rem 0.75rem",
-                    borderRadius: "var(--radius)",
-                    border: selected ? "1px solid var(--primary)" : "1px solid var(--border)",
-                    background: "var(--card)",
-                    color: "var(--foreground)",
+                    borderRadius: "var(--sf-radius)",
+                    border: selected ? "1px solid var(--sf-primary)" : "1px solid var(--sf-border)",
+                    background: "var(--sf-surface)",
+                    color: "var(--sf-ink)",
                     cursor: "pointer",
                   }}
                 >

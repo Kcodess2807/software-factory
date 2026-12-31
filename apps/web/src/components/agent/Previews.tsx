@@ -151,9 +151,9 @@ export function Previews({
           style={{
             marginTop: "0.75rem",
             padding: "0.85rem",
-            borderRadius: "var(--radius)",
-            border: "1px solid var(--border)",
-            background: "var(--card)",
+            borderRadius: "var(--sf-radius)",
+            border: "1px solid var(--sf-border)",
+            background: "var(--sf-surface)",
           }}
           className="sf-stack"
         >
@@ -195,12 +195,12 @@ export function Previews({
                 width: "100%",
                 marginTop: "0.3rem",
                 padding: "0.5rem",
-                fontFamily: "var(--font-mono)",
+                fontFamily: "var(--sf-mono)",
                 fontSize: "0.8rem",
-                borderRadius: "var(--radius)",
-                border: "1px solid var(--border)",
-                background: "var(--background)",
-                color: "var(--foreground)",
+                borderRadius: "var(--sf-radius)",
+                border: "1px solid var(--sf-border)",
+                background: "var(--sf-tray)",
+                color: "var(--sf-ink)",
               }}
             />
             {parsedCapture && !parsedCapture.ok && (
@@ -248,12 +248,12 @@ export function Previews({
                 width: "100%",
                 marginTop: "0.3rem",
                 padding: "0.5rem",
-                fontFamily: "var(--font-sans)",
+                fontFamily: "var(--sf-font)",
                 fontSize: "0.875rem",
-                borderRadius: "var(--radius)",
-                border: "1px solid var(--border)",
-                background: "var(--background)",
-                color: "var(--foreground)",
+                borderRadius: "var(--sf-radius)",
+                border: "1px solid var(--sf-border)",
+                background: "var(--sf-tray)",
+                color: "var(--sf-ink)",
               }}
             />
           </div>

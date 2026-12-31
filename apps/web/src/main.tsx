@@ -17,6 +17,7 @@ import "@fontsource/chakra-petch/500.css";
 import "@fontsource/chakra-petch/600.css";
 import "./styles/tokens.css";
 import "./styles/app.css";
+import "./styles/factory.css";
 
 // Set the theme before the first paint so nothing flashes
 applyTheme(initialTheme());
