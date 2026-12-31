@@ -764,30 +764,37 @@ export const mentionAt = (text: string, caret: number): string | undefined =>
 /** What may stand right after a name: the end, a space, or punctuation that ends there. */
 const ENDS = /^[.,;:!?)\]}"'’”]*(?:\s|$)/u;
 const OPENS = /^[("'“‘[{<]+/u;
-const LINK = /^[a-z][a-z\d+.-]*:\/\//i;
 const MAILBOX = /^[\p{L}\p{N}_.+-]*[\p{L}\p{N}_]$/u;
 const DOMAIN = /^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+[.,;:!?)\]}"'’”>]*$/u;
 
 /**
  * Every @ in a text that may address somebody, with the longest known name that stands there in
- * full, or null. Only a whole mail address, a link, code in backticks and an @ on its own are
- * known to address nobody. Whatever else stands before an @, it counts.
+ * full, or null. Only a whole mail address, code in backticks and an @ on its own are known to
+ * address nobody. Whatever else stands before an @, a link included, it counts.
  */
 export function mentionsIn(text: string, names: readonly string[]): (string | null)[] {
   const plain = text.replace(/`[^`]*`/g, (code) => " ".repeat(code.length));
   const found: (string | null)[] = [];
-  for (let at = plain.indexOf("@"); at >= 0; at = plain.indexOf("@", at + 1)) {
-    const rest = plain.slice(at + 1);
-    if (/^(?:\s|$)/.test(rest)) continue;
-    const before = (plain.slice(0, at).match(/\S*$/)?.[0] ?? "").replace(OPENS, "");
-    if (LINK.test(before)) continue;
-    let name: string | null = null;
-    for (const n of names)
-      if (n.length > (name?.length ?? 0) && rest.startsWith(n) && ENDS.test(rest.slice(n.length)))
-        name = n;
-    const mail = MAILBOX.test(before) && DOMAIN.test(rest.match(/^\S*/)?.[0] ?? "");
-    if (mail && !names.some((n) => n !== "" && rest.startsWith(n))) continue;
-    found.push(name);
+  for (const word of plain.matchAll(/\S+/g)) {
+    const [token] = word;
+    const first = token.indexOf("@");
+    for (let at = first; at >= 0; at = token.indexOf("@", at + 1)) {
+      if (at === token.length - 1) continue;
+      const rest = plain.slice(word.index + at + 1);
+      let name: string | null = null;
+      let near = false;
+      for (const n of names) {
+        if (n === "" || !rest.startsWith(n)) continue;
+        near = true;
+        if (n.length > (name?.length ?? 0) && ENDS.test(rest.slice(n.length))) name = n;
+      }
+      const mail =
+        at === first &&
+        !near &&
+        MAILBOX.test(token.slice(0, at).replace(OPENS, "")) &&
+        DOMAIN.test(token.slice(at + 1));
+      if (!mail) found.push(name);
+    }
   }
   return found;
 }
@@ -816,6 +823,10 @@ export function addressee(
   if (problem) return { why: problem };
   const names = lanes.map((l) => l.label);
   const mentions = mentionsIn(text, picked ? [...names, picked.label] : names);
+  // Whatever an edit did to the name, a message meant for one agent never becomes one for all.
+  // Only the person can take the choice back.
+  if (picked && mentions.length === 0)
+    return { why: `You chose ${picked.label}, and the message no longer names them.` };
   if (mentions.length > 0) {
     if (!canMention)
       return {
@@ -989,6 +1000,7 @@ function Messenger({
         onChange={(e) => {
           const next = e.target.value;
           address.typed(next);
+          if (next === "") setPicked(() => null);
           setText(() => next);
           setCaret(e.target.selectionStart);
           setClosed(false);
@@ -1028,6 +1040,18 @@ function Messenger({
         {changed && held === null && (
           <Button size="sm" variant="secondary" onClick={address.confirm}>
             Send it to {name}
+          </Button>
+        )}
+        {picked && text !== "" && "why" in to && held === null && !mention.waiting && (
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              setPicked(() => null);
+              address.confirm();
+            }}
+          >
+            Not for {picked.label}
           </Button>
         )}
         {mention.phase === "sent" && (

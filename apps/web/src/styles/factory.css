@@ -701,6 +701,13 @@ button.sf-tw__grip {
   gap: 8px;
   padding: 4px 0 8px;
 }
+.sf-tw__rename {
+  display: flex;
+  align-items: center;
+}
+.sf-tw__rename > :first-child {
+  flex: 1;
+}
 .sf-tw__remark > :first-child {
   width: 100%;
 }

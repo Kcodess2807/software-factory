@@ -341,6 +341,19 @@ describe("whose drafts they are", () => {
 
   it("shows nothing of the factory's work until it is known who is looking", () => {
     expect(html()).toContain("CSV export drops the last row");
+    const place = {
+      repo: "secret/place",
+      worktree: worktree({
+        branch: "secret-branch",
+        path: "/secret-path",
+        activeRunId: "r_secret",
+      }),
+      runId: "r_secret",
+    };
+    const secret = { scope: place, scopes: [place] };
+    expect(html(secret)).toContain("secret/place");
+    expect(html(secret)).toContain("secret-branch");
+    expect(html({ ...secret, viewer: null })).not.toContain("secret");
     const nobody = html({ viewer: null });
     expect(nobody).toContain("You aren&#x27;t signed in");
     expect(nobody).not.toContain("the routed screen");

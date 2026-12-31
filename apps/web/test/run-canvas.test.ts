@@ -395,9 +395,41 @@ describe("messages", () => {
       expect(send(`${before}@Ann wait`)).not.toEqual({ to: "current" });
     // What looks like an address of a known name is not taken for a mail address
     expect(send("x@Ann.example.com wait", null)).toHaveProperty("why");
-    expect(send("(me@example.com), https://example.com/@user", null)).toEqual({ to: "current" });
+    expect(send("(me@example.com), <you@mail.example.com>.", null)).toEqual({ to: "current" });
+    // Where a link ends is anyone's guess, so an @ in or behind one counts
+    for (const link of ["https://example.com/@user", "https://example.com/1,@Unknown go"])
+      expect(send(link, null)).toHaveProperty("why");
     // An address and a package in backticks are not mentions
     expect(send("mail me@example.com about `@types/node`", null)).toEqual({ to: "current" });
+  });
+
+  it("never turns a message for the chosen agent into one for everyone, whatever is edited", () => {
+    const ann = lane("Ann");
+    const send = (text: string) => addressee(text, ann, [ann], holds(ann), RUN, true);
+    const edits = ["wait", "`@Ann` wait", "@ Ann wait", "Ann wait", "me@example.com wait"];
+    const links = [",", ")", "—", "", "/", "#", "?q="].map(
+      (c) => `https://example.com/1${c}@Ann go`,
+    );
+    for (const text of [...edits, ...links]) expect(send(text)).not.toEqual({ to: "current" });
+    fc.assert(
+      fc.property(fc.string({ maxLength: 60 }), fc.string({ maxLength: 20 }), (a, b) => {
+        for (const text of [`${a}@Ann${b}`, a]) expect(send(text)).not.toEqual({ to: "current" });
+      }),
+    );
+  });
+
+  it("reads the longest message it allows without a pause", () => {
+    const worst = [
+      `${"a".repeat(1500)} ${"@x ".repeat(830)}`,
+      `${"a".repeat(2000)}${"@x".repeat(1000)}`,
+      "@".repeat(4000),
+      `x@${"a.".repeat(1990)}`,
+      "`".repeat(4000),
+    ];
+    const start = performance.now();
+    for (const text of worst) mentionsIn(text, ["x", "Ann"]);
+    // It took seconds before. The bound is loose on purpose: this runs on busy machines.
+    expect(performance.now() - start).toBeLessThan(1000);
   });
 
   it("takes any label as it is written, whatever characters it has", () => {

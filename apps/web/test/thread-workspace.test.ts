@@ -620,8 +620,8 @@ describe("plan edits", () => {
     expect(isDirtyPlan(fresh)).toBe(false);
     expect(isDirtyPlan(null)).toBe(false);
     expect(isDirtyPlan({ ...fresh, comments: [{ text: "why" }] })).toBe(true);
-    expect(isDirtyPlan({ ...fresh, rename: { id: "2", text: "" } })).toBe(true);
-    expect(isDirtyPlan({ ...fresh, remark: { id: "2", text: "" } })).toBe(true);
+    expect(isDirtyPlan({ ...fresh, renames: { 2: "" } })).toBe(true);
+    expect(isDirtyPlan({ ...fresh, remarks: { 2: "" } })).toBe(true);
     expect(isDirtyPlan({ ...fresh, steps: [...steps] })).toBe(true);
     expect(isDirtyPlan({ ...fresh, adding: "T" })).toBe(true);
   });

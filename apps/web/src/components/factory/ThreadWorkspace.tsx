@@ -1809,35 +1809,54 @@ function RenameField({
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => input.current?.focus(), []);
   return (
-    <TextField
-      ref={input}
-      size="sm"
-      aria-label={`Rename ${step.label}`}
-      value={label}
-      onChange={(e) => onLabel(e.target.value)}
-      onKeyDown={(e) => {
-        if (e.nativeEvent.isComposing) return;
-        if (e.key === "Escape") {
-          e.stopPropagation();
-          onCancel();
-        } else if (e.key === "Enter") {
-          e.preventDefault();
-          onCommit();
-        }
-      }}
-    />
+    <div className="sf-tw__rename">
+      <TextField
+        ref={input}
+        size="sm"
+        aria-label={`Rename ${step.label}`}
+        value={label}
+        onChange={(e) => onLabel(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            onCancel();
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            onCommit();
+          }
+        }}
+      />
+      <IconButton
+        size="sm"
+        label={`Use this name for ${step.label}`}
+        icon={<Icon name="check" size={14} />}
+        onClick={onCommit}
+      />
+      <IconButton
+        size="sm"
+        label={`Keep the name ${step.label}`}
+        icon={<Icon name="close" size={14} />}
+        onClick={onCancel}
+      />
+    </div>
   );
 }
 
-type Typing = { id: string; text: string } | null;
+/** What is typed and not finished, by the step it is about. Starting another loses none of it. */
+type Typed = Readonly<Record<string, string>>;
+const without = (typed: Typed, id: string): Typed => {
+  const { [id]: _, ...rest } = typed;
+  return rest;
+};
 /** Everything a person has done to one version of the plan, the unfinished parts included. */
 export type PlanDraft = {
   hash: Sha256;
   from: readonly Step[];
   steps: readonly Step[];
   comments: readonly PlanComment[];
-  rename: Typing;
-  remark: Typing;
+  renames: Typed;
+  remarks: Typed;
   /** A new step that is typed but not added */
   adding: string;
   /** The owner accepted it, and the version that carries it hasn't arrived yet */
@@ -1848,18 +1867,24 @@ export const beginPlan = (hash: Sha256, steps: readonly Step[]): PlanDraft => ({
   from: steps,
   steps,
   comments: [],
-  rename: null,
-  remark: null,
+  renames: {},
+  remarks: {},
   adding: "",
   saved: false,
 });
+const NOTHING_TYPED: Pick<PlanDraft, "comments" | "renames" | "remarks" | "adding"> = {
+  comments: [],
+  renames: {},
+  remarks: {},
+  adding: "",
+};
 /** A draft with nothing in it doesn't hold on to its version. */
 export const isDirtyPlan = (d: PlanDraft | null): d is PlanDraft =>
   d !== null &&
   (d.steps !== d.from ||
     d.comments.length > 0 ||
-    d.rename !== null ||
-    d.remark !== null ||
+    Object.keys(d.renames).length > 0 ||
+    Object.keys(d.remarks).length > 0 ||
     d.adding !== "");
 
 function PlanPanel({
@@ -1896,12 +1921,7 @@ function PlanPanel({
       ? plan
       : null;
   const draft = isDirtyPlan(kept) ? kept : null;
-  const { comments, rename, remark, adding } = draft ?? {
-    comments: [],
-    rename: null,
-    remark: null,
-    adding: "",
-  };
+  const { comments, renames, remarks, adding } = draft ?? NOTHING_TYPED;
   const shown = draft ? reconcile(draft.steps, steps) : steps;
   const replaced = draft !== null && draft.hash !== current?.hash;
   const landed =
@@ -1957,16 +1977,19 @@ function PlanPanel({
   };
   const waiting = state.pending || saving.waiting || draft?.saved === true;
   const hold = holdReason(useContext(ShellGuardContext), state, saving.refused);
-  const unfinished = rename !== null || remark !== null || adding.trim() !== "";
+  const unfinished =
+    Object.keys(renames).length > 0 || Object.keys(remarks).length > 0 || adding.trim() !== "";
   // What is being typed about a step that has started or is gone has no field to finish it in
+  const known = new Map(shown.map((s) => [s.id, s]));
   const stranded = [
-    rename && !shown.some((s) => s.id === rename.id && isEditable(s))
-      ? { what: "rename" as const, ...rename }
-      : null,
-    remark && !shown.some((s) => s.id === remark.id)
-      ? { what: "remark" as const, ...remark }
-      : null,
-  ].filter((t) => t !== null);
+    ...Object.entries(renames).flatMap(([id, text]) => {
+      const s = known.get(id);
+      return s && isEditable(s) ? [] : [{ what: "renames" as const, id, text }];
+    }),
+    ...Object.entries(remarks).flatMap(([id, text]) =>
+      known.has(id) ? [] : [{ what: "remarks" as const, id, text }],
+    ),
+  ];
   const labelOf = (id: string) =>
     [...shown, ...(draft?.from ?? [])].find((s) => s.id === id)?.label ?? "a step that is gone";
   const states = attemptStates(detail);
@@ -2033,7 +2056,7 @@ function PlanPanel({
                     ))}
                   </ol>
                 </div>
-                {[rename?.text, remark?.text, adding].map(
+                {[...new Set([...Object.values(renames), ...Object.values(remarks), adding])].map(
                   (text) =>
                     text && (
                       <p key={text}>
@@ -2101,19 +2124,20 @@ function PlanPanel({
                         </span>
                       )}
                       <div className="sf-tw__label">
-                        {free && rename?.id === s.id ? (
+                        {free && renames[s.id] !== undefined ? (
                           <RenameField
                             step={s}
-                            label={rename.text}
+                            label={renames[s.id] ?? ""}
                             onLabel={(text) =>
-                              change((d) => ({ ...d, rename: { id: s.id, text } }))
+                              change((d) => ({ ...d, renames: { ...d.renames, [s.id]: text } }))
                             }
-                            onCancel={() => change((d) => ({ ...d, rename: null }))}
+                            onCancel={() =>
+                              change((d) => ({ ...d, renames: without(d.renames, s.id) }))
+                            }
                             onCommit={() => {
-                              const next = rename.text.trim();
-                              if (!next || next === s.label)
-                                return change((d) => ({ ...d, rename: null }));
-                              change((d) => ({ ...d, rename: null }));
+                              const next = (renames[s.id] ?? "").trim();
+                              change((d) => ({ ...d, renames: without(d.renames, s.id) }));
+                              if (!next || next === s.label) return;
                               edit(
                                 (all) =>
                                   all.map((x) => (x.id === s.id ? { ...x, label: next } : x)),
@@ -2160,7 +2184,11 @@ function PlanPanel({
                               label={`Rename ${s.label}`}
                               icon={<Icon name="edit" size={14} />}
                               onClick={() =>
-                                change((d) => ({ ...d, rename: { id: s.id, text: s.label } }))
+                                // Asked for twice, it stays as it was typed
+                                change((d) => ({
+                                  ...d,
+                                  renames: { [s.id]: s.label, ...d.renames },
+                                }))
                               }
                             />
                             <IconButton
@@ -2171,8 +2199,8 @@ function PlanPanel({
                                 // What was being typed about this step goes with it, and nothing else
                                 change((d) => ({
                                   ...d,
-                                  rename: d.rename?.id === s.id ? null : d.rename,
-                                  remark: d.remark?.id === s.id ? null : d.remark,
+                                  renames: without(d.renames, s.id),
+                                  remarks: without(d.remarks, s.id),
                                 }));
                                 edit(
                                   (all) => all.filter((x) => x.id !== s.id),
@@ -2186,45 +2214,60 @@ function PlanPanel({
                           size="sm"
                           label={`Comment on ${s.label}`}
                           icon={<Icon name="note" size={14} />}
-                          pressed={remark?.id === s.id}
+                          pressed={remarks[s.id] !== undefined}
                           onClick={() =>
                             change((d) => ({
                               ...d,
-                              remark: d.remark?.id === s.id ? null : { id: s.id, text: "" },
+                              // Closing an empty comment is fine. Text only goes by Cancel.
+                              remarks:
+                                d.remarks[s.id] === ""
+                                  ? without(d.remarks, s.id)
+                                  : { [s.id]: "", ...d.remarks },
                             }))
                           }
                         />
                       </div>
                     )}
-                    {editing && remark?.id === s.id && (
+                    {editing && remarks[s.id] !== undefined && (
                       <div className="sf-tw__remark">
                         <TextArea
                           label={`Comment on ${s.label}`}
                           hint="A comment asks for a change. It doesn't edit the plan."
                           minRows={2}
-                          value={remark.text}
+                          value={remarks[s.id]}
                           onChange={(e) => {
                             const text = e.target.value;
-                            change((d) => ({ ...d, remark: { id: s.id, text } }));
+                            change((d) => ({ ...d, remarks: { ...d.remarks, [s.id]: text } }));
                           }}
                         />
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={!remark.text.trim()}
-                          onClick={() =>
-                            change((d) => ({
-                              ...d,
-                              comments: [
-                                ...d.comments,
-                                { text: remark.text.trim(), quote: s.label },
-                              ],
-                              remark: null,
-                            }))
-                          }
-                        >
-                          Add comment
-                        </Button>
+                        <div className="sf-fx-row">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() =>
+                              change((d) => ({ ...d, remarks: without(d.remarks, s.id) }))
+                            }
+                          >
+                            Cancel
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={!remarks[s.id]?.trim()}
+                            onClick={() =>
+                              change((d) => ({
+                                ...d,
+                                comments: [
+                                  ...d.comments,
+                                  { text: (remarks[s.id] ?? "").trim(), quote: s.label },
+                                ],
+                                remarks: without(d.remarks, s.id),
+                              }))
+                            }
+                          >
+                            Add comment
+                          </Button>
+                        </div>
                       </div>
                     )}
                   </li>
@@ -2279,17 +2322,17 @@ function PlanPanel({
           )}
           {!replaced &&
             stranded.map((t) => (
-              <p key={t.what} className="sf-fx-note sf-s" data-s="waiting">
+              <p key={`${t.what}:${t.id}`} className="sf-fx-note sf-s" data-s="waiting">
                 <Icon name="warn" />
                 <span>
-                  {t.what === "rename" ? "The new name for" : "Your comment on"} {labelOf(t.id)} can
-                  no longer be finished: <q>{t.text}</q>
+                  {t.what === "renames" ? "The new name for" : "Your comment on"} {labelOf(t.id)}{" "}
+                  can no longer be finished: <q>{t.text}</q>
                 </span>
                 <Button
                   size="sm"
                   variant="secondary"
                   disabled={!editing}
-                  onClick={() => change((d) => ({ ...d, [t.what]: null }))}
+                  onClick={() => change((d) => ({ ...d, [t.what]: without(d[t.what], t.id) }))}
                 >
                   Drop it
                 </Button>

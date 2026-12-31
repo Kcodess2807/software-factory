@@ -768,8 +768,16 @@ export function FactoryShell(props: Props) {
   );
 }
 
+const NOWHERE: Scope = { repo: "", worktree: null, runId: null };
+const NO_SCOPES: readonly Scope[] = [];
+
 function Frame(props: Props) {
-  const { state, health, viewer, scope, scopes, current, onNavigate, onReload } = props;
+  const { state, health, viewer, current, onNavigate, onReload } = props;
+  // What a person may see depends on who it is, so nothing is shown until that is known. The
+  // names of repositories, branches and runs are part of it.
+  const known = viewer !== null;
+  const scope = known ? props.scope : NOWHERE;
+  const scopes = known ? props.scopes : NO_SCOPES;
   const id = useId();
   const [open, setOpen] = useState<Open>(null);
   const [drawer, setDrawer] = useState(false);
@@ -803,8 +811,6 @@ function Frame(props: Props) {
     () => scopedRuns(viewer ? props.runs : [], scope.repo, scopes),
     [viewer, props.runs, scope.repo, scopes],
   );
-  // What a person may see depends on who it is, so nothing is shown until that is known
-  const known = viewer !== null;
   const waiting = known ? waitingForViewer(props.inbox) : [];
   const run = known ? props.runs.find((r) => r.id === scope.runId) : undefined;
   const trust = trustFacts(health, viewer, run);
@@ -928,12 +934,16 @@ function Frame(props: Props) {
 
   const commands: (Row & { run: () => void })[] = [
     ...(known ? [{ id: "new", group: "Actions", label: "New task", run: newTask }] : []),
-    {
-      id: "switch",
-      group: "Actions",
-      label: "Switch repository or worktree",
-      run: () => setOpen("switch"),
-    },
+    ...(scopes.length > 0
+      ? [
+          {
+            id: "switch",
+            group: "Actions",
+            label: "Switch repository or worktree",
+            run: () => setOpen("switch"),
+          },
+        ]
+      : []),
     ...DESTINATIONS.map((d) => ({
       id: d.id,
       group: "Go to",
@@ -1032,8 +1042,8 @@ function Frame(props: Props) {
             onClick={() => setOpen("switch")}
           >
             <span>
-              <strong>{scope.repo || "No repository"}</strong>
-              <span className="sf-muted">{branch ?? "Whole repository"}</span>
+              <strong>{scope.repo || (known ? "No repository" : "Not signed in")}</strong>
+              {known && <span className="sf-muted">{branch ?? "Whole repository"}</span>}
             </span>
             <Icon name="down" size={12} />
           </button>
@@ -1137,7 +1147,7 @@ function Frame(props: Props) {
               {place?.label}
             </h1>
             <p className="sf-muted" title={[scope.repo, branch].filter(Boolean).join(" · ")}>
-              <span>{scope.repo || "No repository"}</span>
+              <span>{scope.repo || (known ? "No repository" : "Not signed in")}</span>
               {branch && <span>{branch}</span>}
             </p>
           </div>
