@@ -3,7 +3,7 @@ import type { GateContext, GateFinding } from "../contract.ts";
 const testPath =
   /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[^/]+$|_test\.(?:go|py)$|(?:^|\/)test_[^/]+\.py$/i;
 const skip =
-  /(?:\.\s*skip|\b(?:it|test|describe)\.only)\s*(?:\(|\.each\s*[(`])|\b[xf](?:it|describe)\s*\(/;
+  /(?:\.\s*skip|\b(?:it|test|describe)\.only)\s*(?:\(|\.each\s*[(`])|(?<![\w$.])[xf](?:it|describe)\s*\(/;
 
 function disabled(path: string, text: string) {
   if (path.endsWith(".go")) return /\.Skip(?:f|Now)?\s*\(/.test(text);

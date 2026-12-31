@@ -102,6 +102,22 @@ diff --git a/src/app.ts b/src/app.ts
     }
   });
 
+  it("distinguishes a focused test from a method named fit", async () => {
+    const change = makeChange({ files: [file("model.test.js", 2)] });
+    const reader = fakeReader(
+      {},
+      `+++ b/model.test.js
+@@ -0,0 +1,2 @@
++model.fit(data)
++fit("focused", () => {})
+`,
+    );
+    const result = await evaluator.evaluate(
+      contextFor(limits({ max_files: 1 }), change, { reader }),
+    );
+    expect(result.findings?.map((f) => f.line)).toEqual([2]);
+  });
+
   it("detects test renames and disabled or focused tests across starter languages", async () => {
     const snippets = [
       ["__tests__/app.js", "describe.skip.each([])"],
