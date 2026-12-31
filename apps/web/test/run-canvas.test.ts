@@ -17,11 +17,13 @@ import {
   crewNodes,
   fitCamera,
   frames,
+  type Message,
   mentionAt,
   mentionsIn,
   moments,
   type Props,
   RunCanvas,
+  retired,
   reveal,
   streamItems,
   type Transfer,
@@ -418,6 +420,24 @@ describe("messages", () => {
     );
   });
 
+  it("retires exactly the message that was sent, and nothing written or chosen since", () => {
+    const [ann, bob] = [lane("Ann"), lane("Bob", { runId: "r_child" })];
+    const sent: Message = { text: "@Ann check", picked: ann };
+    expect(retired(sent, sent)).toEqual({ text: "", picked: null });
+    for (const now of [
+      { text: "stop the deploy", picked: bob },
+      { text: "@Ann check", picked: bob },
+      { text: "@Ann check", picked: ann },
+      { text: "@Ann check, please", picked: ann },
+    ]) {
+      const kept = retired(now, sent);
+      expect(kept).toBe(now);
+      expect(addressee(kept.text, kept.picked, [ann, bob], holds(ann), RUN, true)).not.toEqual({
+        to: "current",
+      });
+    }
+  });
+
   it("reads the longest message it allows without a pause", () => {
     const worst = [
       `${"a".repeat(1500)} ${"@x ".repeat(830)}`,
@@ -442,6 +462,8 @@ describe("messages", () => {
       "👩‍💻",
       "Ann Marie",
       "x[1]\\d",
+      "ops@example.com",
+      "@home",
     ]) {
       const who = lane("who", { label });
       expect(addressee(`@${label} check`, who, [who], holds(who), RUN, true)).toEqual({ to: who });

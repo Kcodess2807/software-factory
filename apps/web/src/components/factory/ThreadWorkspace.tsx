@@ -1029,7 +1029,7 @@ export type Outcome = {
   /** Nobody knows whether it arrived */
   unknown?: boolean;
   /** The draft it was sent from, to retire once it is known to have arrived */
-  draft?: string;
+  draft?: unknown;
 };
 type Sending = { busy: boolean; outcome: Outcome | null };
 const QUIET: Sending = { busy: false, outcome: null };
@@ -1069,7 +1069,7 @@ export function useSend(onAct: Act, runId: RunId, key: string) {
   const send = async (
     request: RunActionRequest,
     accepted: string,
-    draft: string,
+    draft: unknown,
   ): Promise<boolean> => {
     if (outcome?.unknown || !claim.take()) return false;
     set(() => ({ busy: true, outcome: null }));
@@ -1177,11 +1177,12 @@ export function OutcomeNote({
  */
 export type Handoff = {
   phase: "idle" | "sent" | "pending" | "accepted" | "refused" | "unsure";
-  text: string;
+  /** The draft that was handed over, exactly as it was */
+  draft: unknown;
   /** What it was refused with */
   error: string | null;
 };
-const NOTHING: Handoff = { phase: "idle", text: "", error: null };
+const NOTHING: Handoff = { phase: "idle", draft: null, error: null };
 const isWaiting = (h: Handoff): boolean => h.phase === "sent" || h.phase === "pending";
 
 export const nextHandoff = (
@@ -1205,7 +1206,7 @@ export function useHandoff(
   state: ViewState,
   runId: RunId,
   key: string,
-  onAccepted: (text: string) => void,
+  onAccepted: (draft: unknown) => void,
 ) {
   const [now, set] = useKept<Handoff>(keyOf("handoff", key), NOTHING);
   const { elsewhere, take, drop } = useClaim(runId, keyOf("handoff", key));
@@ -1217,7 +1218,7 @@ export function useHandoff(
     if (!isWaiting(now)) drop();
     if (now.phase !== "accepted") return;
     set(() => NOTHING);
-    onAccepted(now.text);
+    onAccepted(now.draft);
   });
   useEffect(
     () => () => {
@@ -1238,9 +1239,9 @@ export function useHandoff(
     refused,
     unsure,
     blocked: isWaiting(now) || elsewhere || unsure !== null,
-    start: (text: string): boolean => {
+    start: (draft: unknown): boolean => {
       if (isWaiting(now) || unsure || !take()) return false;
-      set(() => ({ phase: "sent", text, error: null }));
+      set(() => ({ phase: "sent", draft, error: null }));
       return true;
     },
     /** The person doesn't wait any longer. It may still have arrived. */
@@ -1250,7 +1251,7 @@ export function useHandoff(
     arrived: () => {
       if (now.phase !== "unsure") return;
       set(() => NOTHING);
-      onAccepted(now.text);
+      onAccepted(now.draft);
     },
   };
 }
@@ -1429,9 +1430,9 @@ function Composer({
   const [question, writeQuestion] = useKept(keyOf("ask", runKey), "");
   const sending = useSend(onAct, detail.run.id, keyOf("act", runKey));
   const { busy, blocked, outcome, send } = sending;
-  const retire = (sent: string | undefined) => writeGuidance((now) => (now === sent ? "" : now));
-  const asked = useHandoff(state, detail.run.id, keyOf("ask", runKey), (text) =>
-    writeQuestion((now) => (now === text ? "" : now)),
+  const retire = (sent: unknown) => writeGuidance((now) => (now === sent ? "" : now));
+  const asked = useHandoff(state, detail.run.id, keyOf("ask", runKey), (sent) =>
+    writeQuestion((now) => (now === sent ? "" : now)),
   );
   // Two pastes can arrive before the owner has re-rendered, so remember what was asked for last
   const wanted = useRef<readonly string[]>([]);
@@ -1844,11 +1845,14 @@ function RenameField({
 }
 
 /** What is typed and not finished, by the step it is about. Starting another loses none of it. */
-type Typed = Readonly<Record<string, string>>;
+type Typed = ReadonlyMap<string, string>;
+const having = (typed: Typed, id: string, text: string): Typed => new Map(typed).set(id, text);
 const without = (typed: Typed, id: string): Typed => {
-  const { [id]: _, ...rest } = typed;
+  const rest = new Map(typed);
+  rest.delete(id);
   return rest;
 };
+const NONE: Typed = new Map();
 /** Everything a person has done to one version of the plan, the unfinished parts included. */
 export type PlanDraft = {
   hash: Sha256;
@@ -1867,15 +1871,15 @@ export const beginPlan = (hash: Sha256, steps: readonly Step[]): PlanDraft => ({
   from: steps,
   steps,
   comments: [],
-  renames: {},
-  remarks: {},
+  renames: NONE,
+  remarks: NONE,
   adding: "",
   saved: false,
 });
 const NOTHING_TYPED: Pick<PlanDraft, "comments" | "renames" | "remarks" | "adding"> = {
   comments: [],
-  renames: {},
-  remarks: {},
+  renames: NONE,
+  remarks: NONE,
   adding: "",
 };
 /** A draft with nothing in it doesn't hold on to its version. */
@@ -1883,8 +1887,8 @@ export const isDirtyPlan = (d: PlanDraft | null): d is PlanDraft =>
   d !== null &&
   (d.steps !== d.from ||
     d.comments.length > 0 ||
-    Object.keys(d.renames).length > 0 ||
-    Object.keys(d.remarks).length > 0 ||
+    d.renames.size > 0 ||
+    d.remarks.size > 0 ||
     d.adding !== "");
 
 function PlanPanel({
@@ -1910,8 +1914,8 @@ function PlanPanel({
   const [kept, write] = useKept<PlanDraft | null>(keyOf("plan", runKey), null);
   const [said, setSaid] = useState("");
   const dragging = useRef<string | null>(null);
-  const saving = useHandoff(state, detail.run.id, keyOf("plan", runKey), () =>
-    write((d) => d && { ...d, saved: true }),
+  const saving = useHandoff(state, detail.run.id, keyOf("plan", runKey), (sent) =>
+    write((d) => (d && d === sent ? { ...d, saved: true } : d)),
   );
 
   const current =
@@ -1977,16 +1981,15 @@ function PlanPanel({
   };
   const waiting = state.pending || saving.waiting || draft?.saved === true;
   const hold = holdReason(useContext(ShellGuardContext), state, saving.refused);
-  const unfinished =
-    Object.keys(renames).length > 0 || Object.keys(remarks).length > 0 || adding.trim() !== "";
+  const unfinished = renames.size > 0 || remarks.size > 0 || adding.trim() !== "";
   // What is being typed about a step that has started or is gone has no field to finish it in
   const known = new Map(shown.map((s) => [s.id, s]));
   const stranded = [
-    ...Object.entries(renames).flatMap(([id, text]) => {
+    ...[...renames].flatMap(([id, text]) => {
       const s = known.get(id);
       return s && isEditable(s) ? [] : [{ what: "renames" as const, id, text }];
     }),
-    ...Object.entries(remarks).flatMap(([id, text]) =>
+    ...[...remarks].flatMap(([id, text]) =>
       known.has(id) ? [] : [{ what: "remarks" as const, id, text }],
     ),
   ];
@@ -2056,7 +2059,7 @@ function PlanPanel({
                     ))}
                   </ol>
                 </div>
-                {[...new Set([...Object.values(renames), ...Object.values(remarks), adding])].map(
+                {[...new Set([...renames.values(), ...remarks.values(), adding])].map(
                   (text) =>
                     text && (
                       <p key={text}>
@@ -2124,18 +2127,18 @@ function PlanPanel({
                         </span>
                       )}
                       <div className="sf-tw__label">
-                        {free && renames[s.id] !== undefined ? (
+                        {free && renames.has(s.id) ? (
                           <RenameField
                             step={s}
-                            label={renames[s.id] ?? ""}
+                            label={renames.get(s.id) ?? ""}
                             onLabel={(text) =>
-                              change((d) => ({ ...d, renames: { ...d.renames, [s.id]: text } }))
+                              change((d) => ({ ...d, renames: having(d.renames, s.id, text) }))
                             }
                             onCancel={() =>
                               change((d) => ({ ...d, renames: without(d.renames, s.id) }))
                             }
                             onCommit={() => {
-                              const next = (renames[s.id] ?? "").trim();
+                              const next = (renames.get(s.id) ?? "").trim();
                               change((d) => ({ ...d, renames: without(d.renames, s.id) }));
                               if (!next || next === s.label) return;
                               edit(
@@ -2187,7 +2190,9 @@ function PlanPanel({
                                 // Asked for twice, it stays as it was typed
                                 change((d) => ({
                                   ...d,
-                                  renames: { [s.id]: s.label, ...d.renames },
+                                  renames: d.renames.has(s.id)
+                                    ? d.renames
+                                    : having(d.renames, s.id, s.label),
                                 }))
                               }
                             />
@@ -2214,30 +2219,30 @@ function PlanPanel({
                           size="sm"
                           label={`Comment on ${s.label}`}
                           icon={<Icon name="note" size={14} />}
-                          pressed={remarks[s.id] !== undefined}
+                          pressed={remarks.has(s.id)}
                           onClick={() =>
                             change((d) => ({
                               ...d,
                               // Closing an empty comment is fine. Text only goes by Cancel.
                               remarks:
-                                d.remarks[s.id] === ""
+                                d.remarks.get(s.id) === ""
                                   ? without(d.remarks, s.id)
-                                  : { [s.id]: "", ...d.remarks },
+                                  : having(d.remarks, s.id, d.remarks.get(s.id) ?? ""),
                             }))
                           }
                         />
                       </div>
                     )}
-                    {editing && remarks[s.id] !== undefined && (
+                    {editing && remarks.has(s.id) && (
                       <div className="sf-tw__remark">
                         <TextArea
                           label={`Comment on ${s.label}`}
                           hint="A comment asks for a change. It doesn't edit the plan."
                           minRows={2}
-                          value={remarks[s.id]}
+                          value={remarks.get(s.id)}
                           onChange={(e) => {
                             const text = e.target.value;
-                            change((d) => ({ ...d, remarks: { ...d.remarks, [s.id]: text } }));
+                            change((d) => ({ ...d, remarks: having(d.remarks, s.id, text) }));
                           }}
                         />
                         <div className="sf-fx-row">
@@ -2253,13 +2258,13 @@ function PlanPanel({
                           <Button
                             size="sm"
                             variant="secondary"
-                            disabled={!remarks[s.id]?.trim()}
+                            disabled={!remarks.get(s.id)?.trim()}
                             onClick={() =>
                               change((d) => ({
                                 ...d,
                                 comments: [
                                   ...d.comments,
-                                  { text: (remarks[s.id] ?? "").trim(), quote: s.label },
+                                  { text: (remarks.get(s.id) ?? "").trim(), quote: s.label },
                                 ],
                                 remarks: without(d.remarks, s.id),
                               }))
@@ -2381,7 +2386,7 @@ function PlanPanel({
                   !editing || waiting || saving.blocked || clash || unfinished || hold !== null
                 }
                 onClick={() => {
-                  if (!saving.start("")) return;
+                  if (!saving.start(draft)) return;
                   onSave(detail.run.id, draft.hash, [...shown], [...draft.comments]);
                 }}
               >

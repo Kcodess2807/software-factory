@@ -775,11 +775,13 @@ const DOMAIN = /^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+[.,;:!?)\]}"'’”>]*$/u;
 export function mentionsIn(text: string, names: readonly string[]): (string | null)[] {
   const plain = text.replace(/`[^`]*`/g, (code) => " ".repeat(code.length));
   const found: (string | null)[] = [];
+  /** Where the last name that was read ends: an @ inside it is part of it */
+  let read = 0;
   for (const word of plain.matchAll(/\S+/g)) {
     const [token] = word;
     const first = token.indexOf("@");
     for (let at = first; at >= 0; at = token.indexOf("@", at + 1)) {
-      if (at === token.length - 1) continue;
+      if (at === token.length - 1 || word.index + at < read) continue;
       const rest = plain.slice(word.index + at + 1);
       let name: string | null = null;
       let near = false;
@@ -794,6 +796,7 @@ export function mentionsIn(text: string, names: readonly string[]): (string | nu
         MAILBOX.test(token.slice(0, at).replace(OPENS, "")) &&
         DOMAIN.test(token.slice(at + 1));
       if (!mail) found.push(name);
+      if (name) read = word.index + at + 1 + name.length;
     }
   }
   return found;
@@ -868,6 +871,14 @@ const CONNECTION: Record<Props["connection"], { tone: Tone; text: string }> = {
   ended: { tone: "neutral", text: "Session ended" },
 };
 
+/**
+ * A message and who it is for are one thing. Every change makes a new one, so an answer to what
+ * was sent can only ever retire exactly that, never what has been written or chosen since.
+ */
+export type Message = { text: string; picked: ActorLane | null };
+const NO_MESSAGE: Message = { text: "", picked: null };
+export const retired = (now: Message, sent: unknown): Message => (now === sent ? NO_MESSAGE : now);
+
 function Messenger({
   state,
   detail,
@@ -888,18 +899,16 @@ function Messenger({
   const id = useId();
   const field = useRef<HTMLTextAreaElement>(null);
   const keep = keyOf("say", detail.run.id);
-  const [text, setText] = useKept(keep, "");
+  const [draft, write] = useKept<Message>(keep, NO_MESSAGE);
+  const { text, picked } = draft;
   const [caret, setCaret] = useState(0);
-  const [picked, setPicked] = useKept<ActorLane | null>(keyOf("picked", detail.run.id), null);
   const [at, setAt] = useState(0);
   const [closed, setClosed] = useState(false);
-  const clear = (sent: string) => setText((now) => (now === sent ? "" : now));
   const sending = useSend(onAct, detail.run.id, keep);
   const { busy, blocked, outcome, send } = sending;
-  const mention = useHandoff(state, detail.run.id, keyOf("mention", detail.run.id), (sent) => {
-    clear(sent);
-    setPicked(() => null);
-  });
+  const mention = useHandoff(state, detail.run.id, keyOf("mention", detail.run.id), (sent) =>
+    write((now) => retired(now, sent)),
+  );
   const guard = useContext(ShellGuardContext);
 
   const running = liveAttempts(detail);
@@ -933,8 +942,7 @@ function Messenger({
     const start = text.slice(0, caret).lastIndexOf("@");
     const head = `${text.slice(0, start)}@${lane.label} `;
     const next = head + text.slice(caret);
-    setText(() => next);
-    setPicked(() => lane);
+    write(() => ({ text: next, picked: lane }));
     setCaret(head.length);
     requestAnimationFrame(() => {
       field.current?.focus();
@@ -945,10 +953,11 @@ function Messenger({
     if (why !== null || waiting || blocked || mention.blocked || !("to" in to)) return;
     const request = { kind: "guide", message: text, live: "next_turn" } as const;
     if (to.to !== "current") {
-      if (onMention && mention.start(text)) onMention(to.to, request);
+      if (onMention && mention.start(draft)) onMention(to.to, request);
       return;
     }
-    if (await send(request, "Accepted. The agent gets it when its turn ends.", text)) clear(text);
+    if (await send(request, "Accepted. The agent gets it when its turn ends.", draft))
+      write((now) => retired(now, draft));
   };
   const name =
     "to" in to
@@ -1000,8 +1009,7 @@ function Messenger({
         onChange={(e) => {
           const next = e.target.value;
           address.typed(next);
-          if (next === "") setPicked(() => null);
-          setText(() => next);
+          write((now) => (next === "" ? NO_MESSAGE : { ...now, text: next }));
           setCaret(e.target.selectionStart);
           setClosed(false);
           setAt(0);
@@ -1047,7 +1055,7 @@ function Messenger({
             size="sm"
             variant="ghost"
             onClick={() => {
-              setPicked(() => null);
+              write((now) => ({ ...now, picked: null }));
               address.confirm();
             }}
           >
@@ -1075,7 +1083,7 @@ function Messenger({
         onReload={onReload}
         onArrived={() => {
           if (mention.unsure) return mention.arrived();
-          clear(outcome?.draft ?? "");
+          write((now) => retired(now, outcome?.draft));
           sending.arrived();
         }}
         onLost={mention.unsure ? mention.lost : sending.lost}

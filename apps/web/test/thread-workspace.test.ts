@@ -448,7 +448,7 @@ describe("what may be sent, and when", () => {
     const bad = { ...quiet, error: "no" };
     const at = (phase: Handoff["phase"], error: string | null = null): Handoff => ({
       phase,
-      text: "t",
+      draft: "t",
       error,
     });
     const phase = (from: Handoff, state: typeof bad | typeof quiet) =>
@@ -464,7 +464,7 @@ describe("what may be sent, and when", () => {
   });
 
   it("ends a refusal with the next thing the owner says", () => {
-    const refused: Handoff = { phase: "refused", text: "t", error: "no" };
+    const refused: Handoff = { phase: "refused", draft: "t", error: "no" };
     const said = { loading: false, pending: false, error: "no" as string | null };
     expect(nextHandoff(refused, said)).toBe(refused);
     for (const next of [{ error: "offline" }, { error: null }, { loading: true }])
@@ -620,10 +620,17 @@ describe("plan edits", () => {
     expect(isDirtyPlan(fresh)).toBe(false);
     expect(isDirtyPlan(null)).toBe(false);
     expect(isDirtyPlan({ ...fresh, comments: [{ text: "why" }] })).toBe(true);
-    expect(isDirtyPlan({ ...fresh, renames: { 2: "" } })).toBe(true);
-    expect(isDirtyPlan({ ...fresh, remarks: { 2: "" } })).toBe(true);
+    expect(isDirtyPlan({ ...fresh, renames: new Map([["2", ""]]) })).toBe(true);
+    expect(isDirtyPlan({ ...fresh, remarks: new Map([["2", ""]]) })).toBe(true);
     expect(isDirtyPlan({ ...fresh, steps: [...steps] })).toBe(true);
     expect(isDirtyPlan({ ...fresh, adding: "T" })).toBe(true);
+  });
+
+  it("draws a step whatever its id is called", () => {
+    const names = ["constructor", "__proto__", "toString"];
+    const out = html({ steps: names.map((id) => step(id)) });
+    for (const id of names) expect(out).toContain(`Comment on Step ${id}`);
+    expect(out).not.toContain("A comment asks for a change");
   });
 
   it("shows a step that started during the edit as it now is", () => {
