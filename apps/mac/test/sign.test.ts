@@ -17,6 +17,34 @@ describe("Electron signing", () => {
       profile: APPLE_KEYCHAIN_PROFILE,
     });
   });
+
+  it("never treats blank, partial, or legacy release settings as an ad-hoc build", () => {
+    for (const key of [
+      "CSC_NAME",
+      "APPLE_KEYCHAIN_PROFILE",
+      "APPLE_TEAM_ID",
+      "APPLE_API_KEY",
+      "APPLE_ID",
+      "APPLE_APP_SPECIFIC_PASSWORD",
+      "CSC_LINK",
+      "CSC_KEY_PASSWORD",
+      "AGENTRAIL_UPDATE_MANIFEST_URL",
+      "AGENTRAIL_UPDATE_PUBLIC_KEY",
+      "ELECTROBUN_DEVELOPER_ID",
+      "MAC_NOTARY_PROFILE",
+    ]) {
+      expect(() => signingOptions({ [key]: "test-value" })).toThrow();
+      expect(() => signingOptions({ [key]: "" })).toThrow();
+    }
+    expect(() => signingOptions({ CSC_NAME: "  ", APPLE_KEYCHAIN_PROFILE: "" })).toThrow();
+    expect(() =>
+      signingOptions({
+        CSC_NAME: "Example",
+        APPLE_KEYCHAIN_PROFILE: "profile",
+        MAC_NOTARY_PROFILE: "old",
+      }),
+    ).toThrow();
+  });
 });
 
 describe("parseSubmission", () => {

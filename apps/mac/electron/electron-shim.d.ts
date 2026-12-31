@@ -250,7 +250,11 @@ declare module "electron" {
     enableSandbox(): void;
     requestSingleInstanceLock(): boolean;
     setAsDefaultProtocolClient(protocol: string): boolean;
-    getLoginItemSettings(options?: { type?: "mainAppService" }): { status: LoginItemStatus };
+    isInApplicationsFolder(): boolean;
+    getLoginItemSettings(options?: { type?: "mainAppService" }): {
+      status: LoginItemStatus;
+      wasOpenedAtLogin: boolean;
+    };
     setLoginItemSettings(settings: { openAtLogin?: boolean; type?: "mainAppService" }): void;
     whenReady(): Promise<void>;
     quit(): void;

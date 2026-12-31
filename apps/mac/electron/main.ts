@@ -99,6 +99,7 @@ import {
   watchInbox,
 } from "../src/index.ts";
 import { recentWorktrees, registerRepository } from "../src/repositories.ts";
+import { replaceableEngine } from "../src/supervisor.ts";
 import { desktopWindows, displays, guardPages, signInHidden } from "./desktop-windows.ts";
 import { prepareInstall } from "./install-update.ts";
 import { popoverPanel, repositoryPanel, signInPanel } from "./panels.ts";
@@ -288,11 +289,36 @@ const workspaceLaunch = { args: ["--state-dir", join(support, "workspace")], cwd
 function supervisor(
   launch: typeof workspaceLaunch & { attachUrl?: string },
   onStatus: (status: EngineStatus) => void,
+  project?: string,
 ) {
+  const webArgs = factory.webDir ? ["--web-dir", factory.webDir] : [];
   return superviseEngine({
     ...launch,
     command: factory.command,
-    args: [...launch.args, ...(factory.webDir ? ["--web-dir", factory.webDir] : [])],
+    args: [...launch.args, ...webArgs],
+    ...(project
+      ? {
+          startupFallback: {
+            args: ["--state-dir", config.stateDir, ...webArgs],
+            cwd: support,
+            onFailure: (reason: string) => {
+              activeProject = undefined;
+              const message = "Solo agents could not start";
+              const detail = [
+                project,
+                reason || "Check for a commit at HEAD and valid .factory/factory.yaml.",
+                "The workspace remains available. Fix the project and choose Restart Engine in the tray. See Show Log for details.",
+              ].join("\n\n");
+              if (openedAtLogin)
+                new Notification({
+                  title: message,
+                  body: "Check the project and choose Show Log in the tray.",
+                }).show();
+              else void dialog.showMessageBox({ type: "error", message, detail });
+            },
+          },
+        }
+      : {}),
     env: childEnv(),
     spawn: nodeSpawn,
     log: (line) => log.write(line),
@@ -311,7 +337,7 @@ function makeEngine() {
   if (activeProject && config.projectDir)
     registerRepository(activeProject, known, (next) => writeJson("repos.json", next));
   const launch = engineLaunch(config, demo, support, activeProject);
-  const primary = supervisor(launch ?? workspaceLaunch, onEngine);
+  const primary = supervisor(launch, onEngine, activeProject);
   const workspace =
     config.mode === "remote"
       ? supervisor(workspaceLaunch, (status) => {
@@ -330,7 +356,7 @@ function makeEngine() {
   };
 }
 let engineStatus: EngineStatus = { state: "idle", restarts: 0 };
-let engine = makeEngine();
+const engine = replaceableEngine(makeEngine);
 
 const DAEMON_ACCOUNT = "factoryd";
 const daemon = superviseDaemon({
@@ -351,11 +377,7 @@ const daemon = superviseDaemon({
   },
 });
 const client = daemonClient({ connection: () => daemon.connection, env: process.env });
-const processes = superviseDesktop({
-  // The engine is replaced when the connection changes.
-  engine: { start: () => engine.start(), stop: () => engine.stop() },
-  daemon,
-});
+const processes = superviseDesktop({ engine, daemon });
 
 // ---- windows ----------------------------------------------------------------------------
 
@@ -363,6 +385,7 @@ const processes = superviseDesktop({
 let pagesOrigin: string | undefined;
 let opening = 0;
 let quitting = false;
+let openedAtLogin = false;
 
 let saveLayout: ReturnType<typeof setTimeout> | undefined;
 const windows = desktopWindows({
@@ -372,6 +395,7 @@ const windows = desktopWindows({
   manager: () => manager,
   onPageGone: endStreams,
 });
+const savedLayout = readJson("windows.json");
 const manager = createWindowManager({
   host: windows.host,
   displays,
@@ -381,7 +405,7 @@ const manager = createWindowManager({
     clearTimeout(saveLayout);
     saveLayout = setTimeout(() => writeJson("windows.json", layout), 400);
   },
-  saved: readJson("windows.json"),
+  saved: savedLayout,
 });
 
 /** Shows the factory in every window once it can be reached, signing in as its owner first. */
@@ -520,9 +544,7 @@ async function reconnect() {
   opening++;
   count = undefined;
   mine = [];
-  await engine.stop();
-  engine = makeEngine();
-  engine.start();
+  await engine.reconnect();
 }
 
 /** The daemon has a stream per terminal but none for the list, so the list is read on a timer. */
@@ -1005,13 +1027,14 @@ function addRepoPath(path: unknown) {
     result.ok &&
     config.mode === "solo" &&
     !demo &&
-    (!config.projectDir || !activeProject) &&
-    soloProject(result.value.root, []) &&
-    result.value.root !== activeProject
+    !activeProject &&
+    soloProject(result.value.root, [])
   ) {
     if (!saveSettings({ ...settings(), activeProject: result.value.root }))
       return { ok: false as const, error: "Could not save the active project" };
-    if (config.projectDir && !activeProject) config.projectDir = result.value.root;
+    // Later additions grant workspace access only. Never interrupt another project's runs.
+    activeProject = result.value.root;
+    if (config.projectDir) config.projectDir = activeProject;
     void reconnect();
   }
   return result;
@@ -1422,7 +1445,7 @@ async function shutDown() {
 function loginItem() {
   const { launchAtLogin } = settings();
   // Only a signed, installed app can register, and only when the person chose either way.
-  if (launchAtLogin === undefined || DEV || !MAC) return;
+  if (launchAtLogin === undefined || DEV || !MAC || !app.isInApplicationsFolder()) return;
   const type = "mainAppService" as const;
   const set = (openAtLogin: boolean) => {
     app.setLoginItemSettings({ openAtLogin, type });
@@ -1466,9 +1489,10 @@ async function main() {
   });
 
   await app.whenReady();
+  openedAtLogin = MAC && app.getLoginItemSettings().wasOpenedAtLogin;
   log.write(`[app] ${APP_NAME} ${app.getVersion()} (pid ${process.pid})`);
-  // A development copy would take the links of every Electron app on this machine.
-  if (!DEV) app.setAsDefaultProtocolClient(SCHEME);
+  // A build tree or mounted DMG must not take links from the installed copy.
+  if (!DEV && (!MAC || app.isInApplicationsFolder())) app.setAsDefaultProtocolClient(SCHEME);
   log.write(`[app] hosted session import: ${hostedStore.migrate()}`);
   if (config.mode === "hosted") {
     hosted = hostedStore.read(config.origin);
@@ -1487,8 +1511,8 @@ async function main() {
   tray.on("right-click", () => tray?.popUpContextMenu(trayMenu()));
   popover.ensure();
   manager.start();
-  if (config.mode === "solo" && !demo && !activeProject) {
-    manager.openMain("/workspace");
+  if (config.mode === "solo" && !demo && !activeProject && !openedAtLogin && !savedLayout) {
+    if (!existsSync(join(config.stateDir, "factory.sqlite"))) manager.openMain("/workspace");
     void picker.open(windows.get(MAIN_WINDOW_ID), config.projectDir);
   }
   useHotkey(hotkey.start(settings().hotkey));

@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import type { PtyServerFrame } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
 import { daemonClient, daemonRequest, type StreamState } from "../src/daemon-client.ts";
@@ -56,6 +57,60 @@ describe("daemonRequest", () => {
 });
 
 describe("daemonClient", () => {
+  it("uses an authenticated loopback POST for long operations without following redirects", async () => {
+    const calls: string[] = [];
+    const server = createServer(async (req, res) => {
+      let text = "";
+      for await (const chunk of req) text += chunk;
+      calls.push(`${req.method} ${req.url} ${req.headers.authorization} ${text}`);
+      if (req.url?.endsWith("/push")) res.writeHead(307, { location: "/elsewhere" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("expected a loopback port");
+      const url = `http://127.0.0.1:${address.port}`;
+      const client = daemonClient({ connection: () => ({ url, token: connection.token }) });
+      const request = { path: "/w" };
+      expect(await client.call({ op: "worktrees.gates", request })).toEqual({
+        ok: true,
+        value: { ok: true },
+      });
+      expect(await client.call({ op: "worktrees.push", request })).toMatchObject({
+        ok: false,
+        status: 307,
+      });
+      expect(calls).toEqual(
+        ["gates", "push"].map(
+          (op) => `POST /api/daemon/worktrees/${op} Bearer test-token-daemon {"path":"/w"}`,
+        ),
+      );
+    } finally {
+      server.close();
+    }
+  });
+
+  it("lets the daemon finish gates and Git hooks beyond the ordinary request timeout", async () => {
+    const timed: boolean[] = [];
+    const client = daemonClient({
+      connection: () => connection,
+      fetch: async (_url, init) => {
+        timed.push(!!init.signal);
+        return Response.json({});
+      },
+    });
+    await client.call({ op: "repos.list" });
+    for (const [op, request] of Object.entries({
+      gates: { path: "/w" },
+      push: { path: "/w" },
+      pr: { path: "/w", title: "Change" },
+      commit: { path: "/w", message: "Change", signoff: true },
+    }))
+      await client.call({ op: `worktrees.${op}`, request });
+    expect(timed).toEqual([true, false, false, false, false]);
+  });
+
   it("adds the token and passes on the daemon's answer or reason", async () => {
     const seen: [string, string | null][] = [];
     const client = daemonClient({
@@ -171,9 +226,9 @@ describe("workspace operations", () => {
       pr: { path: "/w", title: "Change", body: "", baseRef: "release/test" },
       gates: { path: "/w", gates: ["unit-tests"] },
     })) {
-      expect(daemonRequest({ op: "worktrees." + op, request })).toEqual({
+      expect(daemonRequest({ op: `worktrees.${op}`, request })).toEqual({
         method: "POST",
-        path: "/worktrees/" + op,
+        path: `/worktrees/${op}`,
         body: request,
       });
     }
@@ -196,7 +251,7 @@ describe("workspace operations", () => {
       ["pr", { title: "", body: "test" }],
     ] as const)
       expect(
-        daemonRequest({ op: "worktrees." + op, request: { path: "/w", ...fields } }),
+        daemonRequest({ op: `worktrees.${op}`, request: { path: "/w", ...fields } }),
       ).toBeUndefined();
   });
 

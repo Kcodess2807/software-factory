@@ -6,6 +6,7 @@
  * worktrees, but it can't choose a program to start, force-delete work or reach another route.
  */
 
+import { request as httpRequest } from "node:http";
 import type {
   DaemonPtySessionView,
   DaemonSessionMode,
@@ -261,17 +262,52 @@ export interface DaemonClientOptions {
   random?: () => number;
 }
 
+// Node fetch also imposes a response-header deadline. A loopback Git or gate operation can
+// exceed it. Use a dedicated HTTP socket with no timer and never follow redirects with a token.
+function postLongOperation(url: URL, init: RequestInit): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      url,
+      {
+        method: "POST",
+        agent: false,
+        timeout: 0,
+        headers: Object.fromEntries(new Headers(init.headers)),
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("error", reject);
+        res.on("end", () => {
+          resolve(
+            new Response(chunks.length ? Buffer.concat(chunks) : null, {
+              status: res.statusCode ?? 500,
+            }),
+          );
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(init.body);
+  });
+}
+
 export function daemonClient(options: DaemonClientOptions) {
   const doFetch = options.fetch ?? fetch;
   const random = options.random ?? Math.random;
   const minBackoff = options.minBackoffMs ?? 250;
   const maxBackoff = options.maxBackoffMs ?? 10_000;
 
-  function open(to: DaemonConnection, request: DaemonRequest, init: RequestInit = {}) {
+  function open(
+    to: DaemonConnection,
+    request: DaemonRequest,
+    init: RequestInit = {},
+    send = doFetch,
+  ) {
     const headers = new Headers(init.headers);
     headers.set("authorization", `Bearer ${to.token}`);
     if (request.body !== undefined) headers.set("content-type", "application/json");
-    return doFetch(new URL(`/api/daemon${request.path}`, to.url), {
+    return send(new URL(`/api/daemon${request.path}`, to.url), {
       ...init,
       method: request.method,
       headers,
@@ -285,14 +321,27 @@ export function daemonClient(options: DaemonClientOptions) {
     if (!request) return { ok: false, error: "not an operation of the workspace daemon" };
     const to = options.connection();
     if (!to) return { ok: false, error: "The workspace daemon is not running" };
+    // A gate or Git hook can take minutes. Aborting fetch would not cancel the operation.
+    const longRunning =
+      request.method === "POST" && /^\/worktrees\/(commit|gates|push|pr)$/.test(request.path);
     try {
-      const res = await open(to, request, { signal: AbortSignal.timeout(60_000) });
+      const res = await open(
+        to,
+        request,
+        longRunning ? {} : { signal: AbortSignal.timeout(60_000) },
+        longRunning ? (options.fetch ?? postLongOperation) : doFetch,
+      );
       const body = (await res.json()) as { error?: unknown } | null;
       if (res.ok) return { ok: true, value: body };
       const error = typeof body?.error === "string" ? body.error : `HTTP ${res.status}`;
       return { ok: false, error, status: res.status };
     } catch {
-      return { ok: false, error: "The workspace daemon did not answer" };
+      return {
+        ok: false,
+        error: longRunning
+          ? "Lost contact with the workspace daemon. Check the operation's outcome before retrying."
+          : "The workspace daemon did not answer",
+      };
     }
   }
 

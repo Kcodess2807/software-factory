@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -92,7 +91,6 @@ export function connectionConfig(argv: string[], defaultState: string, cwd = pro
   return {
     mode: mode as Mode,
     stateDir,
-    explicitState: values["state-dir"] !== undefined,
     origin,
     workspaceId,
     demo: values.demo === true,
@@ -127,9 +125,8 @@ export function engineLaunch(
       args: ["--state-dir", config.stateDir, ...config.coordinatorArgs],
       cwd: config.projectDir ?? dirname(config.stateDir),
     };
-  if (!project) return undefined;
-  // --local binds a store to one checkout. Never replay another project's pending work.
-  const key = createHash("sha256").update(project).digest("hex");
-  const state = config.explicitState ? config.stateDir : join(config.stateDir, "projects", key);
-  return { args: ["--agents", "--local", "--state-dir", state], cwd: project };
+  // Keep the existing Solo history accessible until an initialized checkout is selected.
+  if (!project) return { args: ["--state-dir", config.stateDir], cwd: support };
+  // The CLI binds a local store to its checkout and rejects a different checkout.
+  return { args: ["--agents", "--local", "--state-dir", config.stateDir], cwd: project };
 }

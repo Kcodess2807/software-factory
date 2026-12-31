@@ -32,7 +32,12 @@ export type WindowRecord = {
 
 export type DisplayInfo = { id: number; workArea: WindowBounds; primary?: boolean };
 
-export type WindowLayout = { v: 1; windows: WindowRecord[]; focusedId?: string };
+export type WindowLayout = {
+  v: 1;
+  windows: WindowRecord[];
+  focusedId?: string;
+  lastMainRoute?: string;
+};
 
 export interface WindowHost {
   open(window: WindowRecord): void;
@@ -152,7 +157,13 @@ export function parseLayout(value: unknown): WindowLayout {
     });
   }
   const focusedId = windows.find((w) => w.id === raw.focusedId)?.id;
-  return { v: 1, windows, ...(focusedId ? { focusedId } : {}) };
+  const lastMainRoute = safeRoute(raw.lastMainRoute);
+  return {
+    v: 1,
+    windows,
+    ...(focusedId ? { focusedId } : {}),
+    ...(lastMainRoute ? { lastMainRoute } : {}),
+  };
 }
 
 const contains = (a: WindowBounds, p: Point) =>
@@ -185,6 +196,7 @@ export function createWindowManager(options: WindowManagerOptions) {
   const layout = (): WindowLayout => ({
     v: 1,
     windows: [...windows.values()].map(copy),
+    ...(!windows.has(MAIN_WINDOW_ID) ? { lastMainRoute } : {}),
     ...(focusedId ? { focusedId } : {}),
   });
   const changed = () => options.save?.(layout());
@@ -288,7 +300,7 @@ export function createWindowManager(options: WindowManagerOptions) {
         windows.set(MAIN_WINDOW_ID, {
           id: MAIN_WINDOW_ID,
           kind: "main",
-          route: "/",
+          route: saved.lastMainRoute ?? "/",
           ...at,
           tabs: [],
         });

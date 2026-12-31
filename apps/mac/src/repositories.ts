@@ -1,5 +1,5 @@
-import { lstatSync, realpathSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { closeSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import type { BridgeResult, RepoView } from "./bridge.ts";
@@ -11,9 +11,21 @@ export function repositoryRoot(input: unknown): BridgeResult<string> {
   const path = input.startsWith("~/") ? join(homedir(), input.slice(2)) : input;
   if (!isAbsolute(path)) return { ok: false, error: "Enter an absolute repository path" };
   try {
-    const root = realpathSync(path);
-    const marker = lstatSync(join(root, ".git"));
-    if (marker.isDirectory() || marker.isFile()) return { ok: true, value: root };
+    const root = realpathSync.native(path);
+    const git = join(root, ".git");
+    const marker = lstatSync(git);
+    if (marker.isDirectory()) return { ok: true, value: root };
+    if (marker.isFile()) {
+      // Never read a whole arbitrary file into Electron's main process.
+      const fd = openSync(git, "r");
+      try {
+        const header = Buffer.alloc(9);
+        if (readSync(fd, header) === header.length && /^gitdir: \S/.test(header.toString()))
+          return { ok: true, value: root };
+      } finally {
+        closeSync(fd);
+      }
+    }
   } catch {
     // A missing or unreadable path is a picker error, not an exception across IPC.
   }
@@ -44,8 +56,8 @@ export async function recentWorktrees(base = join(homedir(), ".t3", "worktrees")
       .map((entry) => join(path, entry.name));
   for (const project of await directories(base)) {
     for (const path of await directories(project)) {
-      const marker = await stat(join(path, ".git")).catch(() => undefined);
-      if (marker?.isFile() || marker?.isDirectory()) results.push({ path, time: marker.mtimeMs });
+      const marker = await lstat(join(path, ".git")).catch(() => undefined);
+      if (marker && repositoryRoot(path).ok) results.push({ path, time: marker.mtimeMs });
     }
   }
   return results.sort((a, b) => b.time - a.time).map(({ path }) => path);

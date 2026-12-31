@@ -9,9 +9,52 @@ import {
   ENGINE_START_TIMEOUT_MS,
   type EngineStatus,
   parseReady,
+  replaceableEngine,
   type Spawn,
   superviseEngine,
 } from "../src/supervisor.ts";
+
+describe("replacing the desktop engine", () => {
+  it("coalesces overlapping reconnects and starts only the latest configuration", async () => {
+    const events: string[] = [];
+    let project = "one";
+    const engine = replaceableEngine(() => {
+      const name = project;
+      return {
+        start() {
+          events.push(`start ${name}`);
+        },
+        async stop() {
+          events.push(`stop ${name}`);
+        },
+      };
+    });
+    engine.start();
+    project = "two";
+    const first = engine.reconnect();
+    project = "three";
+    await Promise.all([first, engine.reconnect()]);
+    await engine.stop();
+    expect(events).toEqual(["start one", "stop one", "start three", "stop three"]);
+  });
+
+  it("does not launch a replacement if the app quits during the stop", async () => {
+    let starts = 0;
+    let stops = 0;
+    const engine = replaceableEngine(() => ({
+      start() {
+        starts++;
+      },
+      async stop() {
+        stops++;
+      },
+    }));
+    engine.start();
+    await Promise.all([engine.reconnect(), engine.stop()]);
+    await engine.reconnect();
+    expect([starts, stops]).toEqual([1, 1]);
+  });
+});
 
 /** A manual clock for the supervisor's timers. */
 function fakeClock() {
@@ -106,6 +149,29 @@ function setup(extra: Partial<Parameters<typeof superviseEngine>[0]> = {}) {
 const NEW = ["--ready-json", "--parent-pid", "4242"];
 const READY = (port: number, version = "0.4.0") =>
   `${JSON.stringify({ event: "ready", url: `http://127.0.0.1:${port}`, port, version })}\n`;
+
+it("falls back once on Solo initialization failure and keeps the workspace supervised", () => {
+  const failures: string[] = [];
+  const { sup, children, clock, last } = setup({
+    args: ["--agents", "--local"],
+    startupFallback: {
+      args: ["--state-dir", "/state"],
+      cwd: "/support",
+      onFailure: (reason) => failures.push(reason),
+    },
+  });
+  sup.start();
+  children[0]?.printErr("invalid project configuration\n");
+  children[0]?.exit(1);
+  expect(failures).toEqual(["invalid project configuration"]);
+  expect(children[1]?.args).toEqual(["up", "--port", "0", ...NEW, "--state-dir", "/state"]);
+  children[1]?.print(READY(5123));
+  expect(last().state).toBe("running");
+  children[1]?.exit(1);
+  clock.advance(1000);
+  expect(children[2]?.args).not.toContain("--agents");
+  expect(failures).toHaveLength(1);
+});
 
 describe("parseReady", () => {
   it("reads the JSON ready line and the old serving line", () => {

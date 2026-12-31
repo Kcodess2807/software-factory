@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -42,7 +50,7 @@ describe("repository selection", () => {
       ".",
       "",
       "  ",
-      root + "\0",
+      `${root}\0`,
       join(root, ".t3"),
       join(root, "missing"),
     ])
@@ -50,7 +58,31 @@ describe("repository selection", () => {
     expect(registerRepository(root, [], () => false).ok).toBe(false);
   });
 
-  it("selects initialized projects, prioritizes an explicit project, and separates local stores", () => {
+  it("rejects arbitrary .git files in pasted paths and recent worktrees", async () => {
+    for (const marker of [
+      "",
+      "not a git link",
+      "gitdir:",
+      "gitdir: ",
+      "gitdir: \n",
+      "prefix gitdir: /tmp",
+    ]) {
+      writeFileSync(join(tree, ".git"), marker);
+      expect(repositoryRoot(tree).ok).toBe(false);
+    }
+    expect(await recentWorktrees(join(root, ".t3/worktrees"))).toEqual([]);
+  });
+
+  it("resolves the on-disk case on case-insensitive filesystems", () => {
+    const alias = join(root, ".t3/worktrees/example/LINKED TREE");
+    if (existsSync(alias)) {
+      expect(repositoryRoot(alias)).toEqual({ ok: true, value: tree });
+      const repo = { root: tree, directLocal: true };
+      expect(registerRepository(alias, [repo], () => false)).toEqual({ ok: true, value: repo });
+    } else expect(repositoryRoot(alias).ok).toBe(false);
+  });
+
+  it("prioritizes an explicit project and retains existing Solo history when enabling agents", () => {
     const known = [{ root: tree }, { root }];
     expect(soloProject(undefined, known)).toBeUndefined();
     const init = (path: string) => {
@@ -66,9 +98,17 @@ describe("repository selection", () => {
     const launch = engineLaunch(config, false, root, tree);
     expect(launch?.cwd).toBe(tree);
     expect(launch?.args.slice(0, 3)).toEqual(["--agents", "--local", "--state-dir"]);
-    expect(launch?.args).not.toEqual(engineLaunch(config, false, root, root)?.args);
+    expect(launch.args.at(-1)).toBe(join(root, "state"));
     const explicit = connectionConfig(["--state-dir", root], root);
     expect(engineLaunch(explicit, false, root, tree)?.args.at(-1)).toBe(root);
+    expect(engineLaunch(explicit, false, tree, undefined)).toEqual({
+      args: ["--state-dir", root],
+      cwd: tree,
+    });
+    expect(engineLaunch(config, false, root, undefined).args).toEqual([
+      "--state-dir",
+      join(root, "state"),
+    ]);
   });
 
   it("leaves demo, team and attached connections out of local agent startup", () => {

@@ -70,7 +70,7 @@ Items marked **(owner)** need the owner's approval or the owner's account.
    2. Install it on `agentrail-co/software-factory` only.
    3. Check that the App has **Issues: Read and write**. The `1b` preset asks for it, because the factory comments on issues: it explains a rejected label, and keeps one status comment per run. An App created before this preset changed asks only for read; raise it in the App's settings and accept the new permission on the installation.
 5. **(owner) Branch protection on `main`.** It already requires `CI passed` (docs/ci.md); keep that. The App has to be able to merge:
-   - allow merge commits and verify the installed factory uses the merge method (`--merge` for a manual GitHub CLI merge);
+   - allow merge commits. Before enabling intake, verify the installed factory defaults to `merge` or that the workflow explicitly selects `merge`. Older builds default to `squash` and can fail on a merge-only repository. Keep intake off until the method is correct. For an authorized manual merge, use `gh pr merge <number> --merge`;
    - if pushes to `main` are restricted, add the App;
    - if you require an approving review, approve on GitHub (the factory reads GitHub reviews as approvals too).
 6. **Build what `factory up --agents` needs.** This needs Docker, is local, and needs no approval. Run it from the root of a clean checkout of `main`:

@@ -20,7 +20,7 @@ bun run --cwd apps/mac dev --project-dir "$PWD"
 
 Choose **File → Add Repository…** or **Add repository** in the local workspace. Paste an absolute path or a path starting with `~/`, drop a folder, select a recent worktree under `~/.t3/worktrees`, or use **Browse…** to see hidden folders. Confirm the folder in the sheet. The main process resolves symlinks, checks for a `.git` directory or file, and registers the canonical root once. Suggestions alone grant no access.
 
-- **Solo** runs `factory up --agents --local` in the initialized checkout. It needs a commit at HEAD and configuration from `factory init`. An explicit `--project-dir` takes priority. Otherwise the last selected initialized repository is active. The app uses a separate store per checkout under `state/projects`. Use a dedicated directory per checkout when overriding `--state-dir`. Without an initialized project, the app opens the picker and serves the workspace alone. Add the initialized checkout to start the agent engine. Check for `agents` in `GET /api/v0/health` at the engine URL in `status.json`.
+- **Solo** runs `factory up --agents --local` in the initialized checkout. It needs a commit at HEAD and configuration from `factory init`. An explicit `--project-dir` takes priority. Otherwise the first initialized repository becomes active. Adding more repositories makes them available in the workspace and leaves running agents alone. To change the active checkout, restart with `--project-dir`. On a first interactive launch without an initialized project, the picker opens over the existing Solo store. A login launch or restored layout skips the picker. Adding the first initialized checkout restarts the engine with local agents enabled. Check for `agents` in `GET /api/v0/health` at the engine URL in `status.json`.
 - **Demo** uses `factory up --demo` with an in-memory engine. Select **Use Demo Data** in the tray menu or pass `--demo`.
 - **Coordinator** runs `factory up --agents --serve-workers` with the project's team state. **Replica** attaches to a running read-only replica. The shell uses the private owner socket for both. Without a mode flag, state containing replica or coordinator metadata selects the corresponding mode.
 - **Remote** attaches to the team coordinator. Its inbox, runs and quick launch remain remote. **Open Workspace** loads the bundled UI from a separate local loopback engine with its own store. The workspace talks to this Mac's daemon. The coordinator's pages cannot call the daemon or add repositories. Use HTTPS outside loopback and private Tailscale addresses.
@@ -37,6 +37,12 @@ For an installed app, put the same arguments in the `connectionArgs` array in `s
 
 New repositories start with `directLocal: false`. The bridge defaults new sessions to `sandbox`. An OS-isolated local subscription session needs no Direct Local grant. Only choose **Allow Direct Local** for intentionally unsandboxed execution as your account. The warning applies per repository. The menu bar uses the daemon's reported trust tier. See [dogfooding](../../docs/dogfooding.md) for how subscription and API-key runs differ.
 
+### Existing Solo history
+
+Solo uses the existing `state/factory.sqlite` before and after agents start. An explicit `--state-dir` overrides that directory in both cases. Once a local engine binds a store to a checkout, start a different project with both `--project-dir` and a separate `--state-dir`. If initialization fails, the app reports the error and reopens the same store without agents. You can still use the workspace. Check that the checkout has a commit and a valid `.factory/factory.yaml`, then choose **Restart Engine** from the tray.
+
+The workspace Git operations require a matching daemon with the repository, diff, stage, unstage, signed-off commit, gates, push and draft PR routes. If an older daemon survives an upgrade, finish its sessions and choose **Stop AgentRail and All Sessions…** before relaunching. A missing route or rejected sign-off must be resolved by updating the daemon. Do not retry a commit without its requested sign-off.
+
 ## Windows, sessions and files
 
 The menu bar shows the inbox count. Click it or press Option+Space to open the popover. Open restores the primary window's route. Selecting a notification, run or session opens its own target. Right-click the tray for **Open Workspace**, **Restart Engine** or **Show Log**. Closing a window leaves the app running.
@@ -47,7 +53,7 @@ By default, quitting stops the engine and leaves reattachable daemon sessions ru
 
 ## Package, sign and verify
 
-The Mac target is Apple silicon, macOS 14 or later. With neither signing variable set, the following commands create an ad-hoc build for local testing. Do not distribute it.
+The Mac target is Apple silicon, macOS 14 or later. With all signing and update variables unset, the following commands create an ad-hoc build for local testing. Do not distribute it.
 
 ```sh
 bun run --cwd apps/mac build --dir    # app only
@@ -56,7 +62,7 @@ bun run --cwd apps/mac build          # app, DMG and updater ZIP
 
 `electron:package` is an alias for `build`. Output is under `apps/mac/build/electron/`. The app includes the compiled CLI, its `factory-net` Git proxy, web assets and release settings. Packaging never publishes artifacts.
 
-For a release, install the Developer ID Application certificate and store notarization credentials in Keychain with `xcrun notarytool store-credentials`. Set both variables. Omit the certificate type prefix from `CSC_NAME`.
+For a release, install the Developer ID Application certificate and store notarization credentials in Keychain with `xcrun notarytool store-credentials`. Set both variables. Remove legacy signing variables, including `ELECTROBUN_DEVELOPER_ID` and `MAC_NOTARY_PROFILE`. Blank or incomplete signing settings fail the build. Omit the certificate type prefix from `CSC_NAME`.
 
 ```sh
 export CSC_NAME="Example Organization (TEAMID)"
