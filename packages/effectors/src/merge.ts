@@ -215,7 +215,7 @@ export async function merge(context: Context) {
   if (!approval.bindsTo.some(({ name, hash }) => name === change.name && hash === change.hash))
     return fail("stale_approval", "The approval does not bind this change");
 
-  const method = request.params.method ?? "squash";
+  const method = request.params.method ?? "merge";
   if (method !== "merge" && method !== "squash" && method !== "rebase")
     return fail("invalid_params", "The merge method must be merge, squash, or rebase");
 

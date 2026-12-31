@@ -8,7 +8,7 @@ import {
   diffStat,
   touchedPaths,
 } from "../src/index.ts";
-import { BASE_SHA, contextFor, file, gate, HEAD_SHA, makeChange } from "./support.ts";
+import { BASE_SHA, contextFor, fakeReader, file, gate, HEAD_SHA, makeChange } from "./support.ts";
 
 describe("builtin.diff_limits", () => {
   const evaluator = createDiffLimitsEvaluator();
@@ -32,6 +32,52 @@ describe("builtin.diff_limits", () => {
       summary: "+38 −6 in 2 files",
       metrics: { files: 2, lines: 44, added: 38, removed: 6 },
     });
+  });
+
+  it("warns on removed tests and newly skipped tests, keeping the real head line numbers", async () => {
+    const change = makeChange({
+      files: [
+        file("test/old.js", 0, 2, { status: "removed" }),
+        file("src/app.spec.ts", 4, 1),
+        file("src/other.test.ts", 0, 3, { status: "removed" }),
+        file("src/app.ts", 1),
+      ],
+    });
+    const reader = fakeReader(
+      {},
+      `diff --git a/src/app.spec.ts b/src/app.spec.ts
+--- a/src/app.spec.ts
++++ b/src/app.spec.ts
+@@ -1,2 +8,4 @@
+-test.skip("old")
+ it.skip("existing")
++test.skip("new")
++xit("disabled")
++xdescribe ("suite")
+@@ -6,0 +18 @@
++describe.skip("disabled")
+diff --git a/src/app.ts b/src/app.ts
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -0,0 +1 @@
++list.skip(1)
+`,
+    );
+    for (const max_files of [2, 4]) {
+      const outcome = await evaluator.evaluate(
+        contextFor(limits({ max_files }), change, { reader }),
+      );
+      expect(outcome.result).toBe(max_files === 2 ? "fail" : "pass");
+      const warnings = outcome.findings?.filter((f) =>
+        f.message.startsWith("Possible test tampering"),
+      );
+      expect(warnings?.map((f) => [f.path, f.line])).toEqual([
+        ["test/old.js", undefined],
+        ["src/other.test.ts", undefined],
+        ...[9, 10, 11, 18].map((line) => ["src/app.spec.ts", line]),
+      ]);
+      expect(warnings?.every((f) => f.severity === "medium")).toBe(true);
+    }
   });
 
   it("a limit is inclusive: exactly at the limit passes, one over fails", async () => {

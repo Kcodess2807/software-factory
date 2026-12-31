@@ -667,6 +667,20 @@ describe("decisions by a person", () => {
     expect(summary.autoApproval.allowed).toBe(false);
   });
 
+  it("does not waive missing evaluators, errors or timeouts", async () => {
+    for (const outcome of [undefined, errored(), fail("Command timed out")]) {
+      const h = harness(
+        outcome ? [fakeEvaluator("builtin.fail_to_pass", "static", [outcome])] : [],
+      );
+      const gates = [
+        gate("fail_to_pass", { kind: "builtin.fail_to_pass", enforcement: "soft_mandatory" }),
+      ];
+      const summary = await run(h, h.input(gates, { waivers: [waiver()] }));
+      expect(summary.outcome).toBe(outcome?.result === "fail" ? "failed" : "error");
+      expect(done(summary, "fail_to_pass").effect).toBe("blocks");
+    }
+  });
+
   it("ignores a waiver made on another artifact version", async () => {
     const { h, gates } = setup();
     const summary = await run(h, h.input(gates, { waivers: [waiver({ artifactHash: sha("9") })] }));

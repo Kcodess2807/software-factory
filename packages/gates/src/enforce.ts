@@ -18,21 +18,27 @@ import type {
 export const isMandatory = (enforcement: Enforcement) =>
   enforcement === "soft_mandatory" || enforcement === "hard_mandatory";
 
+// Timeouts are recorded as failures, including on older logs with no separate
+// timeout field. They and evaluator errors provide no verdict to waive.
+export function timedOutFailure(result: RecordedResult, summary?: string) {
+  return result === "fail" && /\b(?:timed out|timeout)\b/i.test(summary ?? "");
+}
+
 /**
  * | enforcement    | pass   | fail, error or inconclusive                 |
  * | -------------- | ------ | ------------------------------------------- |
  * | shadow         | passed | recorded: no effect on the pass             |
  * | advisory       | passed | advisory: shown, and no auto-approval       |
- * | soft_mandatory | passed | blocks, or waived if a person waived it     |
+ * | soft_mandatory | passed | blocks, except a waived verdict             |
  * | hard_mandatory | passed | blocks; there is no waiver                  |
  *
- * A timeout arrives here as a `fail`, and an `error` only after its one retry. A person's
+ * Errors and timeouts cannot be waived. A timeout arrives here as a `fail`. A person's
  * answer to an inconclusive result replaces it before the table is read.
  */
 export function effectOf(
   enforcement: Enforcement,
   result: RecordedResult,
-  decisions: { waiver?: GateWaiver; resolution?: InconclusiveResolution } = {},
+  decisions: { waiver?: GateWaiver; resolution?: InconclusiveResolution; timedOut?: boolean } = {},
 ): { effectiveResult: RecordedResult; effect: GateEffect } {
   const effectiveResult =
     result === "inconclusive" && decisions.resolution ? decisions.resolution.resolution : result;
@@ -43,7 +49,13 @@ export function effectOf(
     case "advisory":
       return { effectiveResult, effect: "advisory" };
     case "soft_mandatory":
-      return { effectiveResult, effect: decisions.waiver ? "waived" : "blocks" };
+      return {
+        effectiveResult,
+        effect:
+          decisions.waiver && effectiveResult !== "error" && !decisions.timedOut
+            ? "waived"
+            : "blocks",
+      };
     case "hard_mandatory":
       return { effectiveResult, effect: "blocks" };
   }
@@ -68,6 +80,8 @@ export function decideOutcome(results: readonly GateRunResult[]): {
     const first = blocking.find((b) => b.effectiveResult === result);
     if (first) return { outcome: OUTCOME_OF[result], stoppedAt: first.gate, blocking };
   }
+  const missing = results.find((r) => r.status === "not_run" && isMandatory(r.enforcement));
+  if (missing) return { outcome: "error", stoppedAt: missing.gate, blocking };
   return { outcome: "satisfied", blocking };
 }
 

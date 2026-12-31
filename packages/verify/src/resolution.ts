@@ -1,7 +1,7 @@
 /**
  * How a verify-only run ends (docs/phase-1/plan.md, Wave 2 decisions): a merge or a close
  * observed on the forge. `change.resolved` records what happened; a `run.status_changed` ends
- * the run (merged → `succeeded`, closed → `rejected`). The poller, a webhook and an Action can
+ * the run (verified merge → `succeeded`, unverified merge → `failed`, closed → `rejected`). The poller, a webhook and an Action can
  * all report the same resolution and it lands once: a resolution already in the run's events is
  * recognized whoever observed it (R1 finding VER-04), and only a missing terminal status change
  * is added. The first observer's details are the ones kept.
@@ -14,7 +14,7 @@ import { verifyRunIdFor } from "./ids.ts";
 import { withRunLock } from "./lock.ts";
 import type { VerifyFact, VerifyLog } from "./log.ts";
 import { localPeriod } from "./periods.ts";
-import { FINAL, runStateOf } from "./state.ts";
+import { effectiveOutcome, FINAL, runStateOf } from "./state.ts";
 
 type PullRequestResolutionFields = {
   /** "owner/name". */
@@ -44,7 +44,7 @@ type ActionResolution = Omit<PullRequestResolutionFields, "headSha"> & {
 
 export type ResolveOutcome =
   /** The facts were appended, or had been already (same keys). */
-  | { status: "resolved"; runId: string; to: "succeeded" | "rejected" | "unchanged" }
+  | { status: "resolved"; runId: string; to: "succeeded" | "failed" | "rejected" | "unchanged" }
   /** The factory never verified this PR, so there is no run to end. */
   | { status: "no_run"; runId: string };
 
@@ -101,17 +101,14 @@ async function resolveLocked(
   const state = runStateOf(events);
   if (!state.created) return { ok: true, value: { status: "no_run", runId } };
 
-  const artifact =
-    input.observedVia === "action"
-      ? events.findLast(
-          (e) =>
-            e.type === "artifact.recorded" &&
-            e.typeVersion === 1 &&
-            e.payload.manifest.type === "git/pull_request" &&
-            e.payload.manifest.git !== undefined &&
-            (input.headSha === undefined || e.payload.manifest.git.commit === input.headSha),
-        )
-      : undefined;
+  const artifact = events.findLast(
+    (e) =>
+      e.type === "artifact.recorded" &&
+      e.typeVersion === 1 &&
+      e.payload.manifest.type === "git/pull_request" &&
+      e.payload.manifest.git !== undefined &&
+      (input.headSha === undefined || e.payload.manifest.git.commit === input.headSha),
+  );
   const manifest =
     artifact?.type === "artifact.recorded" && artifact.typeVersion === 1
       ? artifact.payload.manifest
@@ -151,7 +148,18 @@ async function resolveLocked(
     });
   const from = state.status ?? "queued";
   const final = FINAL.has(from);
-  const to = resolution.resolution === "merged" ? "succeeded" : "rejected";
+  // Observing a merge is a forge fact. Success also needs proof for the very
+  // head that merged, never a prior green pass or a caller-supplied hash alone.
+  const pass = state.history.at(-1);
+  const verified =
+    manifest &&
+    manifest.hash === state.current &&
+    manifest.hash === resolution.artifactHash &&
+    pass?.artifactHash === manifest.hash &&
+    pass.completed &&
+    effectiveOutcome(pass.completed.outcome, pass, state.waivers, state.resolutions).outcome ===
+      "satisfied";
+  const to = resolution.resolution === "closed" ? "rejected" : verified ? "succeeded" : "failed";
   if (!final) {
     facts.push({
       key: `${base}:status`,
@@ -164,11 +172,14 @@ async function resolveLocked(
         runId,
         from,
         to,
-        reason: resolution.resolution === "merged" ? "change_merged" : "change_closed",
+        reason:
+          to === "failed" ? "gate_error" : to === "succeeded" ? "change_merged" : "change_closed",
         detail:
-          resolution.resolution === "merged"
-            ? "The pull request was merged."
-            : "The pull request was closed without merging.",
+          to === "failed"
+            ? "The pull request merged without a satisfied gate pass for this head."
+            : to === "succeeded"
+              ? "The pull request was merged."
+              : "The pull request was closed without merging.",
       },
     });
   }

@@ -1,6 +1,7 @@
 /** Command-line options of `factory baseline`. */
 
 export interface BaselineArgs {
+  help?: boolean;
   /** The repository directory; default the current directory. */
   dir: string | undefined;
   /** The commit to check: a branch, tag or commit; default HEAD. */
@@ -46,7 +47,7 @@ export function parseBaselineArgs(argv: readonly string[]): BaselineParsed {
     switch (flag) {
       case "-h":
       case "--help":
-        return "help";
+        return { ok: true, args: { ...args, help: true } };
       case "--ref": {
         const v = value();
         // A revision for `git rev-parse`, never an option

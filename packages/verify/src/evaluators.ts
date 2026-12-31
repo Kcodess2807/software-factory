@@ -67,7 +67,7 @@ export type VerifierSettings = {
   gitAuth?: GitAuth;
   /** Docker container names start with this (default "agentrail-verifier"). */
   containerPrefix?: string;
-  /** A verified gitleaks executable, needed by secret_scan with local isolation. */
+  /** Optional pinned gitleaks executable, before local PATH and Docker discovery. */
   gitleaksPath?: string;
   /** Replaces the verifier sandbox entirely (tests, other adapters). */
   provider?: VerifierProvider;
@@ -209,6 +209,23 @@ export function judgeEvaluator(judge: JudgeAccess): GateEvaluator {
   return judge.passWhen ? evaluator : checkPassWhenFirst(evaluator);
 }
 
+// The Bun starter image preinstalls dependencies under /opt/factory-ci. A local
+// verifier also gets a clean checkout, but no image. Install from that revision's
+// lockfile without lifecycle scripts, never from the caller's dirty node_modules.
+const bunImageSetup =
+  "(cd /opt/factory-ci && find . -name node_modules -prune -type d | tar -cf - -T -) | tar -xf -";
+
+function localRunner(spec: RunnerSpec): RunnerSpec {
+  if (!spec.setup?.length) return spec;
+  return {
+    ...spec,
+    setup: spec.setup.map((step) => {
+      if (step !== bunImageSetup) return step;
+      return "if [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --frozen-lockfile --ignore-scripts; fi";
+    }),
+  };
+}
+
 /**
  * The verifier provider for one verification. `runner` is the plan's runner, used when a gate
  * names none; `runners` are the base revision's `.factory/runners`.
@@ -230,7 +247,7 @@ export function buildVerifier(input: {
       if (chosen === undefined) return {};
       const spec = input.runners[chosen];
       if (!spec) throw new Error(`runner ${chosen} is not in .factory/runners`);
-      return spec;
+      return isolation === "local" ? localRunner(spec) : spec;
     },
     ...(settings.gitAuth ? { gitAuth: settings.gitAuth } : {}),
     ...(settings.gitleaksPath ? { gitleaksPath: settings.gitleaksPath } : {}),

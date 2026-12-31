@@ -217,7 +217,8 @@ it("LED-02: a merge at a different SHA counts the unseen edit when only headSha 
     headSha: "e".repeat(40),
     observedVia: "action",
   });
-  expect(merge).toMatchObject({ value: { to: "succeeded" } });
+  // The ledger records the unseen edit, but this run never verified the merged head.
+  expect(merge).toMatchObject({ value: { to: "failed" } });
   const [entry] = await source.ledger();
   expect(entry?.outcome.value).toBe("accepted_after_edits");
 });

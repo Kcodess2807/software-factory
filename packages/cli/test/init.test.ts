@@ -152,7 +152,7 @@ describe("factory init", () => {
           expect(has(`agents/${agent}.md`)).toBe(mode === "full");
         if (mode !== "full") return;
 
-        // The agent workflow compiles as the engine compiles it: the overlay on the built-in
+        // The agent workflow compiles as the engine compiles it: a copy of the built-in
         // template, with this repository's gates on implement, and the three agents.
         const compiled = await compileRepo(repo);
         if (!compiled.ok) throw new Error(JSON.stringify(compiled.error, null, 2));
@@ -160,8 +160,8 @@ describe("factory init", () => {
         expect(dev?.pin.version).toBe(2);
         expect(dev?.source).toEqual({
           file: ".factory/workflows/dev.issue-to-pr.yaml",
-          extends: "dev.issue-to-pr@1",
         });
+        expect(dev?.definition.spec.gates).toBeUndefined();
         expect(Object.keys(dev?.agents ?? {}).sort()).toEqual(["implement", "plan", "triage"]);
         const implement = dev?.definition.spec.stages.find((s) => s.id === "implement");
         const gates = implement && "gates" in implement ? (implement.gates ?? []) : [];
@@ -247,7 +247,7 @@ describe("factory init", () => {
     );
   });
 
-  it("writes the issue intake, an overlay on dev.issue-to-pr@1 and the default agents", async () => {
+  it("writes the issue intake, a standalone dev.issue-to-pr and the default agents", async () => {
     const repo = repoOf(GO_REPO);
     const out = await runAsync(["init"], {
       cwd: repo.dir,
@@ -262,6 +262,7 @@ describe("factory init", () => {
       "gates/diff_limits.yaml",
       "gates/fail_to_pass.yaml",
       "gates/lint.yaml",
+      "gates/post_merge_ci.yaml",
       "gates/protected_paths.yaml",
       "gates/secret_scan.yaml",
       "gates/tests.yaml",
@@ -269,6 +270,7 @@ describe("factory init", () => {
       "policy/protected-paths.txt",
       "runners/default.yaml",
       "workflows/dev.issue-to-pr.yaml",
+      "workflows/verify.precheck.yaml",
       "workflows/verify.pull-request.yaml",
     ]);
     const factory = read(repo, ".factory/factory.yaml");
@@ -279,14 +281,13 @@ describe("factory init", () => {
     expect(factory).toContain("workflow: dev.issue-to-pr");
     expect(factory).toContain("type: github.pull_request");
     expect(factory).toContain("harness: claude-code");
-    // The run's limits are in the overlay: a workflow's defaults override factory.yaml's, and the
-    // template sets all three, so a limits line in factory.yaml would never apply.
     expect(factory).not.toContain("limits:");
     const dev = read(repo, ".factory/workflows/dev.issue-to-pr.yaml");
-    expect(dev).toContain(
-      "  defaults:\n    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }\n",
-    );
-    expect(dev).toContain("extends: dev.issue-to-pr@1");
+    expect(dev).toContain("max_minutes: 45");
+    expect(dev).toContain("max_gate_retries: 2");
+    expect(dev).not.toContain("extends:");
+    expect(out.stdout).toContain("docker image inspect");
+    expect(out.stdout).toContain("--workflow verify.precheck");
     expect(dev).toContain("version: 2");
     expect(dev).toContain("        - tests\n        - typecheck\n        - lint\n");
     expect(read(repo, ".factory/runners/default.yaml")).toContain('test: "go test ./..."');

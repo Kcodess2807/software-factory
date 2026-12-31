@@ -3,7 +3,7 @@
  * (factory.yaml, workflows/verify.pull-request.yaml, gates/, runners/), cut down to what a
  * repository needs on day one and filled in with its own commands.
  *
- * Without `--verify-only`, also the agent workflow: an issue intake source, a small overlay on the
+ * Without `--verify-only`, also the agent workflow: an issue intake source, a standalone copy of the
  * built-in `dev.issue-to-pr@1` template (workflows/dev.issue-to-pr.yaml) with this repository's
  * gates, and the default agents (agents/*.md, embedded in @agentrail/agent-stage).
  *
@@ -12,6 +12,8 @@
  * errors and no warnings, and that the agent workflow compiles.
  */
 import { DEFAULT_AGENT_FILES, DEFAULT_AGENTS } from "@agentrail/agent-stage";
+import { devIssueToPrTemplate } from "@agentrail/workflow";
+import { stringify } from "yaml";
 import type { Stack } from "./detect.ts";
 
 export interface InitInput {
@@ -182,71 +184,46 @@ ${gateList(selectedGates(input), "        ")}
 `;
 }
 
+// Overlay maps merge by key, so extending v1 would retain its inline gate
+// definitions, silently overriding edits to the shared files. Materialize the
+// built-in once instead and leave all of the change gates to ../gates/.
 function devWorkflow(input: InitInput): string {
-  const gates = selectedGates(input);
-  const commandNote = gates.some((g) => ["tests", "typecheck", "lint"].includes(g))
-    ? " The commands they run are in\n      # ../runners/default.yaml (verify_commands), filled in from what `factory init` found."
-    : " No test, lint or type-check command was\n      # found: add them to ../runners/default.yaml, then add their gates here.";
-  return `# Issue to pull request, for this repository. It extends the built-in template
-# dev.issue-to-pr@1, and only says what differs from it: maps merge by key, stages by \`id\`.
-# \`factory explain dev.issue-to-pr\` prints the whole workflow and where each value comes from.
-#
-#   triage     an agent classifies the issue and sets its risk (low, medium, high)
-#   plan       for medium and high risk, an agent writes a short plan...
-#   plan_review  ...that the requester approves before any code is written
-#   implement  an agent changes the code in a sandbox; the gates below check it, and a failing
-#              gate goes back to the agent with what failed, at most twice
-#   open_pr    the factory opens a draft pull request
-#   review     a person approves exactly the change the gates checked
-#   merge      the factory merges it
-#
-# The agents are Markdown files in ../agents/ (triage.md, plan.md, implement.md): edit them to
-# change what each agent does. \`factory simulate --title "…"\` walks this workflow without running
-# anything.
-#
-# This is version 2 so it doesn't replace the built-in version 1 it extends; a run uses the
-# highest version.
+  const workflow = devIssueToPrTemplate();
+  workflow.metadata.version = 2;
+  const spec = workflow.spec;
+  const implement = spec.stages.find((stage) => stage.id === "implement");
+  if (implement?.kind !== "agent" || !spec.approvals?.review || !spec.approvals.review_high)
+    throw new Error("Unexpected built-in dev.issue-to-pr template");
+  implement.gates = selectedGates(input);
+  delete spec.gates;
+  spec.defaults = {
+    ...spec.defaults,
+    limits: { max_cost_usd: 15, max_minutes: 45, max_gate_retries: 2 },
+  };
+  for (const policy of [spec.approvals.review, spec.approvals.review_high]) {
+    policy.exclude = ["agent", "last_pusher"];
+    policy.count = 1;
+  }
+  return `# Based on dev.issue-to-pr@1. Both workflows read changes to ../gates/ directly.
+# The implement stage retries failed checks at most twice. Agent time excludes
+# approval waits. Each agent's max_turns is set in ../agents/.
+# Solo review allows the requester to approve. For team use, exclude requester
+# and run_initiator too, and require two people for review_high.
+# Use factory explain dev.issue-to-pr to see where each setting comes from.
+${stringify(workflow, { lineWidth: 100 })}`;
+}
+
+const PRECHECK = `# Quick local check (target <5s). No runner, model or forge required.
+# This is a preview only. The full workflows still run all mandatory gates.
 apiVersion: factory/v1beta1
 kind: WorkflowTemplate
-metadata:
-  name: dev.issue-to-pr
-  domain: software
-  version: 2
-  description: An issue, triaged, planned when risky, implemented by an agent, gated, reviewed and merged.
-extends: dev.issue-to-pr@1
+metadata: { name: verify.precheck, domain: software, version: 1 }
 spec:
-  # The limits a run stops at: dollars, minutes of agent time (not time waiting for you), and how
-  # many times a failing gate goes back to the agent. They're here, not in factory.yaml, because a
-  # workflow's own defaults override the factory's, and the template sets all three.
-  defaults:
-    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }
-
   stages:
-    - id: implement
-      # The gates the change must pass, cheapest first.${commandNote}
-      gates:
-${gateList(gates, "        ")}
-      # The template has two more, left out until they have what they need:
-      #   required_checks  waits for this repository's CI. Name the checks in spec.gates:
-      #                      required_checks: { checks: ["<your CI check>"] }
-      #   ai_review        a review against rubrics/code.md by a model from a different vendor
-      #                    than the agent's; it needs a judge model configured.
-
-  # The template's protected_paths gate lists .factory/** and .github/workflows/**; this adds
-  # the globs in ../policy/protected-paths.txt, which the verify.pull-request workflow uses too.
-  gates:
-    protected_paths: { paths_file: policy/protected-paths.txt }
-
-  # Solo mode. You label the issue and you review the agent's change, so the reviews can't
-  # exclude the requester or the run's initiator: that would be you. The agent, and the bot that
-  # pushed for it, still never approve. High risk needs one approver here instead of two. On a
-  # team, delete this block: the template's reviews then exclude the requester and the initiator,
-  # and high risk needs two approvers.
-  approvals:
-    review: { exclude: [agent, last_pusher] }
-    review_high: { count: 1, exclude: [agent, last_pusher] }
+    - id: precheck
+      kind: gate
+      gates: [protected_paths, diff_limits]
 `;
-}
 
 function gateFiles(input: InitInput): TemplateFile[] {
   const files: TemplateFile[] = [
@@ -533,6 +510,16 @@ export function initFiles(input: InitInput): TemplateFile[] {
       ? []
       : [
           { path: "workflows/dev.issue-to-pr.yaml", content: devWorkflow(input) },
+          { path: "workflows/verify.precheck.yaml", content: PRECHECK },
+          {
+            path: "gates/post_merge_ci.yaml",
+            content: `# Watch the merge commit's CI after a merge on the forge.
+apiVersion: factory/v1beta1
+kind: Gate
+metadata: { name: post_merge_ci }
+spec: { kind: builtin.required_checks, timeout: 30m, enforcement: advisory }
+`,
+          },
           ...DEFAULT_AGENTS.map((name) => ({
             path: `agents/${name}.md`,
             content: DEFAULT_AGENT_FILES[name],

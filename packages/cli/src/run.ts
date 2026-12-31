@@ -66,7 +66,11 @@ function stageTransition(event: FactoryEvent) {
     case "stage.skipped":
       return { stage: event.payload.stage, status: "skipped" };
     case "stage.completed":
-      return { stage: event.payload.stage, status: event.payload.outcome };
+      return {
+        stage: event.payload.stage,
+        status: event.payload.outcome,
+        error: event.payload.error,
+      };
   }
 }
 
@@ -131,12 +135,13 @@ export async function runCommand(args: RunArgs, rt: RunRuntime): Promise<number>
         const transition = stageTransition(event);
         if (!transition) continue;
         seen.add(event.id);
-        const { stage, status } = transition;
-        if (args.json) json({ type: "stage", runId, stage, status });
+        const { stage, status, error } = transition;
+        if (args.json) json({ type: "stage", runId, stage, status, error });
         else {
           const iteration = stage.iteration === undefined ? "" : ` i${stage.iteration}`;
           const branch = stage.branch === undefined ? "" : ` ${stage.branch}`;
-          rt.out(`Stage ${stage.id}#${stage.attempt}${iteration}${branch} ${status}\n`);
+          const reason = error ? ` (${error.code}): ${error.message}` : "";
+          rt.out(`Stage ${stage.id}#${stage.attempt}${iteration}${branch} ${status}${reason}\n`);
         }
       }
 
