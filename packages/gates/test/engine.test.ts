@@ -8,7 +8,7 @@ import type {
   GateRunDone,
   GateRunResult,
 } from "../src/index.ts";
-import { runGatePass } from "../src/index.ts";
+import { createPolicyEvaluator, runGatePass } from "../src/index.ts";
 import {
   ARTIFACT,
   BASE_SHA,
@@ -665,6 +665,42 @@ describe("decisions by a person", () => {
     expect(h.events[1]?.payload).toMatchObject({ gate: "fail_to_pass", result: "fail" });
     // A person overrode a check, so a person also approves.
     expect(summary.autoApproval.allowed).toBe(false);
+  });
+
+  it("does not waive missing evaluators, errors or timeouts", async () => {
+    for (const outcome of [undefined, errored(), fail("Head tests timed out")]) {
+      const h = harness(
+        outcome ? [fakeEvaluator("builtin.fail_to_pass", "static", [outcome])] : [],
+      );
+      const gates = [
+        gate("fail_to_pass", { kind: "builtin.fail_to_pass", enforcement: "soft_mandatory" }),
+      ];
+      const summary = await run(h, h.input(gates, { waivers: [waiver()] }));
+      expect(summary.outcome).toBe(outcome?.result === "fail" ? "failed" : "error");
+      expect(done(summary, "fail_to_pass").effect).toBe("blocks");
+    }
+  });
+
+  it("honours waivers when a failure merely mentions a timeout", async () => {
+    for (const message of [
+      "Changes to timeout settings need review",
+      "Check did not pass: timeout",
+      "The parser timed out in a prior run",
+      "Timed out after 1s",
+    ]) {
+      const h = harness([createPolicyEvaluator()]);
+      const gates = [
+        gate("limits", {
+          kind: "policy",
+          enforcement: "soft_mandatory",
+          pass_when: "false",
+          message,
+        }),
+      ];
+      const summary = await run(h, h.input(gates, { waivers: [waiver({ gate: "limits" })] }));
+      expect(summary.outcome).toBe("satisfied");
+      expect(done(summary, "limits")).toMatchObject({ timedOut: false, effect: "waived" });
+    }
   });
 
   it("ignores a waiver made on another artifact version", async () => {

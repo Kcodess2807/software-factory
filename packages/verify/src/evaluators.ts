@@ -17,6 +17,7 @@
  * itself, so `factory gate run` and `factory up --verify` both get it (R1 finding JDG-01), and
  * compiles the expression before the model is called: a broken `pass_when` costs no tokens.
  */
+
 import { type CheckedProgram, compile, evaluate, gateResultVariables } from "@agentrail/cel";
 import type { RunnerSpec } from "@agentrail/contracts";
 import {
@@ -50,6 +51,7 @@ import {
   secretScanEvaluator,
 } from "@agentrail/verifier";
 import type { GitAuth } from "./git-tree.ts";
+import { localRunner } from "./runner-setup.ts";
 
 export type JudgeAccess = {
   /** Reaches models through @agentrail/model-proxy (`createProxyJudgeModel`) or a fake. */
@@ -67,7 +69,7 @@ export type VerifierSettings = {
   gitAuth?: GitAuth;
   /** Docker container names start with this (default "agentrail-verifier"). */
   containerPrefix?: string;
-  /** A verified gitleaks executable, needed by secret_scan with local isolation. */
+  /** Optional pinned gitleaks executable, before local PATH and Docker discovery. */
   gitleaksPath?: string;
   /** Replaces the verifier sandbox entirely (tests, other adapters). */
   provider?: VerifierProvider;
@@ -230,7 +232,7 @@ export function buildVerifier(input: {
       if (chosen === undefined) return {};
       const spec = input.runners[chosen];
       if (!spec) throw new Error(`runner ${chosen} is not in .factory/runners`);
-      return spec;
+      return isolation === "local" ? localRunner(spec) : spec;
     },
     ...(settings.gitAuth ? { gitAuth: settings.gitAuth } : {}),
     ...(settings.gitleaksPath ? { gitleaksPath: settings.gitleaksPath } : {}),

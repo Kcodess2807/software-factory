@@ -1,6 +1,6 @@
 /**
  * How a verify-only run ends: a merge or a close becomes `change.resolved` plus the run's final
- * status change (merged → succeeded, closed → rejected), recorded once whoever reports it.
+ * status change (verified merge → succeeded, unverified merge → failed, closed → rejected).
  */
 import { type FactoryEvent, validate } from "@agentrail/contracts";
 import { projectLedger } from "@agentrail/ledger";
@@ -91,6 +91,43 @@ describe("resolvePullRequest", () => {
 
     const [entry] = projectLedger(log.events);
     expect(entry?.outcome.value).toBe("accepted_untouched");
+  });
+
+  it("records the actual merge but fails verification without proof for that head", async () => {
+    const { log, artifactHash } = await verifiedRun();
+    const result = await resolvePullRequest(log, {
+      repo: SLUG,
+      number: 7,
+      resolution: "merged",
+      headSha: "a".repeat(40),
+      artifactHash,
+      observedVia: "poll",
+    });
+    expect(result).toMatchObject({ ok: true, value: { to: "failed" } });
+    expect(log.events.at(-2)?.type).toBe("change.resolved");
+    expect(lastStatus(log.events)).toBe("failed");
+  });
+
+  it("rejects a satisfied pass with missing results even for the exact head that merged", async () => {
+    const { log, head, artifactHash } = await verifiedRun();
+    const result = await resolvePullRequest(
+      {
+        ...log,
+        async runEvents(id) {
+          return (await log.runEvents(id)).filter((e) => e.type !== "gate.result_recorded");
+        },
+      },
+      {
+        repo: SLUG,
+        number: 7,
+        resolution: "merged",
+        headSha: head,
+        artifactHash,
+        observedVia: "poll",
+      },
+    );
+    expect(result).toMatchObject({ ok: true, value: { to: "failed" } });
+    expect(lastStatus(log.events)).toBe("failed");
   });
 
   it("records an Action resolution using the latest recorded head when omitted", async () => {

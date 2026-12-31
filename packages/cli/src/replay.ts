@@ -16,8 +16,12 @@
  * unprojected, and don't fail the check.
  */
 
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import type { EventStore } from "@agentrail/store";
 import {
   memoryBlobStore,
@@ -185,10 +189,69 @@ function formatReplay(r: ReplayResult): string {
   return `${lines.join("\n")}\n`;
 }
 
+/** Explicit state always wins. Keep the ordinary store first for existing projects.
+ * Explain can also look up a specific run in the local store when both exist. */
+export function diagnosticDirs(cwd: string, args: Pick<ReplayArgs, "dir" | "stateDir">) {
+  if (args.stateDir) return [resolve(cwd, args.stateDir)];
+  const base = defaultStateDir(resolve(cwd, args.dir ?? "."));
+  const existing = [base, join(base, "local")].filter((dir) =>
+    existsSync(resolveDefaultStorePath(dir)),
+  );
+  return existing.length ? existing : [base];
+}
+
+// The store driver asks for an exclusive lock even for a read. With a live WAL
+// writer SQLite's online backup can still read a consistent committed snapshot.
+// Never copy a changing database and its journal separately, or bypass a lock.
+export async function diagnosticStore(open: StoreRuntime["openStore"], path: string) {
+  const result = await openStoreReadOnly(open, path);
+  if (result.ok || !existsSync(`${path}-wal`)) return result;
+  let dir: string | undefined;
+  try {
+    dir = await mkdtemp(join(tmpdir(), "factory-read-"));
+    await promisify(execFile)(
+      "sqlite3",
+      ["-batch", "-readonly", "-init", "/dev/null", path, ".backup snapshot.sqlite"],
+      {
+        cwd: dir,
+        timeout: 10000,
+        env: { PATH: process.env.PATH },
+      },
+    );
+    // Backup preserves WAL mode. The exclusive read-only driver cannot create
+    // sidecars on a fresh snapshot, so change only the private copy's mode.
+    await promisify(execFile)(
+      "sqlite3",
+      ["-batch", "-init", "/dev/null", "snapshot.sqlite", "PRAGMA journal_mode=DELETE"],
+      { cwd: dir, env: { PATH: process.env.PATH } },
+    );
+    const snapshot = await openStoreReadOnly(open, join(dir, "snapshot.sqlite"));
+    if (!snapshot.ok) return snapshot;
+    const scratch = dir;
+    dir = undefined;
+    const store = snapshot.store;
+    return {
+      ok: true as const,
+      store: {
+        ...store,
+        async close() {
+          try {
+            await store.close();
+          } finally {
+            await rm(scratch, { recursive: true, force: true });
+          }
+        },
+      },
+    };
+  } catch {
+    return result;
+  } finally {
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+}
+
 export async function replayCommand(args: ReplayArgs, rt: StoreRuntime): Promise<number> {
-  const dir = args.stateDir
-    ? resolve(rt.cwd, args.stateDir)
-    : defaultStateDir(resolve(rt.cwd, args.dir ?? "."));
+  const dir = diagnosticDirs(rt.cwd, args)[0] as string;
   const path = resolveDefaultStorePath(dir);
   // Opening a store creates it; only one that already exists can be replayed.
   if (!existsSync(path)) {
@@ -197,7 +260,7 @@ export async function replayCommand(args: ReplayArgs, rt: StoreRuntime): Promise
     );
     return REPLAY_EXIT.unreadable;
   }
-  const opened = await openStoreReadOnly(rt.openStore, path);
+  const opened = await diagnosticStore(rt.openStore, path);
   if (!opened.ok) {
     rt.err(refusalMessage("replay", path, opened, ", then run replay again"));
     return REPLAY_EXIT.unreadable;

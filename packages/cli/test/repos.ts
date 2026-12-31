@@ -97,7 +97,6 @@ export const MIXED_REPO: Files = {
 /** npm with no dependencies: its test passes with no node_modules, so with no image too. */
 export const NPM_NO_DEPS_REPO: Files = {
   "package.json": JSON.stringify({ name: "tiny", scripts: { test: "true" } }),
-  "package-lock.json": "{}\n",
 };
 
 /** Bun with no dependencies, like NPM_NO_DEPS_REPO. */
@@ -107,7 +106,6 @@ export const BUN_NO_DEPS_REPO: Files = {
     packageManager: "bun@1.4.5",
     scripts: { test: "true" },
   }),
-  "bun.lock": "{}\n",
 };
 
 /** A Go module with golangci-lint configured. */

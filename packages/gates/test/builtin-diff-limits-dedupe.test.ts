@@ -8,7 +8,7 @@ import {
   diffStat,
   touchedPaths,
 } from "../src/index.ts";
-import { BASE_SHA, contextFor, file, gate, HEAD_SHA, makeChange } from "./support.ts";
+import { BASE_SHA, contextFor, fakeReader, file, gate, HEAD_SHA, makeChange } from "./support.ts";
 
 describe("builtin.diff_limits", () => {
   const evaluator = createDiffLimitsEvaluator();
@@ -32,6 +32,123 @@ describe("builtin.diff_limits", () => {
       summary: "+38 −6 in 2 files",
       metrics: { files: 2, lines: 44, added: 38, removed: 6 },
     });
+  });
+
+  it("warns on removed tests and newly skipped tests, keeping the real head line numbers", async () => {
+    const change = makeChange({
+      files: [
+        file("test/old.js", 0, 2, { status: "removed" }),
+        file("src/app.spec.ts", 4, 1),
+        file("src/other.test.ts", 0, 3, { status: "removed" }),
+        file("src/app.ts", 1),
+      ],
+    });
+    const reader = fakeReader(
+      {},
+      `diff --git a/src/app.spec.ts b/src/app.spec.ts
+--- a/src/app.spec.ts
++++ b/src/app.spec.ts
+@@ -1,2 +8,4 @@
+-test.skip("old")
+ it.skip("existing")
++test.skip("new")
++xit("disabled")
++xdescribe ("suite")
+@@ -6,0 +18 @@
++describe.skip("disabled")
+diff --git a/src/app.ts b/src/app.ts
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -0,0 +1 @@
++list.skip(1)
+`,
+    );
+    for (const max_files of [2, 4]) {
+      const outcome = await evaluator.evaluate(
+        contextFor(limits({ max_files }), change, { reader }),
+      );
+      expect(outcome.result).toBe(max_files === 2 ? "fail" : "pass");
+      const warnings = outcome.findings?.filter((f) =>
+        f.message.startsWith("Possible test tampering"),
+      );
+      expect(warnings?.map((f) => [f.path, f.line])).toEqual([
+        ["test/old.js", undefined],
+        ["src/other.test.ts", undefined],
+        ...[9, 10, 11, 18].map((line) => ["src/app.spec.ts", line]),
+      ]);
+      expect(warnings?.every((f) => f.severity === "medium")).toBe(true);
+    }
+  });
+
+  it("preserves the size verdict and deletion evidence when the forge declines a large patch", async () => {
+    const reader = fakeReader();
+    reader.patch = async () => {
+      throw new Error("406");
+    };
+    for (const max_lines of [400, 40000]) {
+      const change = makeChange({
+        files: [file("app.test.ts", 30000), file("test/old.ts", 0, 1, { status: "removed" })],
+      });
+      const result = await evaluator.evaluate(
+        contextFor(limits({ max_lines }), change, { reader }),
+      );
+      expect(result.result).toBe(max_lines === 400 ? "fail" : "pass");
+      expect(result.summary).toContain("Possible test tampering (1)");
+      if (max_lines === 400) expect(result.summary).toContain("over max_lines");
+      expect(result.findings?.at(-1)).toMatchObject({
+        severity: "info",
+        message: expect.stringContaining("unavailable"),
+      });
+    }
+  });
+
+  it("distinguishes a focused test from a method named fit", async () => {
+    const change = makeChange({ files: [file("model.test.js", 2)] });
+    const reader = fakeReader(
+      {},
+      `+++ b/model.test.js
+@@ -0,0 +1,2 @@
++model.fit(data)
++fit("focused", () => {})
+`,
+    );
+    const result = await evaluator.evaluate(
+      contextFor(limits({ max_files: 1 }), change, { reader }),
+    );
+    expect(result.findings?.map((f) => f.line)).toEqual([2]);
+  });
+
+  it("detects test renames and disabled or focused tests across starter languages", async () => {
+    const snippets = [
+      ["__tests__/app.js", "describe.skip.each([])"],
+      ["__tests__/table.js", "it.skip.each`table`"],
+      ["suite.test.js", "fdescribe('focused')"],
+      ["app.test.ts", "it.only('one')"],
+      ["parser_test.go", "t.Skip()"],
+      ["test_app.py", "@pytest.mark.skip"],
+      ["test_parser.py", "@unittest.skip('parser')"],
+      ["src/lib.rs", "#[ignore]"],
+    ] as const;
+    const change = makeChange({
+      files: [
+        file("app.js", 0, 0, { status: "renamed", previousPath: "test/app.js" }),
+        ...snippets.map(([path]) => file(path, 1)),
+      ],
+    });
+    const reader = fakeReader(
+      {},
+      snippets
+        .map(
+          ([path, code]) =>
+            `diff --git a/${path} b/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n+${code}\n`,
+        )
+        .join(""),
+    );
+    const result = await evaluator.evaluate(
+      contextFor(limits({ max_files: 10 }), change, { reader }),
+    );
+    expect(result.result).toBe("pass");
+    expect(result.findings?.map((f) => f.path)).toEqual(change.files.map((f) => f.path));
   });
 
   it("a limit is inclusive: exactly at the limit passes, one over fails", async () => {

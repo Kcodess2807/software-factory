@@ -81,6 +81,7 @@ export {
   resolveRun,
 } from "./resolution.ts";
 export { type ResolveResult, resolveVerifyPlan, type VerifyPlan } from "./resolve.ts";
+export { copyNodeModules } from "./runner-setup.ts";
 export {
   FINAL,
   type LoggedPass,

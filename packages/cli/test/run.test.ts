@@ -206,6 +206,24 @@ describe("factory run submission", () => {
 });
 
 describe("factory run --follow", () => {
+  it("prints the full stage error code and message in text and JSON", async () => {
+    const error = { code: "command_failed", message: `${"x".repeat(800)} final diagnostic` };
+    const event = {
+      id: "e1",
+      type: "stage.completed",
+      payload: { stage: { id: "implement", attempt: 1 }, outcome: "failed", error },
+    };
+    for (const flags of [[], ["--json"]]) {
+      const run = invoke(
+        ["-f", "Fix delivery attempts", ...flags],
+        responses(submit(), detail("failed", [event])),
+      );
+      expect(await run.completion).toBe(1);
+      if (flags.length) expect(JSON.parse(run.stdout[1] ?? "")).toMatchObject({ error });
+      else expect(run.stdout.join("")).toContain(`(${error.code}): ${error.message}`);
+    }
+  });
+
   it("prints each stage event once, including stages completed between polls, and stops at approval", async () => {
     const triage = { id: "triage", attempt: 1 };
     const started = { id: "e1", type: "stage.started", payload: { stage: triage } };

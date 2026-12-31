@@ -8,6 +8,7 @@ import { diffStat, reproduceDiff } from "../change.ts";
 import type { GateEvaluator, GateFinding } from "../contract.ts";
 import { failureFingerprint } from "../fingerprint.ts";
 import { plural } from "../text.ts";
+import { testTampering } from "./test-tampering.ts";
 
 /** A limit as written: a positive whole number. YAML readers may hand it over as a bigint. */
 function limitOf(value: unknown): number | "invalid" | undefined {
@@ -63,13 +64,22 @@ export function createDiffLimitsEvaluator(): GateEvaluator {
           },
         });
       }
-      if (over.length === 0) return { result: "pass", summary: size, metrics };
+      const warnings = await testTampering(ctx);
+      const count = warnings.filter((finding) => finding.severity !== "info").length;
+      const summary = count ? `${size}. Possible test tampering (${count})` : size;
+      if (over.length === 0)
+        return {
+          result: "pass",
+          summary,
+          metrics,
+          ...(warnings.length && { findings: warnings }),
+        };
       return {
         result: "fail",
-        summary: `${size}: over ${over.map((o) => o.limit).join(" and ")}`,
+        summary: `${summary}: over ${over.map((o) => o.limit).join(" and ")}`,
         detail: over.map((o) => o.finding.message).join("\n"),
         reproduce: reproduceDiff(ctx.change, "--shortstat"),
-        findings: over.map((o) => o.finding),
+        findings: [...over.map((o) => o.finding), ...warnings],
         metrics,
         // The limit that was exceeded, not by how much: a second attempt that is still too
         // large is the same failure.

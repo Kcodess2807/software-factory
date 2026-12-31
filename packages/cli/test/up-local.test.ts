@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -17,6 +17,7 @@ import { serveNode } from "@agentrail/server/serve-node";
 import { openSqlite } from "@agentrail/store";
 import type { GitProxy, GitSessionRequest } from "@agentrail/workflow";
 import { describe, expect, it } from "vitest";
+import { explain } from "../src/explain.ts";
 import { runCommand } from "../src/run.ts";
 import { startUp } from "../src/up.ts";
 import { parseUpArgs } from "../src/up-args.ts";
@@ -380,6 +381,32 @@ describe("factory up --agents --local", () => {
       expect(await readFile(join(checkout, "note.txt"), "utf8")).toBe("owner's uncommitted edit\n");
       expect(await git(checkout, ["status", "--porcelain"])).toBe(initialStatus);
       await shutdown();
+      const local = join(checkout, ".factory-local", "local");
+      await mkdir(join(checkout, ".factory-local"), { recursive: true });
+      await rename(state, local);
+      for (const changed of [false, true]) {
+        if (changed)
+          await writeFile(
+            join(checkout, ".factory", "workflows", "local.yaml"),
+            WORKFLOW.replace("tests, required_checks", "tests"),
+          );
+        let text = "";
+        const code = await explain(
+          { subject: runId, dir: undefined, stateDir: undefined, json: true },
+          {
+            cwd: checkout,
+            openStore: (path, options) => openSqlite(sqlite.open, path, options),
+            out: (line) => {
+              text += line;
+            },
+            err: (line) => {
+              text += line;
+            },
+          },
+        );
+        expect(code, text).toBe(0);
+        expect(JSON.parse(text).run.workflowUnchanged).toBe(!changed);
+      }
       await expect(fetch(`${url}${runPath}`)).rejects.toThrow();
     } finally {
       await close?.();

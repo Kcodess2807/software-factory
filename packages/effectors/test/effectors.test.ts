@@ -404,14 +404,14 @@ ${ownMarker}`,
     fake.done();
   });
 
-  it("pins squash merge to the approved head and recovers the merge commit on retry", async () => {
+  it("pins the default merge commit to the approved head and recovers the merge commit on retry", async () => {
     const fake = recorded([
       { path: pullList, response: [restPR] },
       getPR(mergePR),
       {
         path: `${path}/pulls/8/merge`,
         method: "PUT",
-        request: { sha: headSha, merge_method: "squash" },
+        request: { sha: headSha, merge_method: "merge" },
         response: { merged: true, sha: mergeSha, message: "Pull Request successfully merged" },
       },
       { path: pullList, response: [restPR] },
