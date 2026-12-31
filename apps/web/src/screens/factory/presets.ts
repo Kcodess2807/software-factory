@@ -155,6 +155,7 @@ export function presetFiles(
       const doc = read(f.content);
       return doc?.get("kind") === "WorkflowTemplate" ? [{ path: f.path, doc }] : [];
     });
+  const used = new Set<string>(saved.map((f) => f.path));
   const files = about.map((w): File => {
     const own = docs
       .filter(({ doc }) => doc.getIn(["metadata", "name"]) === w.name)
@@ -168,6 +169,7 @@ export function presetFiles(
       // Runs that are under way stay on the version they started with
       const version = Number(own.doc.getIn(["metadata", "version"]));
       own.doc.setIn(["metadata", "version"], Math.max(version, w.version) + 1);
+      used.add(own.path);
       return { path: own.path, content: write(own.doc) };
     }
     const overlay = {
@@ -177,10 +179,17 @@ export function presetFiles(
       extends: `${w.name}@${w.version}`,
       spec: { autonomy },
     };
-    // Another workflow may already live under this one's name
-    const taken = saved.some((f) => f.path === `workflows/${w.name}.yaml`);
-    const file = taken ? `${w.name}-v${w.version + 1}` : w.name;
-    return { path: `workflows/${file}.yaml`, content: stringify(overlay, { lineWidth: 0 }) };
+    // Another workflow or existing file may already occupy the default or versioned filename.
+    let candidate = `workflows/${w.name}.yaml`;
+    if (used.has(candidate)) {
+      candidate = `workflows/${w.name}-v${w.version + 1}.yaml`;
+      let suffix = 2;
+      while (used.has(candidate)) {
+        candidate = `workflows/${w.name}-v${w.version + 1}-${suffix++}.yaml`;
+      }
+    }
+    used.add(candidate);
+    return { path: candidate, content: stringify(overlay, { lineWidth: 0 }) };
   });
   return { ok: true, files };
 }

@@ -236,7 +236,7 @@ function RunViews({ runId }: { runId: string }) {
   const reviewing = useReviewProps(detail, approval, state, reload);
 
   // Its lines are on screen now. Nothing else counts as having read this version.
-  const shown = shownChange(view === "diff", change, hunks);
+  const shown = shownChange(view === "diff", change, hunks, path);
   useEffect(() => {
     if (shown) markViewed(shown);
   });

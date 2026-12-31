@@ -331,6 +331,8 @@ describe("one run", () => {
     ]);
     const shown = { data: hunks, error: null };
     expect(shownChange(true, change, shown)).toBe(change?.revision.hash);
+    expect(shownChange(true, change, shown, "a.ts")).toBe(change?.revision.hash);
+    expect(shownChange(true, change, shown, "old.ts")).toBeNull();
     // Closed, still loading, failed, failed on a refresh, and a server that sends no lines
     expect(shownChange(false, change, shown)).toBeNull();
     expect(shownChange(true, change, { data: undefined, error: null })).toBeNull();
@@ -366,7 +368,7 @@ describe("one run", () => {
     expect(click).toContain("placeOf");
     expect(click).not.toMatch(/markViewed|recordDiffViewed|\bview\(/);
     for (const [path, guard] of [
-      ["../src/screens/factory/RunScreen.tsx", 'shownChange(view === "diff", change, hunks)'],
+      ["../src/screens/factory/RunScreen.tsx", 'shownChange(view === "diff", change, hunks, path)'],
       ["../src/screens/PlanReviewScreen.tsx", 'shownText(view === "plan", plan?.hash, text)'],
       ["../src/screens/run/ArtifactTab.tsx", "run.files.some((f) => f.diff)"],
     ] as const)
@@ -541,6 +543,12 @@ describe("generated files", () => {
     };
     const made = presetFiles(3, [other], workflows);
     expect(made.ok && made.files.map((f) => f.path)).toEqual(["workflows/dev-v4.yaml"]);
+    const takenFallback = {
+      path: "workflows/dev-v4.yaml",
+      content: own.content.replace("name: dev", "name: y"),
+    };
+    const unique = presetFiles(3, [other, takenFallback], workflows);
+    expect(unique.ok && unique.files.map((f) => f.path)).toEqual(["workflows/dev-v4-2.yaml"]);
   });
 
   it("extends a workflow that has no file, and says when a level doesn't apply", () => {

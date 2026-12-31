@@ -323,13 +323,15 @@ export const shownChange = (
   open: boolean,
   change: Change | null,
   hunks: Read<readonly Hunk[]>,
-): string | null =>
-  open &&
-  change &&
-  hunks.error === null &&
-  hunks.data?.some((h) => h.rows.some((r) => r.kind === "add" || r.kind === "del"))
+  selectedPath: string | null = null,
+): string | null => {
+  if (!open || !change || hunks.error !== null || !hunks.data) return null;
+  const visible =
+    selectedPath !== null ? hunks.data.filter((h) => h.path === selectedPath) : hunks.data;
+  return visible.some((h) => h.rows.some((r) => r.kind === "add" || r.kind === "del"))
     ? change.revision.hash
     : null;
+};
 
 /** The same for a stored text. For a moment the text of the version before is still there. */
 export const shownText = (
