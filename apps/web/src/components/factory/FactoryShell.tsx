@@ -122,19 +122,34 @@ export interface Props {
 
 /* ------------------------------------------------------------------ what the frame shows */
 
-/** The six destinations in their fixed order, each on a screen the app already has. */
+/** Where each destination is. A click and a link opened in a new tab both go here. */
+export const DESTINATION_PATHS = {
+  threads: "/threads",
+  needs: "/inbox",
+  pulls: "/prs",
+  fleet: "/fleet",
+  guardrails: "/guardrails",
+  setup: "/setup",
+} as const satisfies Record<Surface, string>;
+
+/** The six destinations in their fixed order. */
 export const DESTINATIONS: readonly {
   id: Surface;
   label: string;
   href: string;
   icon: IconName;
 }[] = [
-  { id: "threads", label: "Threads", href: "/runs", icon: "thread" },
-  { id: "needs", label: "Needs you", href: "/", icon: "inbox" },
-  { id: "pulls", label: "Pull requests", href: "/review", icon: "branch" },
-  { id: "fleet", label: "Fleet & Schedules", href: "/workspace", icon: "fleet" },
-  { id: "guardrails", label: "Guardrails & Evals", href: "/benchmarks", icon: "shield" },
-  { id: "setup", label: "Setup, Prompts & Usage", href: "/setup", icon: "gear" },
+  { id: "threads", label: "Threads", href: DESTINATION_PATHS.threads, icon: "thread" },
+  { id: "needs", label: "Needs you", href: DESTINATION_PATHS.needs, icon: "inbox" },
+  { id: "pulls", label: "Pull requests", href: DESTINATION_PATHS.pulls, icon: "branch" },
+  { id: "fleet", label: "Fleet & Schedules", href: DESTINATION_PATHS.fleet, icon: "fleet" },
+  {
+    id: "guardrails",
+    label: "Guardrails & Evals",
+    href: DESTINATION_PATHS.guardrails,
+    icon: "shield",
+  },
+  { id: "setup", label: "Setup, Prompts & Usage", href: DESTINATION_PATHS.setup, icon: "gear" },
 ];
 
 const LIVE = new Set<RunSummary["status"]>([

@@ -36,6 +36,7 @@ import {
 import { addedLines, diffLines } from "../model/line-diff.ts";
 import { parseMarkdown } from "../model/markdown.ts";
 import type { RunDetail } from "../model/types.ts";
+import { shownText } from "./factory/run.ts";
 
 type View = "plan" | "changes";
 
@@ -56,6 +57,12 @@ export function PlanReviewScreen() {
   const [comments, setComments] = useState<PlanComment[]>([]);
   const [view, setView] = useState<View>("plan");
   const [busy, setBusy] = useState(false);
+
+  // The plan's own text is on screen now, which is what reading this version means
+  const read = shownText(view === "plan", plan?.hash, text);
+  useEffect(() => {
+    if (read) void client.recordDiffViewed(runId, read);
+  }, [client, runId, read]);
 
   // Comments anchor to lines of one version: a new version makes them point at the wrong lines
   const shownHash = useRef(plan?.hash);

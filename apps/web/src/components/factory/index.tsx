@@ -11,6 +11,7 @@ export {
 export {
   type Act,
   type Choice,
+  type Draft,
   FactoryShell,
   type Launch,
   type Mode,
@@ -63,3 +64,13 @@ export {
   type WorkspaceTab,
   WorkspaceTabs,
 } from "./ThreadWorkspace.tsx";
+export {
+  type Check,
+  type Generate,
+  type Generated,
+  type Level,
+  type Prompt,
+  type Props as YamlConfigStudioProps,
+  type StudioTab,
+  YamlConfigStudio,
+} from "./YamlConfigStudio.tsx";

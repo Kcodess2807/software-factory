@@ -10,7 +10,7 @@ import { SegmentedControl } from "../components/ui/segmented-control.tsx";
 import { type ChatEntry, chatTrail } from "./chat.ts";
 import type { StreamState } from "./desktop.ts";
 import { inputSender, sendFrame, type WorkspaceHost } from "./host.ts";
-import { composer, MODE_TEXT, type PaneMode, STATUS_TEXT, toggledMode } from "./model.ts";
+import { composer, type PaneMode, STATUS_TEXT, sessionTrust, toggledMode } from "./model.ts";
 import {
   type CreateTerminalRenderer,
   domRenderer,
@@ -135,8 +135,13 @@ export function TerminalPane({
         <Badge tone={STATUS_TONE[session.status]} dot live={session.status === "running"}>
           {STATUS_TEXT[session.status]}
         </Badge>
-        <span className="ws-mode" data-mode={session.mode} title={MODE_TEXT[session.mode].detail}>
-          {MODE_TEXT[session.mode].label}
+        <span
+          className="ws-mode"
+          data-mode={session.mode}
+          data-trust={session.trustTier}
+          title={sessionTrust(session).detail}
+        >
+          {sessionTrust(session).label}
         </span>
         <span className="ws-session__path" title={session.worktreePath}>
           {session.branch ?? session.worktreePath}

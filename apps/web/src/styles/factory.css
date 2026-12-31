@@ -2568,3 +2568,311 @@ button.sf-tw__grip {
     forced-color-adjust: none;
   }
 }
+
+/* ---------- Setup, prompts and usage ---------- */
+
+.sf-yc__setup {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  align-items: start;
+  gap: 18px;
+}
+.sf-yc__checks {
+  display: grid;
+  gap: 4px;
+  padding: 0;
+  list-style: none;
+}
+.sf-yc__checks button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius);
+  background: var(--sf-surface);
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.sf-yc__checks button[aria-current] {
+  border-color: var(--sf-primary);
+  background: var(--sf-selected-bg);
+  box-shadow: inset 2px 0 0 var(--sf-primary);
+}
+.sf-yc__kept {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 12px;
+}
+.sf-yc__kept dt {
+  font-weight: 600;
+}
+.sf-yc__files {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  align-items: start;
+  gap: 18px;
+}
+.sf-yc__tree {
+  min-width: 0;
+  max-height: 720px;
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius-lg);
+  background: var(--sf-surface);
+}
+.sf-yc__tree > summary {
+  min-height: 32px;
+  font: 400 12.5px / 32px var(--sf-mono);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.sf-yc__editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+.sf-yc__name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: var(--sf-radius);
+  background: var(--sf-sunken);
+}
+.sf-yc .sf-yc__code,
+.sf-fsh__dialog .sf-yc__code {
+  font: 400 13px / 21px var(--sf-mono);
+  overflow-x: auto;
+  white-space: pre;
+}
+.sf-yc__diff {
+  max-height: 320px;
+  padding: 8px 0;
+  overflow: auto;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius);
+  background: var(--sf-surface);
+  font: 400 12.5px / 20px var(--sf-mono);
+  white-space: pre;
+}
+.sf-yc__diff > div {
+  width: max-content;
+  min-width: 100%;
+  padding: 0 12px;
+}
+.sf-yc__diff > [data-kind="add"] {
+  background: var(--sf-diff-add-bg);
+}
+.sf-yc__diff > [data-kind="del"] {
+  background: var(--sf-diff-del-bg);
+}
+.sf-yc__effects {
+  padding-left: 18px;
+}
+.sf-yc__pick {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sf-yc__pick input {
+  max-width: 100%;
+}
+.sf-yc__prompts {
+  display: grid;
+  grid-template-columns: 290px minmax(0, 1fr);
+  align-items: start;
+  gap: 20px;
+}
+.sf-yc__usage {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 18px;
+}
+.sf-yc__usage :is(th, td) {
+  white-space: nowrap;
+}
+.sf-yc summary {
+  cursor: pointer;
+}
+
+/* ---------- The frame around the routed pages ---------- */
+
+/* The strip above the shell takes room of its own, so the shell needn't fill the window alone */
+.sf-fl {
+  min-height: 100dvh;
+  background: var(--sf-tray);
+}
+.sf-fl > .sf-fsh {
+  flex: 1;
+  min-height: 0;
+}
+.sf-fl__session {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-left: 276px;
+  padding: 12px 24px 0 12px;
+}
+.sf-fl__session .sf-actas {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+}
+.sf-fl__session .sf-hosted-switcher {
+  position: relative;
+  flex: 0 1 260px;
+  min-width: 0;
+}
+.sf-fl__session .sf-replica {
+  flex: 1 1 100%;
+  border: 0;
+  border-radius: var(--sf-radius);
+}
+.sf-fl__sections a {
+  flex: none;
+  min-height: 36px;
+  padding: 7px 12px;
+  border-bottom: 2px solid transparent;
+  color: var(--sf-muted);
+  font: 600 13px / 20px var(--sf-display);
+  text-decoration: none;
+}
+.sf-fl__sections a:hover {
+  color: var(--sf-ink);
+}
+.sf-fl__sections a[aria-current] {
+  border-bottom-color: var(--sf-primary);
+  background: var(--sf-selected-bg);
+  color: var(--sf-ink);
+}
+.sf-fl__sections a:focus-visible {
+  outline-offset: -2px;
+}
+.sf-fl__links,
+.sf-fl__back {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.sf-fl__find {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.sf-fl__threads {
+  display: grid;
+  gap: 6px;
+  padding: 0;
+  list-style: none;
+}
+.sf-fl__threads > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius);
+  background: var(--sf-surface);
+}
+.sf-fl__threads > li > :first-child {
+  display: grid;
+  flex: 1 1 220px;
+  min-width: 0;
+  color: inherit;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.sf-fl__threads a:hover strong {
+  text-decoration: underline;
+}
+.sf-fl__settings {
+  display: grid;
+  gap: 14px;
+}
+.sf-fl__settings > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+}
+.sf-fl__settings dt {
+  flex: 0 0 140px;
+}
+/* The older pages bring their own margins, which the shell already has */
+.sf-fl .sf-fsh__main > .sf-page {
+  max-width: none;
+  padding: 0;
+}
+/* The workspace fills what is left under the shell's header and its row of pages */
+.sf-fl .ws {
+  --ws-top: calc(var(--sf-under-header) + 110px);
+  overflow: hidden;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius-lg);
+}
+
+@media (max-width: 1180px) {
+  .sf-yc__files {
+    grid-template-columns: 220px minmax(0, 1fr);
+    gap: 12px;
+  }
+  .sf-yc__prompts,
+  .sf-yc__usage {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 900px) {
+  .sf-yc__setup,
+  .sf-yc__files {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sf-fl__session {
+    margin-left: 0;
+    padding: 12px 14px 0;
+  }
+}
+
+@media (max-width: 640px) {
+  .sf-yc .sf-yc__code,
+  .sf-fsh__dialog .sf-yc__code {
+    font-size: 16px;
+  }
+}
+
+@media (pointer: coarse) {
+  .sf-fl__sections a,
+  .sf-fl__links a,
+  .sf-fl__back a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+}
+
+@media (forced-colors: active) {
+  .sf-yc__checks button[aria-current],
+  .sf-fl__sections a[aria-current] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

@@ -393,8 +393,14 @@ describe("worktrees and runs by repository", () => {
 
   it("says where each one runs and whether it can be pruned", () => {
     const row = (name: string) => groups[0]?.worktrees.find((w) => w.name === name);
-    expect(row("main")).toMatchObject({ mode: "local_byos", keep: "This is the main checkout" });
-    expect(row("run")).toMatchObject({ mode: "sandbox", keep: "A run is using it" });
+    expect(row("main")).toMatchObject({
+      trust: { mode: "local_byos" },
+      keep: "This is the main checkout",
+    });
+    expect(row("run")).toMatchObject({
+      trust: { trustTier: "governed" },
+      keep: "A run is using it",
+    });
     expect(row("dirty")).toMatchObject({ changes: 4, keep: "It has uncommitted changes" });
     expect(row("ahead")?.keep).toContain("not pushed");
     expect(row("clean")?.keep).toBeUndefined();
