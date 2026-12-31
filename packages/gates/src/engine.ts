@@ -425,7 +425,7 @@ export async function runGatePass(
     const finish = (outcome: GateOutcome, flags: { retryable?: boolean; timedOut?: boolean }) => ({
       outcome,
       retryable: flags.retryable ?? false,
-      timedOut: flags.timedOut ?? timedOutFailure(outcome.result, outcome.summary),
+      timedOut: flags.timedOut ?? timedOutFailure(gate.name, gate.spec.kind, outcome),
       durationMs: Math.max(0, Math.round(clock.now() - started)),
     });
     if (!evaluator) {
@@ -560,7 +560,7 @@ export async function runGatePass(
           reused.result === "pass" ||
           (policy === "always" &&
             reused.result !== "error" &&
-            !timedOutFailure(reused.result, reused.summary))
+            !timedOutFailure(gate.name, gate.spec.kind, reused))
         ) {
           // The money was spent when the result was first recorded.
           const { costUsd: _spent, ...rest } = reused;

@@ -871,7 +871,32 @@ spec: { kind: command, run: "{{ runner.verify_commands.test_python }}", timeout:
     }
   });
 
-  it("keeps `factory baseline --isolation local` passing after init: setup is a no-op without the image", async () => {
+  for (const pm of ["bun", "npm"]) {
+    it(`installs locked ${pm} workspaces in the generated local runner without lifecycle scripts`, async () => {
+      const repo = repoOf({
+        "package.json": JSON.stringify({
+          name: "fixture",
+          workspaces: ["child"],
+          dependencies: { "fixture-child": pm === "bun" ? "workspace:*" : "*" },
+          scripts: { postinstall: "touch lifecycle-ran", test: "sh ./check.sh" },
+        }),
+        "child/package.json": JSON.stringify({ name: "fixture-child", version: "0.0.1" }),
+        "check.sh": "test -f node_modules/fixture-child/package.json && test ! -e lifecycle-ran\n",
+      });
+      const flags = pm === "bun" ? ["--lockfile-only"] : ["--package-lock-only", "--offline"];
+      execFileSync(pm, ["install", "--ignore-scripts", ...flags], { cwd: repo.dir, stdio: "pipe" });
+      expect((await initFull(repo, "--no-editor")).code).toBe(0);
+      repo.init();
+      repo.commit("init");
+      const out = await runAsync(["baseline", "--isolation", "local", "--json"], { cwd: repo.dir });
+      expect(out.code, out.stderr || out.stdout).toBe(BASELINE_EXIT.ready);
+      expect(JSON.parse(out.stdout).gates).toContainEqual(
+        expect.objectContaining({ gate: "tests", result: "pass" }),
+      );
+    });
+  }
+
+  it("keeps local baseline passing without a lockfile or dependencies", async () => {
     for (const files of [NPM_NO_DEPS_REPO, BUN_NO_DEPS_REPO]) {
       const repo = repoOf(files);
       expect(init(repo, "--verify-only").code).toBe(0);

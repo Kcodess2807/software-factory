@@ -12,6 +12,7 @@
  * errors and no warnings, and that the agent workflow compiles.
  */
 import { DEFAULT_AGENT_FILES, DEFAULT_AGENTS } from "@agentrail/agent-stage";
+import { copyNodeModules } from "@agentrail/verify";
 import { devIssueToPrTemplate } from "@agentrail/workflow";
 import { stringify } from "yaml";
 import type { Stack } from "./detect.ts";
@@ -343,20 +344,9 @@ export interface RunnerStarter {
   /** Where the image holds the installed node_modules, which `setup` copies from. */
   deps: string | undefined;
   /**
-   * Copies the dependencies the image installed into each checkout. It does nothing when the
-   * image doesn't have them, so `factory baseline --isolation local` still runs on this machine.
+   * Copies image dependencies into each checkout. Local verification substitutes a locked install.
    */
   setup: string | undefined;
-}
-
-/**
- * Copies every node_modules tree under `dir` (the root's and each workspace's) into the checkout
- * at the same paths. It does nothing when `dir` is missing or holds no node_modules, and never
- * overwrites a file the checkout already has (GNU tar's --skip-old-files: the runner images are
- * Debian). bash's errexit and pipefail make a failing find or either tar fail the step.
- */
-export function copyNodeModules(dir: string): string {
-  return `if [ -d ${dir} ]; then bash -euo pipefail -c 'dirs=$(cd ${dir} && find . -name node_modules -prune -type d); [ -z "$dirs" ] || (cd ${dir} && printf "%s\\n" "$dirs" | tar -cf - -T -) | tar -xf - --skip-old-files'; fi`;
 }
 
 /** The starter Dockerfile for a stack (action/runner/ in the software-factory repository). */
@@ -451,7 +441,7 @@ function runnerYaml(input: InitInput): string {
   const starter = runnerStarter(stack);
   // A devcontainer image needs it too: the checkout has no node_modules of its own.
   const setup = starter.setup
-    ? `  # Copies the dependencies the image installed into each checkout, when it has them.
+    ? `  # Docker copies image dependencies. Local verification installs from the lockfile without lifecycle scripts.
   setup:
     - ${q(starter.setup)}
 `

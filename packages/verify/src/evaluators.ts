@@ -17,6 +17,7 @@
  * itself, so `factory gate run` and `factory up --verify` both get it (R1 finding JDG-01), and
  * compiles the expression before the model is called: a broken `pass_when` costs no tokens.
  */
+
 import { type CheckedProgram, compile, evaluate, gateResultVariables } from "@agentrail/cel";
 import type { RunnerSpec } from "@agentrail/contracts";
 import {
@@ -50,6 +51,7 @@ import {
   secretScanEvaluator,
 } from "@agentrail/verifier";
 import type { GitAuth } from "./git-tree.ts";
+import { localRunner } from "./runner-setup.ts";
 
 export type JudgeAccess = {
   /** Reaches models through @agentrail/model-proxy (`createProxyJudgeModel`) or a fake. */
@@ -207,23 +209,6 @@ export function judgeEvaluator(judge: JudgeAccess): GateEvaluator {
     passWhen: judge.passWhen ?? celPassWhen,
   });
   return judge.passWhen ? evaluator : checkPassWhenFirst(evaluator);
-}
-
-// The Bun starter image preinstalls dependencies under /opt/factory-ci. A local
-// verifier also gets a clean checkout, but no image. Install from that revision's
-// lockfile without lifecycle scripts, never from the caller's dirty node_modules.
-const bunImageSetup =
-  "(cd /opt/factory-ci && find . -name node_modules -prune -type d | tar -cf - -T -) | tar -xf -";
-
-function localRunner(spec: RunnerSpec): RunnerSpec {
-  if (!spec.setup?.length) return spec;
-  return {
-    ...spec,
-    setup: spec.setup.map((step) => {
-      if (step !== bunImageSetup) return step;
-      return "if [ -f bun.lock ] || [ -f bun.lockb ]; then bun install --frozen-lockfile --ignore-scripts; fi";
-    }),
-  };
 }
 
 /**

@@ -80,6 +80,58 @@ diff --git a/src/app.ts b/src/app.ts
     }
   });
 
+  it("preserves the size verdict and deletion evidence when the forge declines a large patch", async () => {
+    const reader = fakeReader();
+    reader.patch = async () => {
+      throw new Error("406");
+    };
+    for (const max_lines of [400, 40000]) {
+      const change = makeChange({
+        files: [file("app.test.ts", 30000), file("test/old.ts", 0, 1, { status: "removed" })],
+      });
+      const result = await evaluator.evaluate(
+        contextFor(limits({ max_lines }), change, { reader }),
+      );
+      expect(result.result).toBe(max_lines === 400 ? "fail" : "pass");
+      expect(result.summary).toContain("Possible test tampering (1)");
+      if (max_lines === 400) expect(result.summary).toContain("over max_lines");
+      expect(result.findings?.at(-1)).toMatchObject({
+        severity: "info",
+        message: expect.stringContaining("unavailable"),
+      });
+    }
+  });
+
+  it("detects test renames and disabled or focused tests across starter languages", async () => {
+    const snippets = [
+      ["__tests__/app.js", "describe.skip.each([])"],
+      ["app.test.ts", "it.only('one')"],
+      ["parser_test.go", "t.Skip()"],
+      ["test_app.py", "@pytest.mark.skip"],
+      ["src/lib.rs", "#[ignore]"],
+    ] as const;
+    const change = makeChange({
+      files: [
+        file("app.js", 0, 0, { status: "renamed", previousPath: "test/app.js" }),
+        ...snippets.map(([path]) => file(path, 1)),
+      ],
+    });
+    const reader = fakeReader(
+      {},
+      snippets
+        .map(
+          ([path, code]) =>
+            `diff --git a/${path} b/${path}\n+++ b/${path}\n@@ -0,0 +1 @@\n+${code}\n`,
+        )
+        .join(""),
+    );
+    const result = await evaluator.evaluate(
+      contextFor(limits({ max_files: 10 }), change, { reader }),
+    );
+    expect(result.result).toBe("pass");
+    expect(result.findings?.map((f) => f.path)).toEqual(change.files.map((f) => f.path));
+  });
+
   it("a limit is inclusive: exactly at the limit passes, one over fails", async () => {
     expect(
       (await evaluator.evaluate(contextFor(limits({ max_files: 2, max_lines: 44 }), change)))

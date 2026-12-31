@@ -65,9 +65,8 @@ export function createDiffLimitsEvaluator(): GateEvaluator {
         });
       }
       const warnings = await testTampering(ctx);
-      const summary = warnings.length
-        ? `${size}. Possible test tampering (${warnings.length})`
-        : size;
+      const count = warnings.filter((finding) => finding.severity !== "info").length;
+      const summary = count ? `${size}. Possible test tampering (${count})` : size;
       if (over.length === 0)
         return {
           result: "pass",

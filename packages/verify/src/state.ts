@@ -247,7 +247,7 @@ function resultCleared(
     !result ||
     result.enforcement !== enforcement ||
     result.result === "error" ||
-    timedOutFailure(result.result, result.summary)
+    timedOutFailure(gate, result.kind, result)
   )
     return false;
   if (result.result === "pass") return true;

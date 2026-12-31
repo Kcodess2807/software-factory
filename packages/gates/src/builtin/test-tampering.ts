@@ -1,7 +1,16 @@
 import type { GateContext, GateFinding } from "../contract.ts";
 
-const testPath = /(?:^|\/)tests?\/|\.(?:test|spec)\.[^/]+$/i;
-const skip = /(?:\.\s*skip|\b(?:xit|xdescribe))\s*\(/;
+const testPath =
+  /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[^/]+$|_test\.(?:go|py)$|(?:^|\/)test_[^/]+\.py$/i;
+const skip =
+  /(?:\.\s*skip(?:\.each)?|\b(?:it|test|describe)\.only(?:\.each)?|\b(?:xit|xdescribe))\s*\(/;
+
+function disabled(path: string, text: string) {
+  if (path.endsWith(".go")) return /\.Skip(?:f|Now)?\s*\(/.test(text);
+  if (path.endsWith(".py")) return /@pytest\.mark\.skip(?:if)?\b|\bpytest\.skip\s*\(/.test(text);
+  if (path.endsWith(".rs")) return /^\+\s*#\[ignore(?:\s*=.*)?\]/.test(text);
+  return skip.test(text);
+}
 
 // Git quotes paths with control characters and non-ASCII bytes. Match against
 // the change manifest before attributing a finding to a path in the patch.
@@ -31,7 +40,17 @@ export async function testTampering(ctx: GateContext): Promise<GateFinding[]> {
   const findings: GateFinding[] = [];
   const added = new Set<string>();
   for (const file of ctx.change.files) {
-    if (!testPath.test(file.path)) continue;
+    if (!testPath.test(file.path)) {
+      if (file.status === "renamed" && file.previousPath && testPath.test(file.previousPath))
+        findings.push({
+          severity: "medium",
+          path: file.path,
+          message: "Possible test tampering: test renamed outside test paths",
+        });
+      // Rust unit tests may be inline in any source module.
+      if (file.path.endsWith(".rs") && !file.binary && file.added > 0) added.add(file.path);
+      continue;
+    }
     if (file.status === "removed") {
       findings.push({
         severity: "medium",
@@ -43,7 +62,20 @@ export async function testTampering(ctx: GateContext): Promise<GateFinding[]> {
   if (!added.size) return findings;
   let path: string | undefined;
   let line = 0;
-  for (const text of (await ctx.reader.patch()).split("\n")) {
+  let patch: string;
+  try {
+    patch = await ctx.reader.patch();
+  } catch {
+    ctx.signal.throwIfAborted();
+    // A forge may refuse large patches. Preserve manifest findings and the
+    // size verdict, and make the incomplete advisory scan visible.
+    findings.push({
+      severity: "info",
+      message: "Test skip scan unavailable: could not read the patch",
+    });
+    return findings;
+  }
+  for (const text of patch.split("\n")) {
     if (text.startsWith("diff --git ")) {
       path = undefined;
       line = 0;
@@ -53,7 +85,7 @@ export async function testTampering(ctx: GateContext): Promise<GateFinding[]> {
     } else if (path && text.startsWith("@@ ")) {
       line = Number(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text)?.[1] ?? 0);
     } else if (path && line && (text.startsWith("+") || text.startsWith(" "))) {
-      if (text.startsWith("+") && skip.test(text))
+      if (text.startsWith("+") && disabled(path, text))
         findings.push({
           severity: "medium",
           path,

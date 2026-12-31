@@ -4,6 +4,7 @@
  */
 import type { GateRow, GateSummary } from "@agentrail/contracts";
 import type { Enforcement } from "./contract.ts";
+import { canonicalJson, sha256HexSync } from "./hash.ts";
 import type {
   AutoApproval,
   GateEffect,
@@ -18,10 +19,34 @@ import type {
 export const isMandatory = (enforcement: Enforcement) =>
   enforcement === "soft_mandatory" || enforcement === "hard_mandatory";
 
-// Timeouts are recorded as failures, including on older logs with no separate
-// timeout field. They and evaluator errors provide no verdict to waive.
-export function timedOutFailure(result: RecordedResult, summary?: string) {
-  return result === "fail" && /\b(?:timed out|timeout)\b/i.test(summary ?? "");
+// The engine records its timeout flag as the stable failure fingerprint.
+// Evaluator results and older logs may have only the producer's exact summary.
+export function timedOutFailure(
+  gate: string,
+  kind: string,
+  outcome: {
+    result: RecordedResult;
+    summary?: string;
+    fingerprint?: string;
+  },
+) {
+  if (outcome.result !== "fail") return false;
+  const { fingerprint, summary = "" } = outcome;
+  if (/^Timed out after \d+(?:ms|[dhms])(?: \d+[dhms])?$/.test(summary))
+    return (
+      !fingerprint ||
+      fingerprint === sha256HexSync(canonicalJson({ gate, parts: ["timeout"] })).slice(0, 32)
+    );
+  if (kind === "external_check" || kind === "builtin.required_checks")
+    return summary === "External check wait timed out or was canceled";
+  if (kind === "command" && summary === "Command timed out") return true;
+  if (kind === "builtin.secret_scan" && summary === "Secret scan timed out") return true;
+  if (kind === "builtin.fail_to_pass" && /^(Base|Head|Head rerun) tests timed out$/.test(summary))
+    return true;
+  return (
+    summary === "Verification timed out" &&
+    ["command", "builtin.fail_to_pass", "builtin.secret_scan"].includes(kind)
+  );
 }
 
 /**
