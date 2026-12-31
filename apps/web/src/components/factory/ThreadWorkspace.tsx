@@ -1732,33 +1732,23 @@ export function lateNames(d: Pick<PlanDraft, "seen" | "steps">, live: readonly S
 }
 
 /**
- * Whether a new version is the one that was sent: the same names in the same order. Newly added
- * non-editable steps (such as retries) don't count against it, while any step the person removed
- * or sent under another name must not be skipped.
+ * Whether a new version provably carries what was sent: either an exact label-order match, or
+ * every submitted step matches by id, label and order with only brand-new non-editable steps
+ * (such as retries not previously seen) added by the run. Ambiguous cases fail safe (false).
  */
 export function carries(
   live: readonly Step[],
   sent: readonly Step[],
   seen: readonly Step[] = sent,
 ): boolean {
+  const names = (steps: readonly Step[]) => JSON.stringify(steps.map((s) => s.label));
+  if (names(live) === names(sent)) return true;
   const sentIds = new Set(sent.map((s) => s.id));
-  const removed = seen.filter((s) => !sentIds.has(s.id));
-  const removedIds = new Set(removed.map((s) => s.id));
-  const removedLabels = new Set(removed.map((s) => s.label));
-  if (live.some((l) => removedIds.has(l.id))) return false;
-  let reachable = new Array<boolean>(sent.length + 1).fill(false);
-  reachable[0] = true;
-  for (const l of live) {
-    const skippable = !isEditable(l) && !sentIds.has(l.id) && !removedLabels.has(l.label);
-    const next = new Array<boolean>(sent.length + 1).fill(false);
-    for (let j = 0; j <= sent.length; j++) {
-      if (!reachable[j]) continue;
-      if (skippable) next[j] = true;
-      if (j < sent.length && l.label === sent[j]?.label) next[j + 1] = true;
-    }
-    reachable = next;
-  }
-  return reachable[sent.length] === true;
+  const seenIds = new Set(seen.map((s) => s.id));
+  const kept = live.filter((l) => sentIds.has(l.id));
+  if (kept.length !== sent.length) return false;
+  if (!kept.every((l, i) => l.id === sent[i]?.id && l.label === sent[i]?.label)) return false;
+  return live.every((l) => sentIds.has(l.id) || (!isEditable(l) && !seenIds.has(l.id)));
 }
 
 /**

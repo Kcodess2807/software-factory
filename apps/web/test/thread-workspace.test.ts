@@ -734,7 +734,7 @@ describe("plan edits", () => {
     expect(carries(ran, sent)).toBe(true);
     expect(carries([...sent, step("4")], sent)).toBe(false);
     expect(carries(sent.slice(0, 2), sent)).toBe(false);
-    // New ids for the same plan are still the same plan, even with a run-added retry
+    // New ids for the exact same plan still match; extra locked rows with new ids fail safe
     expect(
       carries(
         sent.map((s) => ({ ...s, id: `n${s.id}` })),
@@ -744,12 +744,42 @@ describe("plan edits", () => {
     expect(
       carries(
         [
-          { ...started("n1"), label: "Step 1" },
-          started("nretry"),
-          { ...started("n2"), label: "Revised" },
-          { ...step("n3"), label: "Step 3" },
+          { ...started("n1"), label: "Build" },
+          { ...started("n2"), label: "Build" },
+          { ...started("n3"), label: "Test" },
+          { ...step("n4"), label: "Ship" },
         ],
-        sent,
+        [
+          { ...started("1"), label: "Build" },
+          { ...step("2"), label: "Build" },
+          { ...step("3"), label: "Ship" },
+        ],
+        [
+          { ...started("1"), label: "Build" },
+          { ...step("2"), label: "Test" },
+          { ...step("3"), label: "Ship" },
+        ],
+      ),
+    ).toBe(false);
+    // Removing the second duplicate step still lands when the kept step gets a brand-new retry
+    const dupSeen = [
+      { ...started("b1"), label: "Build" },
+      { ...step("b2"), label: "Build" },
+      { ...step("s"), label: "Ship" },
+    ];
+    const dupSent = [
+      { ...started("b1"), label: "Build" },
+      { ...step("s"), label: "Ship" },
+    ];
+    expect(
+      carries(
+        [
+          { ...started("b1"), label: "Build" },
+          { ...started("b1-retry"), label: "Build" },
+          { ...step("s"), label: "Ship" },
+        ],
+        dupSent,
+        dupSeen,
       ),
     ).toBe(true);
     // Removing B and receiving a replacement where B started/locked must not silently land
