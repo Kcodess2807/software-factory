@@ -734,13 +734,39 @@ describe("plan edits", () => {
     expect(carries(ran, sent)).toBe(true);
     expect(carries([...sent, step("4")], sent)).toBe(false);
     expect(carries(sent.slice(0, 2), sent)).toBe(false);
-    // New ids for the same plan are still the same plan
+    // New ids for the same plan are still the same plan, even with a run-added retry
     expect(
       carries(
         sent.map((s) => ({ ...s, id: `n${s.id}` })),
         sent,
       ),
     ).toBe(true);
+    expect(
+      carries(
+        [
+          { ...started("n1"), label: "Step 1" },
+          started("nretry"),
+          { ...started("n2"), label: "Revised" },
+          { ...step("n3"), label: "Step 3" },
+        ],
+        sent,
+      ),
+    ).toBe(true);
+    // Removing B and receiving a replacement where B started/locked must not silently land
+    const seen = [step("a"), step("b"), step("c")];
+    const withoutB = [step("a"), step("c")];
+    expect(carries([step("a"), started("b"), step("c")], withoutB, seen)).toBe(false);
+    expect(
+      carries(
+        [
+          { ...step("na"), label: "Step a" },
+          { ...started("nb"), label: "Step b" },
+          { ...step("nc"), label: "Step c" },
+        ],
+        withoutB,
+        seen,
+      ),
+    ).toBe(false);
   });
 
   it("loses nothing in silence, whatever the person and the run do in whatever order", () => {

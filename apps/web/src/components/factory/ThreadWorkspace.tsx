@@ -1732,15 +1732,33 @@ export function lateNames(d: Pick<PlanDraft, "seen" | "steps">, live: readonly S
 }
 
 /**
- * Whether a new version is the one that was sent: the same names in the same order. Steps the run
- * has started or repeated meanwhile are its own and don't count against it.
+ * Whether a new version is the one that was sent: the same names in the same order. Newly added
+ * non-editable steps (such as retries) don't count against it, while any step the person removed
+ * or sent under another name must not be skipped.
  */
-export function carries(live: readonly Step[], sent: readonly Step[]): boolean {
-  const ids = new Set(sent.map((s) => s.id));
-  const names = (steps: readonly Step[]) => JSON.stringify(steps.map((s) => s.label));
-  return [live, live.filter((l) => isEditable(l) || ids.has(l.id))].some(
-    (steps) => names(steps) === names(sent),
-  );
+export function carries(
+  live: readonly Step[],
+  sent: readonly Step[],
+  seen: readonly Step[] = sent,
+): boolean {
+  const sentIds = new Set(sent.map((s) => s.id));
+  const removed = seen.filter((s) => !sentIds.has(s.id));
+  const removedIds = new Set(removed.map((s) => s.id));
+  const removedLabels = new Set(removed.map((s) => s.label));
+  if (live.some((l) => removedIds.has(l.id))) return false;
+  let reachable = new Array<boolean>(sent.length + 1).fill(false);
+  reachable[0] = true;
+  for (const l of live) {
+    const skippable = !isEditable(l) && !sentIds.has(l.id) && !removedLabels.has(l.label);
+    const next = new Array<boolean>(sent.length + 1).fill(false);
+    for (let j = 0; j <= sent.length; j++) {
+      if (!reachable[j]) continue;
+      if (skippable) next[j] = true;
+      if (j < sent.length && l.label === sent[j]?.label) next[j + 1] = true;
+    }
+    reachable = next;
+  }
+  return reachable[sent.length] === true;
 }
 
 /**
@@ -2009,7 +2027,7 @@ function PlanPanel({
     ? reconcile(draft.steps, steps, draft.hash === current?.hash ? draft.seen : steps)
     : steps;
   const replaced = draft !== null && draft.hash !== current?.hash;
-  const landed = replaced && draft.saved && carries(steps, draft.sent);
+  const landed = replaced && draft.saved && carries(steps, draft.sent, draft.seen);
   const clash = draft !== null && !replaced && clashes(shown, steps);
   const discard = () => write(() => null);
   useEffect(() => {
