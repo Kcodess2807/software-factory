@@ -96,7 +96,15 @@ export function createSteward(
           });
         transition(entry, "stopped");
       }
-      return terminal ? { ...entry.status, canEnable: false } : entry.status;
+      return terminal
+        ? {
+            ...entry.status,
+            enabled: false,
+            canStop: false,
+            canEnable: false,
+            state: entry.status.state === "off" ? "off" : "stopped",
+          }
+        : entry.status;
     }
     return {
       scopeId,
@@ -127,8 +135,12 @@ export function createSteward(
       transition(entry, "stopped");
       return;
     }
-    // Ignore delayed evidence from the replaced revision, but follow an independent push.
-    if (s.state === "checking" && entry.replacedHash === change.hash) return;
+    // Ignore delayed evidence from the replaced revision until the replacement is observed.
+    if (s.state === "checking" && entry.replacedHash !== undefined) {
+      if (entry.replacedHash === change.hash) return;
+      delete entry.replacedHash;
+      store.write(key(scope), entry);
+    }
     const check = run.evidence[0]?.gates.find(
       (g) => g.name === "required_checks" && g.artifactHash === change.hash,
     );

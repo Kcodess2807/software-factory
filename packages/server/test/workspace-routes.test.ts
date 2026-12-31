@@ -539,3 +539,40 @@ it("refreshes approvals granted while fixing and reconciles a lost replacement a
   });
   rig.close();
 });
+
+it("follows a force-push back to the previously replaced head for both pass and fail", async () => {
+  for (const outcome of ["pass", "fail"] as const) {
+    const rig = await stewardRig();
+    const original = rig.run.artifacts?.at(-1);
+    if (!original?.git) throw Error("missing original change");
+    const originalSha = original.git.headSha;
+    const originalHash = original.hash;
+    rig.fail();
+    await rig.observe();
+    expect(await rig.status()).toMatchObject({ state: "checking", attempt: 1 });
+    // Force-push back to head A after replacement B has already been observed.
+    const reverted = rig.run.artifacts?.at(-1);
+    if (!reverted?.git) throw Error("missing current change");
+    reverted.git.headSha = originalSha;
+    reverted.hash = originalHash;
+    rig.run.run.artifact = { name: reverted.name, type: reverted.type, hash: originalHash };
+    rig.fail();
+    if (outcome === "pass") {
+      const check = rig.card.gates[0];
+      if (!check) throw Error("missing check");
+      check.result = "pass";
+    }
+    await rig.observe();
+    if (outcome === "pass") {
+      expect(await rig.status()).toMatchObject({
+        state: "watching",
+        attempt: 1,
+        lastFailureReason: null,
+      });
+    } else {
+      expect(rig.fix).toHaveBeenCalledTimes(2);
+      expect(await rig.status()).toMatchObject({ state: "checking", attempt: 2 });
+    }
+    rig.close();
+  }
+});
