@@ -16,6 +16,7 @@ export * from "./autonomy/index.ts";
 export { type BenchmarkRoutesOptions, benchmarkRoutes } from "./benchmark-routes.ts";
 export type { BudgetSnapshot } from "./budget-windows.ts";
 export { CHANGE_GROUP_PATH, type ChangeGroupRoutesOptions } from "./change-group-routes.ts";
+export type { StewardHost } from "./ci-steward.ts";
 export {
   CONFIG_REHEARSE_ROUTE,
   type ConfigRehearsal,
@@ -29,6 +30,10 @@ export {
   type ConfigTreeWithRevision,
 } from "./config-rehearse.ts";
 export {
+  CONFIG_IMPORT_ROUTE,
+  CONFIG_INIT_ROUTE,
+  type ConfigDraft,
+  type ConfigGeneration,
   type ConfigStudioOptions,
   configStudioRoutes,
   normalizeConfigRelPath,
@@ -85,6 +90,7 @@ export {
   mcpSetupRoutes,
   redactMessage,
 } from "./mcp-setup-routes.ts";
+export type { PatchHost, ReplaceRevision } from "./patch-selection.ts";
 export * from "./phase4-views/index.ts";
 export { approvalsOfConfig, type BlobReader, blobPolicies, staticPolicies } from "./policies.ts";
 export type { PolicyRoutesOptions, PolicyService } from "./policy-routes.ts";
@@ -124,3 +130,4 @@ export {
 export { contentType, notBuiltPage, resolveInside, serveStatic } from "./static.ts";
 export * from "./status-routes.ts";
 export { eventDisclosure, type TeamOptions } from "./team.ts";
+export type { WorkspaceOptions } from "./workspace-routes.ts";

@@ -17,12 +17,17 @@ import {
   type ApprovalPolicySpec,
   type ConfigDiagnostic,
   type ConfigPlanChange,
+  type ConfigRehearsal,
+  type ConfigRehearsalApproval,
+  type ConfigRehearsalGatePass,
+  type ConfigRehearsalRetry,
+  type ConfigRehearseRequest,
+  type ConfigRehearseResponse,
   type ConfigTreeEntry,
   type ConfigTreeResponse,
   type FactoryEvent,
   type Principal,
   type RiskTier,
-  type RunStatus,
   type Sha256,
   type WorkItem,
 } from "@agentrail/contracts";
@@ -51,102 +56,15 @@ import { isRecord } from "./requests.ts";
 /** `POST` — rehearse a sample work item against the unsaved draft. */
 export const CONFIG_REHEARSE_ROUTE = `${API_PREFIX}/config/rehearse`;
 
-export interface ConfigRehearseRequest {
-  /** Unsaved draft files, laid over `.factory/` in memory. Omitted: rehearse what is on disk. */
-  files?: { path: string; content: string }[];
-  /** The sample work item's title. */
-  title: string;
-  body?: string;
-  labels?: string[];
-  /** "owner/name". Default: the issue intake source's first repository, else `acme/app`. */
-  repo?: string;
-  /** `name` or `name@version`. Default: the workflow the issue intake source starts. */
-  workflow?: string;
-  /** A scenario in `factory simulate --scenario` YAML (triage, gates, approvals, agents, ...). */
-  scenario?: string;
-}
-
-/** One stage in the order the run started or skipped it. */
-export interface ConfigRehearsalStage {
-  stage: string;
-  attempt: number;
-  kind: string | null;
-  entered: boolean;
-  /** Why the stage did not run (`when_false`, ...), or null when it ran. */
-  skippedReason: string | null;
-}
-
-/** A stop where the run waited for people, and who the policy lets decide. */
-export interface ConfigRehearsalApproval {
-  stage: string;
-  attempt: number;
-  policy: string;
-  /** Per quorum group: how many approvals it needs and who the engine found eligible. */
-  required: { group: string; count: number; eligible: string[] }[];
-  /** Who the policy names as approvers, in plain words (`resolver codeowners`, `user:alice`). */
-  approvers: string[];
-  /** Separation-of-duties rules the policy applies (`requester`, `agent`, ...). */
-  excludes: string[];
-  /** People the engine excluded for this run under those rules. */
-  excluded: string[];
-  /** What the scenario's reviewer decided, or null when the run stopped before a decision. */
-  decision: string | null;
-  decidedBy: string | null;
-  /**
-   * Why the engine refused to open this approval (too few independent reviewers, a policy that
-   * didn't resolve, ...), or null when it opened. A refused approval blocks the run.
-   */
-  blocked: string | null;
-}
-
-export interface ConfigRehearsalGatePass {
-  stage: string;
-  attempt: number;
-  outcome: string;
-  /** The first mandatory gate that did not pass. */
-  stoppedAt: string | null;
-  results: { gate: string; result: string }[];
-}
-
-export interface ConfigRehearsalRetry {
-  stage: string;
-  /** The attempt the retry starts. */
-  attempt: number;
-  cause: string;
-  gate: string | null;
-}
-
-export interface ConfigRehearsal {
-  workflow: { name: string; version: number; file: string; configDigest: string };
-  workItem: { title: string; labels: string[]; repo: string };
-  /** Every risk classification, in order; the last one is the run's tier. */
-  risk: { tier: RiskTier; previousTier: RiskTier | null; setBy: string }[];
-  status: RunStatus;
-  reason: string | null;
-  /** Where and why the run is blocked when it ends blocked, in the engine's words. */
-  blocked: { stage: string | null; attempt: number | null; reason: string; detail: string } | null;
-  stages: ConfigRehearsalStage[];
-  approvals: ConfigRehearsalApproval[];
-  gatePasses: ConfigRehearsalGatePass[];
-  retries: ConfigRehearsalRetry[];
-  /** What each scripted person did. */
-  people: { kind: string; stage?: string; detail?: string }[];
-  eventCount: number;
-  /** Whether folding the event log again gives the same run (false is an engine bug). */
-  replayMatches: boolean;
-}
-
-export interface ConfigRehearseResponse {
-  /** True when the draft compiled and the rehearsal ran. */
-  ok: boolean;
-  /** Schema, compile and scenario problems. Any error means no rehearsal. */
-  diagnostics: ConfigDiagnostic[];
-  /** The draft against what is on disk. */
-  changes: ConfigPlanChange[];
-  /** Whether any draft file differs from what is saved on disk. */
-  draft: boolean;
-  rehearsal?: ConfigRehearsal;
-}
+export type {
+  ConfigRehearsal,
+  ConfigRehearsalApproval,
+  ConfigRehearsalGatePass,
+  ConfigRehearsalRetry,
+  ConfigRehearsalStage,
+  ConfigRehearseRequest,
+  ConfigRehearseResponse,
+} from "@agentrail/contracts";
 
 /**
  * `.factory/` as the running coordinator loaded it against what is saved on disk now. Sent as an

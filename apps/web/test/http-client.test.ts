@@ -95,7 +95,7 @@ describe("routes", () => {
     expect(ROUTES).toEqual(API_ROUTES);
   });
 
-  it("accounts for every API v0 route, including reserved workspace routes", async () => {
+  it("exercises every browser API v0 route", async () => {
     const s = agentState({ ...AVERY, mode: "team" });
     const server = fakeFetch(s);
     const r = await connectHttpClient({ fetch: server.fetch, EventSource: FakeEventSource });
@@ -143,6 +143,47 @@ describe("routes", () => {
     await c.resources?.get();
     await c.resources?.prune({ dryRun: true });
     await c.listQuickCommands?.();
+    await c.patchSelection({
+      reviewed: {
+        runId: VERIFY_ID,
+        hash: BLOB_HASH.planWebhookV2,
+        baseSha: "a".repeat(40),
+        headSha: "b".repeat(40),
+      },
+      acceptedIds: ["h1"],
+      includedIds: [],
+    });
+    await c.getCiSteward(VERIFY_ID);
+    await c.actCiSteward(VERIFY_ID, {
+      scopeId: "owner/app#1",
+      expectedGeneration: "1",
+      action: "stop",
+    });
+    await c.getAwayMode("owner/app");
+    await c.putAwayMode({
+      repo: "owner/app",
+      version: "0",
+      until: null,
+      enabled: false,
+      rules: [],
+      summary: [],
+      notifyChannels: [],
+      allowAutoProceedTiers: [],
+      holdProtectedPaths: true,
+    });
+    await c.resolveSources({ repo: "owner/app", urls: ["https://github.com/owner/app/issues/1"] });
+    await c.configStudio?.getWorktreeConfig?.();
+    await c.configStudio?.putWorktreeConfig?.({ envCopy: [".env"], expectedDigest: null });
+    expect(server.hits.slice(-8).map((h) => [h.route, h.method])).toEqual([
+      ["patchSelection", "POST"],
+      ["ciSteward", "GET"],
+      ["ciSteward", "POST"],
+      ["awayMode", "GET"],
+      ["awayMode", "PUT"],
+      ["sourceResolve", "POST"],
+      ["worktreeConfig", "GET"],
+      ["worktreeConfig", "PUT"],
+    ]);
     const stopSession = c.watchSession(VERIFY_ID, { onEvent: () => {} });
     const off1 = c.subscribe(() => {});
     const off2 = c.subscribeRun(VERIFY_ID, () => {});
@@ -155,18 +196,7 @@ describe("routes", () => {
     }
     // The owner CLI issues sessions and opens the browser's login page.
     const cliRoutes = ["login", "loginCode", "factoryMcpSessions", "factoryMcpSessionRevoke"];
-    // Pin the reserved templates until their server and client methods ship together.
-    const reserved = {
-      patchSelection: "/api/v0/runs/:id/patch-selection",
-      ciSteward: "/api/v0/runs/:id/ci-steward",
-      worktreeConfig: "/api/v0/config/worktree",
-      awayMode: "/api/v0/me/away-mode",
-      sourceResolve: "/api/v0/sources/resolve",
-    };
-    expect(API_ROUTES).toMatchObject(reserved);
-    expect([...used, ...cliRoutes, ...Object.keys(reserved)].sort()).toEqual(
-      Object.keys(API_ROUTES).sort(),
-    );
+    expect([...used, ...cliRoutes].sort()).toEqual(Object.keys(API_ROUTES).sort());
     stopSession();
     off1();
     off2();
@@ -492,6 +522,31 @@ describe("agent runs: decisions", () => {
     });
     expect(hit?.headers["idempotency-key"]).toBe("key-1");
     expect(agent.detail("r_a05", AVERY)?.run.status).toBe("approved");
+  });
+
+  it("keeps anchored diff comments on decisions and guidance", async () => {
+    const { c, server } = agentClient();
+    const a = await approvalOf(c, "r_a05");
+    const artifactHash = a.bindsTo[0]?.hash ?? "";
+    const diffComments = [
+      { path: "src/file.ts", line: 2, side: "new" as const, body: "Check this line", artifactHash },
+    ];
+    await c.decide({
+      runId: "r_a05",
+      approvalId: a.approvalId,
+      bindsTo: a.bindsTo,
+      decision: "approve",
+      artifactHash,
+      diffComments,
+    });
+    expect(server.hits.at(-1)?.body).toMatchObject({ kind: "decide", diffComments });
+    await c.act("r_a07", { kind: "guide", text: "Address this", live: "next_turn", diffComments });
+    expect(server.hits.at(-1)?.body).toEqual({
+      kind: "guide",
+      message: "Address this",
+      live: "next_turn",
+      diffComments,
+    });
   });
 
   it("sends requester withdrawal as a rejection bound to the open approval", async () => {
@@ -1160,4 +1215,56 @@ describe("event streams", () => {
     c.close();
     expect(FakeEventSource.instances.every((es) => es.closed)).toBe(true);
   });
+});
+
+it("passes through workspace revisions and exposes conflicts without retrying mutations", async () => {
+  const hits: { url: string; method: string; body: unknown }[] = [];
+  const reviewed = {
+    runId: VERIFY_ID,
+    hash: BLOB_HASH.planWebhookV2,
+    baseSha: "a".repeat(40),
+    headSha: "b".repeat(40),
+  };
+  const request = { reviewed, acceptedIds: ["h1"], includedIds: [] };
+  const c = createHttpClient({
+    me: ME,
+    EventSource: FakeEventSource,
+    fetch: async (url, init) => {
+      hits.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      if (url.endsWith("/init") || url.endsWith("/import-symphony"))
+        return Response.json({ files: [], warnings: [] });
+      if (url.includes("away-mode")) return Response.json({ version: "1" });
+      return Response.json(
+        { ok: false, code: "stale_binding", error: "stale revision" },
+        { status: 409 },
+      );
+    },
+  });
+  expect(await c.patchSelection(request)).toMatchObject({ ok: false, code: "stale_binding" });
+  expect(await c.configStudio?.apply({ files: [], expectedDigest: reviewed.hash })).toMatchObject({
+    ok: false,
+    status: 409,
+  });
+  expect(await c.getAwayMode("owner/app")).toEqual({ ok: true, value: { version: "1" } });
+  await c.configStudio?.init?.();
+  await c.configStudio?.importSymphony?.("workflow");
+  expect(hits).toEqual([
+    { method: "POST", url: API_ROUTES.patchSelection.replace(":id", VERIFY_ID), body: request },
+    {
+      method: "POST",
+      url: API_ROUTES.configApply,
+      body: { files: [], expectedDigest: reviewed.hash },
+    },
+    { method: "GET", url: API_ROUTES.awayMode + "?repo=owner%2Fapp", body: null },
+    { method: "POST", url: "/api/v0/config/init", body: {} },
+    {
+      method: "POST",
+      url: "/api/v0/config/import-symphony",
+      body: { workflowMarkdown: "workflow" },
+    },
+  ]);
 });

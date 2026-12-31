@@ -10,14 +10,19 @@
 import type {
   ActionRefusal,
   AddBenchmarkCaseRequest,
+  AwayModePolicy,
   BenchmarkDetailResponse,
   BenchmarkListResponse,
   BenchmarkReportView,
   Binding,
   BudgetsResponse,
+  CiStewardActionRequest,
+  CiStewardStatus,
   ConfigApplyRequest,
   ConfigApplyResponse,
   ConfigFileResponse,
+  ConfigRehearseRequest,
+  ConfigRehearseResponse,
   ConfigTestFilterRequest,
   ConfigTestFilterResponse,
   ConfigTreeResponse,
@@ -32,6 +37,7 @@ import type {
   ContextSearchResponse,
   ContextWriteResponse,
   CostEstimate,
+  DiffLineComment,
   DirectoryCommand,
   DirectoryResponse,
   FindingsReportsResponse,
@@ -40,6 +46,8 @@ import type {
   NodeTokenRequest,
   NodeTokenResponse,
   NodeView,
+  PatchSelectionRequest,
+  PatchSelectionResult,
   PlanComment,
   PruneResourcesRequest,
   PruneResourcesResponse,
@@ -51,12 +59,16 @@ import type {
   RunPreviewsResponse,
   SessionEvent,
   Sha256,
+  SourceResolveRequest,
+  SourceResolveResponse,
   TeamPolicyDryRunResponse,
   TeamPolicyPut,
   TeamPolicyResponse,
   WorkflowsResponse,
   WorkItem,
   WorkItemCreateRequest,
+  WorktreeConfigUpdateRequest,
+  WorktreeConfigView,
 } from "@agentrail/contracts";
 import type { Viewer } from "../model/access.ts";
 import type { ApprovalBlocker, Channel } from "../model/approval.ts";
@@ -71,11 +83,7 @@ import type {
 } from "../model/mcp-setup.ts";
 import type { SessionState } from "../model/session.ts";
 import type { Decision, InboxItem, Principal, RunDetail, RunSummary } from "../model/types.ts";
-import type {
-  ConfigRehearseRequest,
-  ConfigRehearseResponse,
-  ConfigTreeWithRevision,
-} from "./config-rehearse.ts";
+import type { ConfigTreeWithRevision } from "./config-rehearse.ts";
 
 export type Result<T = undefined> =
   | { ok: true; value: T }
@@ -85,6 +93,7 @@ export type Result<T = undefined> =
       blockers?: ApprovalBlocker[];
       /** Why the server refused the action (HTTP 409), when it said */
       code?: ActionRefusal;
+      status?: number;
     };
 
 export type Unsubscribe = () => void;
@@ -104,6 +113,7 @@ export type DecideInput = {
   bindsTo?: Binding[];
   /** Plan review: comments anchored to lines of the plan */
   comments?: PlanComment[];
+  diffComments?: DiffLineComment[];
 };
 
 /** Actions on blocked runs and questions (§5.5 "Retries used up"). */
@@ -113,7 +123,12 @@ export type RunAction =
    * Guidance for the agent. With `live` (ADR-0020), for the attempt running now: `interrupt` stops
    * its turn first, `next_turn` waits for it to end. Without, as before (a blocked run's guidance).
    */
-  | { kind: "guide"; text: string; live?: "interrupt" | "next_turn" }
+  | {
+      kind: "guide";
+      text: string;
+      diffComments?: DiffLineComment[];
+      live?: "interrupt" | "next_turn";
+    }
   | { kind: "take_over" }
   | { kind: "rerun_gate"; gate?: string }
   | { kind: "reroute"; pool: string }
@@ -220,7 +235,15 @@ export type WorkItemCreated = { workItemId: string; runId: string; duplicate: bo
 /** A stored blob as text: a plan (Markdown), a triage result (JSON), a transcript (JSON lines). */
 export type BlobText = { hash: string; mediaType: string; text: string };
 
-export interface FactoryClient {
+export interface WorkspaceClient {
+  patchSelection(request: PatchSelectionRequest): Promise<PatchSelectionResult>;
+  getCiSteward(runId: string): Promise<Result<CiStewardStatus>>;
+  actCiSteward(runId: string, request: CiStewardActionRequest): Promise<Result<CiStewardStatus>>;
+  getAwayMode(repo: string): Promise<Result<AwayModePolicy>>;
+  putAwayMode(policy: AwayModePolicy): Promise<Result<AwayModePolicy>>;
+  resolveSources(request: SourceResolveRequest): Promise<Result<SourceResolveResponse>>;
+}
+export interface FactoryClient extends Partial<WorkspaceClient> {
   readonly source: DataSource;
   operatorRequest?: import("../phase4/client.ts").OperatorRequest;
   readonly capabilities: Capabilities;
@@ -368,7 +391,12 @@ export interface ResourcesClient {
   prune(request?: PruneResourcesRequest): Promise<Result<PruneResourcesResponse>>;
 }
 
+export type ConfigDraft = { files: ConfigValidateRequest["files"]; warnings: string[] };
 export interface ConfigStudioClient {
+  getWorktreeConfig?(): Promise<Result<WorktreeConfigView>>;
+  putWorktreeConfig?(request: WorktreeConfigUpdateRequest): Promise<Result<WorktreeConfigView>>;
+  init?(): Promise<Result<ConfigDraft>>;
+  importSymphony?(workflowMarkdown: string): Promise<Result<ConfigDraft>>;
   /** The tree, with the running-versus-saved revision when the server has a `.factory/`. */
   tree(): Promise<Result<ConfigTreeWithRevision>>;
   readFile(path: string): Promise<Result<ConfigFileResponse>>;
