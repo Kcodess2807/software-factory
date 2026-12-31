@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { applyConfig } from "@agentrail/config";
 import {
+  API_PREFIX,
   API_ROUTES,
   type ConfigApplyRequest,
   type ConfigApplyResponse,
@@ -30,6 +31,7 @@ import {
   type ConfigFileResponse,
   type ConfigFilterMatch,
   type ConfigPlanChange,
+  type ConfigRehearseRequest,
   type ConfigRouterSimulation,
   type ConfigSaveMode,
   type ConfigTestFilterRequest,
@@ -39,6 +41,9 @@ import {
   type ConfigValidateResponse,
   documentKind,
   type Factory,
+  isPlainClosedRecord,
+  isRepositoryRelativePath,
+  isSha256,
   type ModelRouter,
   type ModelRouterSpec,
   type Principal,
@@ -47,6 +52,7 @@ import {
   validate,
   type WorkItem,
 } from "@agentrail/contracts";
+import { parseGlobs, parsePathsFile } from "@agentrail/gates";
 import {
   checkRouterExpressions,
   resolveModelRouterSync,
@@ -57,7 +63,6 @@ import { parse as parseYaml } from "yaml";
 import type { error as errorFn, jsonBody as jsonBodyFn } from "./app.ts";
 import {
   CONFIG_REHEARSE_ROUTE,
-  type ConfigRehearseRequest,
   type ConfigTreeWithRevision,
   rehearseDraft,
   revisionStatus,
@@ -65,8 +70,19 @@ import {
 } from "./config-rehearse.ts";
 import { isRecord } from "./requests.ts";
 import { denied, type ServerEnv } from "./team.ts";
+import { worktreeRoutes } from "./worktree-routes.ts";
+
+export const CONFIG_INIT_ROUTE = `${API_PREFIX}/config/init`;
+export const CONFIG_IMPORT_ROUTE = `${API_PREFIX}/config/import-symphony`;
+
+export type ConfigGeneration =
+  | { kind: "init" }
+  | { kind: "import-symphony"; workflowMarkdown: string };
+export type ConfigDraft = { files: ConfigValidateRequest["files"]; warnings: string[] };
 
 export interface ProposeConfigPrInput {
+  /** Host must compare against the proposal base before opening the PR. */
+  expectedDigest?: Sha256;
   files: { path: string; content: string }[];
   changes: ConfigPlanChange[];
   branch: string;
@@ -84,6 +100,8 @@ export interface ProposeConfigPrResult {
 }
 
 export interface ConfigStudioOptions {
+  /** Preview only. The CLI host renders its complete starter files without writing to disk. */
+  generate?: (request: ConfigGeneration, actor: Principal) => Promise<ConfigDraft> | ConfigDraft;
   /** Absolute path to the repository root (containing `.factory/`) or the `.factory/` dir itself. */
   factoryDir?: string;
   /** Whether saving is enabled. False on read-only replicas. Default: true. */
@@ -99,6 +117,7 @@ export interface ConfigStudioOptions {
 }
 
 const MAX_CONFIG_BODY = 512 * 1024;
+const PROTECTED_PATHS = "policy/protected-paths.txt";
 const ALLOWED_EXT = /\.(ya?ml|md|json)$/i;
 const SKIP_DIRS = new Set([".git", ".schemas", "resources", "skills", "rubrics"]);
 
@@ -109,8 +128,7 @@ function sha256(text: string): Sha256 {
 export function resolveFactoryRoot(dir: string): string {
   const abs = resolve(dir);
   if (abs.endsWith(`${sep}.factory`) || existsSync(join(abs, "factory.yaml"))) return abs;
-  const child = join(abs, ".factory");
-  return existsSync(child) ? child : abs;
+  return join(abs, ".factory");
 }
 
 function repoRootFor(factoryRoot: string): string {
@@ -137,7 +155,7 @@ function categoryFor(relPath: string): ConfigFileCategory {
 }
 
 function formatFor(relPath: string): "yaml" | "markdown" | "json" {
-  if (/\.md$/i.test(relPath)) return "markdown";
+  if (relPath === PROTECTED_PATHS || /\.md$/i.test(relPath)) return "markdown";
   if (/\.json$/i.test(relPath)) return "json";
   return "yaml";
 }
@@ -148,7 +166,7 @@ export function normalizeConfigRelPath(raw: string): string | null {
   if (!clean || clean.includes("\0") || clean.startsWith("..")) return null;
   const parts = clean.split("/");
   if (parts.some((p) => !p || p === "." || p === ".." || p.startsWith("."))) return null;
-  if (!ALLOWED_EXT.test(clean)) return null;
+  if (clean !== PROTECTED_PATHS && !ALLOWED_EXT.test(clean)) return null;
   return clean;
 }
 
@@ -198,8 +216,8 @@ export function listTree(factoryRoot: string): ConfigTreeEntry[] {
         if (!SKIP_DIRS.has(name) && !name.startsWith(".")) walk(abs);
         continue;
       }
-      if (!st.isFile() || !ALLOWED_EXT.test(name)) continue;
       const rel = relative(factoryRoot, abs).split(sep).join("/");
+      if (!st.isFile() || (rel !== PROTECTED_PATHS && !ALLOWED_EXT.test(name))) continue;
       const text = readFileSync(abs, "utf8");
       const format = formatFor(rel);
       let kind: string | undefined;
@@ -291,6 +309,7 @@ export function validateOverlay(
   // Load existing files
   if (factoryRoot) {
     for (const entry of listTree(factoryRoot)) {
+      if (entry.path.toLowerCase() === "worktree.yaml") continue;
       const abs = confinedPath(factoryRoot, entry.path);
       if (abs && existsSync(abs)) merged.set(entry.path, readFileSync(abs, "utf8"));
     }
@@ -298,15 +317,29 @@ export function validateOverlay(
 
   for (const edit of edits) {
     const norm = normalizeConfigRelPath(edit.path);
-    if (!norm) {
+    if (!norm || norm.toLowerCase() === "worktree.yaml") {
       diagnostics.push({
         severity: "error",
         path: edit.path,
         pointer: "",
         code: "invalid-path",
-        message: `Path ${JSON.stringify(edit.path)} is outside .factory/ or uses an unsupported extension.`,
+        message:
+          norm?.toLowerCase() === "worktree.yaml"
+            ? "Use the dedicated worktree editor."
+            : `Path ${JSON.stringify(edit.path)} is outside .factory/ or uses an unsupported extension.`,
       });
       continue;
+    }
+    if (norm === PROTECTED_PATHS) {
+      for (const bad of parseGlobs(parsePathsFile(edit.content)).invalid) {
+        diagnostics.push({
+          severity: "error",
+          path: norm,
+          pointer: "",
+          code: "invalid-paths-glob",
+          message: bad.error,
+        });
+      }
     }
     const existing = merged.get(norm);
     const action: ConfigPlanChange["action"] =
@@ -510,7 +543,8 @@ function matchFilterObject(
 export async function applyYamlEdits(
   factoryRoot: string,
   edits: readonly { path: string; content: string }[],
-): Promise<{ ok: true } | { ok: false; status: 400 | 422; error: string }> {
+  expectedDigest?: Sha256,
+): Promise<{ ok: true } | { ok: false; status: 400 | 409 | 422; error: string }> {
   const stageDir = join(
     tmpdir(),
     `sf-config-studio-${Date.now()}-${Math.random().toString(16).slice(2)}`,
@@ -528,11 +562,16 @@ export async function applyYamlEdits(
       repoRootFor(factoryRoot),
       stageDir,
       async () => {
-        // The caller validated the merged tree (schemas + router CEL) with validateOverlay.
+        // Recheck under applyConfig's writer lock before the staged tree is published.
+        if (expectedDigest && snapshotOf(listTree(factoryRoot), sha256).digest !== expectedDigest)
+          throw new Error("stale config digest");
       },
       false,
     );
-    return applied.ok ? { ok: true } : { ok: false, status: 422, error: applied.error };
+    if (applied.ok) return { ok: true };
+    if (/stale config digest|active writer|changed during validation/.test(applied.error))
+      return { ok: false, status: 409, error: "configuration changed, reload before saving" };
+    return { ok: false, status: 422, error: applied.error };
   } finally {
     rmSync(stageDir, { recursive: true, force: true });
   }
@@ -572,6 +611,42 @@ export function configStudioRoutes(
   // mounted: this snapshot is the revision it runs. A save changes disk, not the running config.
   const running = factoryRoot ? snapshotOf(listTree(factoryRoot), sha256) : undefined;
 
+  worktreeRoutes(app, { factoryRoot, writable, replica, error, jsonBody });
+  for (const path of [CONFIG_INIT_ROUTE, CONFIG_IMPORT_ROUTE]) {
+    app.post(path, async (c) => {
+      const denied = mayWriteConfig(c, replica);
+      if (denied) return denied;
+      if (!opts.generate) return error(c, 501, "config generation unavailable");
+      const parsed = await jsonBody(c, MAX_CONFIG_BODY);
+      if (!parsed.ok) return parsed.response;
+      const value = parsed.value;
+      let request: ConfigGeneration;
+      if (path === CONFIG_INIT_ROUTE && isPlainClosedRecord(value, [])) request = { kind: "init" };
+      else if (
+        path === CONFIG_IMPORT_ROUTE &&
+        isPlainClosedRecord(value, ["workflowMarkdown"]) &&
+        typeof value.workflowMarkdown === "string" &&
+        value.workflowMarkdown.trim() &&
+        !value.workflowMarkdown.includes("\0")
+      )
+        request = { kind: "import-symphony", workflowMarkdown: value.workflowMarkdown };
+      else return error(c, 400, "invalid config generation request");
+      try {
+        const draft = await opts.generate(request, c.get("caller")?.actor ?? me);
+        if (
+          !draft.files.length ||
+          draft.files.some(
+            (f) => !isRepositoryRelativePath(f.path) || typeof f.content !== "string",
+          )
+        )
+          return error(c, 422, "invalid generated draft");
+        return c.json(draft);
+      } catch {
+        return error(c, 422, "could not generate config draft");
+      }
+    });
+  }
+
   app.get(API_ROUTES.configTree, (c) => {
     const entries = factoryRoot ? listTree(factoryRoot) : [];
     const response: ConfigTreeWithRevision = {
@@ -579,7 +654,7 @@ export function configStudioRoutes(
       writable,
       supportedModes,
       defaultMode,
-      entries,
+      entries: entries.filter((entry) => entry.path.toLowerCase() !== "worktree.yaml"),
       ...(running ? { revision: revisionStatus(running, snapshotOf(entries, sha256)) } : {}),
     };
     return c.json(response);
@@ -817,7 +892,24 @@ export function configStudioRoutes(
       (f): f is { path: string; content: string } =>
         isRecord(f) && typeof f.path === "string" && typeof f.content === "string",
     );
-    const mode: ConfigSaveMode = body.mode === "pr" ? "pr" : "atomic";
+    if (
+      files.length !== body.files.length ||
+      files.some((f) => normalizeConfigRelPath(f.path) !== f.path) ||
+      new Set(files.map((f) => f.path)).size !== files.length ||
+      (body.mode !== undefined && body.mode !== "pr" && body.mode !== "atomic")
+    )
+      return error(c, 400, "invalid config edits");
+    if (!factoryRoot) return error(c, 403, "configuration studio is read-only");
+    if (existsSync(join(repoRootFor(factoryRoot), ".factory-write-lock")))
+      return error(c, 409, "configuration has an active writer");
+    if (body.expectedDigest !== undefined) {
+      if (!isSha256(body.expectedDigest)) return error(c, 400, "invalid expectedDigest");
+      if (snapshotOf(listTree(factoryRoot), sha256).digest !== body.expectedDigest)
+        return error(c, 409, "configuration changed, reload before saving");
+    }
+    const mode: ConfigSaveMode = body.mode ?? "atomic";
+    if (mode !== "pr" && files.some((f) => f.path === PROTECTED_PATHS))
+      return error(c, 403, "propose protected paths as a PR");
     const validation = validateOverlay(factoryRoot, files);
     const errors = validation.diagnostics.filter((d) => d.severity === "error");
     if (errors.length > 0) {
@@ -847,16 +939,21 @@ export function configStudioRoutes(
           .filter((ch) => ch.action !== "unchanged")
           .map((ch) => ch.path)
           .join(", ")}`;
-      const pr: ProposeConfigPrResult = opts.proposePr
-        ? await opts.proposePr({
-            files,
-            changes: validation.changes,
-            branch,
-            title,
-            body: prBody,
-            actor,
-          })
-        : { branch, title, status: "prepared" };
+      if (!opts.proposePr) return error(c, 501, "PR proposals unavailable");
+      let pr: ProposeConfigPrResult;
+      try {
+        pr = await opts.proposePr({
+          ...(body.expectedDigest ? { expectedDigest: body.expectedDigest } : {}),
+          files,
+          changes: validation.changes,
+          branch,
+          title,
+          body: prBody,
+          actor,
+        });
+      } catch {
+        return error(c, 502, "could not propose configuration");
+      }
       const response: ConfigApplyResponse = {
         ok: true,
         mode: "pr",
@@ -868,12 +965,11 @@ export function configStudioRoutes(
     }
 
     // Atomic apply: stage YAML documents via @agentrail/config `applyConfig` and write agent Markdown safely.
-    if (!factoryRoot) return error(c, 403, "config studio is read-only on this server");
     const yamlEdits = files.filter((f) => /\.(ya?ml|json)$/i.test(f.path));
     const mdEdits = files.filter((f) => /\.md$/i.test(f.path));
 
     if (yamlEdits.length > 0) {
-      const applied = await applyYamlEdits(factoryRoot, yamlEdits);
+      const applied = await applyYamlEdits(factoryRoot, yamlEdits, body.expectedDigest);
       if (!applied.ok) return error(c, applied.status, applied.error);
     }
 

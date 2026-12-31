@@ -53,7 +53,12 @@ import {
 } from "./autonomy/index.ts";
 import { type BenchmarkRoutesOptions, benchmarkRoutes } from "./benchmark-routes.ts";
 import { type ChangeGroupRoutesOptions, changeGroupRoutes } from "./change-group-routes.ts";
-import { type ConfigStudioOptions, configStudioRoutes } from "./config-routes.ts";
+import {
+  CONFIG_IMPORT_ROUTE,
+  CONFIG_INIT_ROUTE,
+  type ConfigStudioOptions,
+  configStudioRoutes,
+} from "./config-routes.ts";
 import { type ConnectionsOptions, connectionRoutes } from "./connection-routes.ts";
 import { type ContextRoutesOptions, contextRoutes } from "./context-routes.ts";
 import { controlRoutes } from "./control-routes.ts";
@@ -91,6 +96,7 @@ import {
   type TeamOptions,
   viewerRights,
 } from "./team.ts";
+import { type WorkspaceOptions, workspaceRoutes } from "./workspace-routes.ts";
 
 export { parseAction } from "./requests.ts";
 
@@ -101,6 +107,7 @@ export type ActionHandler = (
 ) => Promise<{ ok: true } | (ApiError & { status?: number })>;
 
 export interface AppOptions {
+  workspace?: WorkspaceOptions;
   actionChannel?: ApprovalChannel;
   changeGroups?: ChangeGroupRoutesOptions;
   team?: TeamOptions;
@@ -1265,6 +1272,13 @@ export function createApp(options: AppOptions) {
     me: options.me,
   });
   pushRoutes(app, options.push, { error, jsonBody, caller: coordinatorCaller });
+  const closeWorkspace = workspaceRoutes(app, options, {
+    error,
+    jsonBody,
+    isTimestamp,
+    replica: Boolean(team?.replica),
+    readRights,
+  });
   configStudioRoutes(app, options.configStudio, {
     error,
     jsonBody,
@@ -1326,6 +1340,10 @@ export function createApp(options: AppOptions) {
     [API_ROUTES.events, "GET, HEAD"],
     [API_ROUTES.runEvents, "GET, HEAD"],
     [API_ROUTES.runActions, "POST"],
+    [API_ROUTES.patchSelection, "POST"],
+    [API_ROUTES.ciSteward, "GET, HEAD, POST"],
+    [API_ROUTES.awayMode, "GET, HEAD, PUT"],
+    [API_ROUTES.sourceResolve, "POST"],
     [API_ROUTES.workItems, "GET, HEAD, POST"],
     [API_ROUTES.estimate, "POST"],
     [API_ROUTES.workflows, "GET, HEAD"],
@@ -1333,6 +1351,9 @@ export function createApp(options: AppOptions) {
   ];
   if (options.configStudio)
     allowed.push(
+      [CONFIG_INIT_ROUTE, "POST"],
+      [CONFIG_IMPORT_ROUTE, "POST"],
+      [API_ROUTES.worktreeConfig, "GET, HEAD, PUT"],
       [API_ROUTES.configTree, "GET, HEAD"],
       [API_ROUTES.configFile, "GET, HEAD"],
       [API_ROUTES.configValidate, "POST"],
@@ -1402,6 +1423,7 @@ export function createApp(options: AppOptions) {
     streams: () => hub.size(),
     /** Ends every SSE stream; call before closing the socket. */
     closeStreams: () => {
+      closeWorkspace();
       closeSessions();
       hub.closeAll();
     },
