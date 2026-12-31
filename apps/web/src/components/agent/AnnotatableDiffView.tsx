@@ -220,7 +220,7 @@ export function AnnotatableDiffView({
                   <div key={line.key}>
                     <div
                       className="sf-diff__line"
-                      data-k={dataKind}
+                      data-kind={dataKind}
                       style={{ display: "flex", alignItems: "baseline", gap: "0.5rem" }}
                     >
                       {line.anchorLine !== undefined ? (
@@ -239,9 +239,9 @@ export function AnnotatableDiffView({
                             textAlign: "right",
                             background: "transparent",
                             border: "none",
-                            color: "var(--muted-foreground)",
+                            color: "var(--sf-muted)",
                             cursor: "pointer",
-                            fontFamily: "var(--font-mono)",
+                            fontFamily: "var(--sf-mono)",
                             fontSize: "0.75rem",
                             padding: "0 0.25rem",
                             flexShrink: 0,
@@ -277,10 +277,10 @@ export function AnnotatableDiffView({
                         style={{
                           margin: "0.25rem 0.75rem 0.5rem 4rem",
                           padding: "0.5rem 0.75rem",
-                          borderRadius: "var(--radius)",
-                          border: "1px solid var(--border)",
-                          background: "var(--card)",
-                          fontFamily: "var(--font-sans)",
+                          borderRadius: "var(--sf-radius)",
+                          border: "1px solid var(--sf-border)",
+                          background: "var(--sf-surface)",
+                          fontFamily: "var(--sf-font)",
                           display: "flex",
                           justifyContent: "space-between",
                           alignItems: "flex-start",
@@ -323,10 +323,10 @@ export function AnnotatableDiffView({
                         style={{
                           margin: "0.25rem 0.75rem 0.5rem 4rem",
                           padding: "0.75rem",
-                          borderRadius: "var(--radius)",
-                          border: "1px solid var(--ring)",
-                          background: "var(--card)",
-                          fontFamily: "var(--font-sans)",
+                          borderRadius: "var(--sf-radius)",
+                          border: "1px solid var(--sf-focus)",
+                          background: "var(--sf-surface)",
+                          fontFamily: "var(--sf-font)",
                         }}
                       >
                         <label
@@ -351,13 +351,13 @@ export function AnnotatableDiffView({
                           placeholder="Describe the change you want on this line…"
                           style={{
                             width: "100%",
-                            fontFamily: "var(--font-sans)",
+                            fontFamily: "var(--sf-font)",
                             fontSize: "0.875rem",
                             padding: "0.5rem",
-                            borderRadius: "var(--radius)",
-                            border: "1px solid var(--border)",
-                            background: "var(--background)",
-                            color: "var(--foreground)",
+                            borderRadius: "var(--sf-radius)",
+                            border: "1px solid var(--sf-border)",
+                            background: "var(--sf-tray)",
+                            color: "var(--sf-ink)",
                           }}
                         />
                         <div
