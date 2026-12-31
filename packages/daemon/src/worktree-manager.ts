@@ -579,16 +579,14 @@ export function createWorktreeManager(options: WorktreeManagerOptions): Worktree
     async draftPr({ path, title, body = "", baseRef }) {
       const topic = await topicBranch(path);
       if (!topic) return fail("draft PR requires a topic branch with a commit");
-      const upstream = await git(path, ["rev-parse", "--verify", "--quiet", "@{u}"]);
-      const remoteRef = upstream.ok
-        ? upstream
-        : await git(path, [
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            `refs/remotes/origin/${topic.branch}`,
-          ]);
-      if (!remoteRef.ok || remoteRef.stdout.trim() !== topic.headSha) {
+      const [upstream, originRef] = await Promise.all([
+        git(path, ["rev-parse", "--verify", "--quiet", "@{u}"]),
+        git(path, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${topic.branch}`]),
+      ]);
+      const pushed =
+        (upstream.ok && upstream.stdout.trim() === topic.headSha) ||
+        (originRef.ok && originRef.stdout.trim() === topic.headSha);
+      if (!pushed) {
         return fail("push the current commit before opening a draft PR");
       }
       const result = await (options.runGh ?? runCommand)(
