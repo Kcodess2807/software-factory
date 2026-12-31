@@ -1015,6 +1015,18 @@ export function createApp(options: AppOptions) {
     if (!parsed.ok) return parsed.response;
     const form = parseWorkItem(parsed.value);
     if (typeof form === "string") return error(c, 400, form);
+    if (
+      form.mode !== undefined ||
+      form.providerId !== undefined ||
+      form.worktreePath !== undefined ||
+      form.sources !== undefined
+    ) {
+      return error(
+        c,
+        501,
+        "per-request launch overrides (mode, providerId, worktreePath, sources) are not supported by this coordinator",
+      );
+    }
     if (!options.coordinator)
       return error(c, 501, "work item handling is not available in this mode");
     const requester = caller?.actor ?? options.me;

@@ -625,7 +625,7 @@ it("serves the canonical unified diff on GET patchSelection for hunk review", as
   close();
 });
 
-it("accepts LaunchConfig fields in parseWorkItem and rejects invalid values", () => {
+it("accepts LaunchConfig fields in parseWorkItem, rejects invalid values, and fails closed on unsupported overrides", async () => {
   const valid = parseWorkItem({
     title: "Fix retry backoff",
     repo: "acme/billing",
@@ -638,4 +638,18 @@ it("accepts LaunchConfig fields in parseWorkItem and rejects invalid values", ()
   expect(parseWorkItem({ title: "Fix", mode: "bogus_tier" })).toBe("invalid field: mode");
   expect(parseWorkItem({ title: "Fix", sources: [123] })).toBe("invalid field: sources");
   expect(parseWorkItem({ title: "Fix", providerId: "   " })).toBe("invalid field: providerId");
+
+  const { request, close } = client({ stateDir: temp() });
+  for (const field of [
+    { mode: "local_isolated_subscription" },
+    { providerId: "codex" },
+    { worktreePath: "/tmp/wt-1" },
+    { sources: ["https://github.com/acme/billing/issues/42"] },
+  ]) {
+    const res = await request(API_ROUTES.workItems, { title: "Fix retry backoff", ...field });
+    expect(res.status).toBe(501);
+  }
+  const bad = await request(API_ROUTES.workItems, { title: "Fix retry backoff", mode: "bogus" });
+  expect(bad.status).toBe(400);
+  close();
 });
