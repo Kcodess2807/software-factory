@@ -9,11 +9,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
   acceptedPlan,
-  asSent,
   attemptStates,
   beginPlan,
   blockedAt,
   type ContextMeter,
+  carries,
   changeSteps,
   clashes,
   composerKey,
@@ -31,6 +31,7 @@ import {
   moveStep,
   nextHandoff,
   optionKey,
+  type PlanDraft,
   type Props,
   planBars,
   reconcile,
@@ -644,15 +645,15 @@ describe("plan edits", () => {
     const live = [started("1"), step("2")].map((s) =>
       s.id === "1" ? { ...s, label: "Deploy" } : s,
     );
-    expect(lateNames({ from, steps: renamed }, from)).toEqual([]);
-    expect(lateNames({ from, steps: renamed }, live).map((s) => s.label)).toEqual([
+    expect(lateNames({ seen: from, steps: renamed }, from)).toEqual([]);
+    expect(lateNames({ seen: from, steps: renamed }, live).map((s) => s.label)).toEqual([
       "Deploy only to staging",
     ]);
-    expect(lateNames({ from, steps: from }, live)).toEqual([]);
-    expect(lateNames({ from, steps: live }, live)).toEqual([]);
+    expect(lateNames({ seen: from, steps: from }, live)).toEqual([]);
+    expect(lateNames({ seen: from, steps: live }, live)).toEqual([]);
     // The run took the same name, so nothing was lost
     const same = live.map((s) => ({ ...s, label: renamed[Number(s.id) - 1]?.label ?? s.label }));
-    expect(lateNames({ from, steps: renamed }, same)).toEqual([]);
+    expect(lateNames({ seen: from, steps: renamed }, same)).toEqual([]);
   });
 
   it("keeps reporting a late name through every other edit", () => {
@@ -665,26 +666,20 @@ describe("plan edits", () => {
       (all) => all.filter((s) => s.id !== "2"),
       (all) => all.map((s) => (s.id === "2" ? { ...s, label: "Other" } : s)),
     ];
-    let steps: readonly Step[] = renamed;
+    let draft: Pick<PlanDraft, "seen" | "steps"> = { seen: from, steps: renamed };
     for (const edit of edits) {
-      steps = changeSteps({ from, steps }, live, edit);
-      expect(lateNames({ from, steps }, live).map((s) => s.label)).toEqual(["Deploy staging"]);
+      draft = changeSteps(draft, live, edit);
+      expect(lateNames(draft, live).map((s) => s.label)).toEqual(["Deploy staging"]);
     }
-    expect(steps.map((s) => s.id)).toEqual(["1", "3", "new-1"]);
+    expect(draft.steps.map((s) => s.id)).toEqual(["1", "3", "new-1"]);
     // The run still decides what can move: nothing passes the step that started
-    expect(changeSteps({ from, steps: renamed }, live, (all) => moveStep(all, "2", 0))).toEqual(
-      renamed,
-    );
+    const first = { seen: from, steps: renamed };
+    expect(changeSteps(first, live, (all) => moveStep(all, "2", 0)).steps).toEqual(renamed);
   });
 
   it("has nothing left to send twice once a plan was accepted", () => {
     const comment = { text: "Why this order?", quote: "Step 2" };
     const only = { ...beginPlan(HASH as never, steps), comments: [comment] };
-    // Nothing was added meanwhile, so what is sent is the draft itself, comments and all
-    expect(asSent(only, steps)).toBe(only);
-    const grown = asSent(only, [...steps, started("late")]);
-    expect(grown.steps.at(-1)?.id).toBe("late");
-    expect(acceptedPlan(grown)).toBeNull();
     expect(acceptedPlan(only)).toBeNull();
     const moved = { ...only, steps: moveStep(steps, "3", 1) };
     const left = acceptedPlan(moved);
@@ -701,13 +696,133 @@ describe("plan edits", () => {
     const shown = reconcile(moved, live, from);
     expect(shown.map((s) => s.id)).toEqual(["1", "retry", "3", "2"]);
     expect(clashes(shown, live)).toBe(false);
-    const next = changeSteps({ from, steps: moved }, live, (all) => [...all, step("new-1")]);
-    expect(next.map((s) => s.id)).toEqual(["1", "retry", "3", "2", "new-1"]);
-    expect(lateNames({ from, steps: next }, live)).toEqual([]);
+    const next = changeSteps({ seen: from, steps: moved }, live, (all) => [...all, step("new-1")]);
+    expect(next.steps.map((s) => s.id)).toEqual(["1", "retry", "3", "2", "new-1"]);
+    expect(lateNames(next, live)).toEqual([]);
     // A step the person did remove stays removed
     const removed = from.filter((s) => s.id !== "2");
     expect(reconcile(removed, live, from).map((s) => s.id)).toEqual(["1", "retry", "3"]);
     expect(reconcile([], [retry], []).map((s) => s.id)).toEqual(["retry"]);
+  });
+
+  it("remembers a step the run added while the person was editing", () => {
+    const [a, b] = [step("a"), step("b")];
+    const live = [a, step("c", { label: "Check" }), b];
+    const begun = { seen: [a, b], steps: moveStep([a, b], "b", 0) };
+    // Taken out, it stays out
+    const out = changeSteps(begun, live, (all) => all.filter((s) => s.id !== "c"));
+    expect(reconcile(out.steps, live, out.seen).map((s) => s.id)).toEqual(["b", "a"]);
+    const again = changeSteps(out, live, (all) => [...all, step("new-1")]);
+    expect(again.steps.map((s) => s.id)).toEqual(["b", "a", "new-1"]);
+    // Renamed, it is reported when it starts too early
+    const renamed = changeSteps(begun, live, (all) =>
+      all.map((s) => (s.id === "c" ? { ...s, label: "Check twice" } : s)),
+    );
+    const running = [a, { ...started("c"), label: "Check" }, b];
+    expect(lateNames(renamed, live)).toEqual([]);
+    expect(lateNames(renamed, running).map((s) => s.label)).toEqual(["Check twice"]);
+  });
+
+  it("takes a version for the one that was sent only if it carries every name", () => {
+    const sent = [started("1"), step("2", { label: "Revised" }), step("3")];
+    expect(carries(sent, sent)).toBe(true);
+    // The step started under its old name: the new one never got there
+    const kept = [started("1"), { ...started("2"), label: "Step 2" }, step("3")];
+    expect(carries(kept, sent)).toBe(false);
+    // It started under the new name, and the run added a retry of its own
+    const ran = [started("1"), started("retry"), { ...started("2"), label: "Revised" }, step("3")];
+    expect(carries(ran, sent)).toBe(true);
+    expect(carries([...sent, step("4")], sent)).toBe(false);
+    expect(carries(sent.slice(0, 2), sent)).toBe(false);
+    // New ids for the same plan are still the same plan
+    expect(
+      carries(
+        sent.map((s) => ({ ...s, id: `n${s.id}` })),
+        sent,
+      ),
+    ).toBe(true);
+  });
+
+  it("loses nothing in silence, whatever the person and the run do in whatever order", () => {
+    type Does =
+      | { by: "person"; does: "rename" | "remove" | "add"; at: number }
+      | { by: "person"; does: "move"; at: number; to: number }
+      | { by: "run"; does: "start" | "insert" | "retry"; at: number };
+    const at = fc.nat(9);
+    const person = fc.oneof(
+      fc.record({
+        by: fc.constant("person" as const),
+        does: fc.constantFrom("rename" as const, "remove" as const, "add" as const),
+        at,
+      }),
+      fc.record({
+        by: fc.constant("person" as const),
+        does: fc.constant("move" as const),
+        at,
+        to: at,
+      }),
+    );
+    const run = fc.record({
+      by: fc.constant("run" as const),
+      does: fc.constantFrom("start" as const, "insert" as const, "retry" as const),
+      at,
+    });
+    fc.assert(
+      fc.property(fc.array(fc.oneof(person, run), { maxLength: 14 }), (acts: Does[]) => {
+        let live: Step[] = ["a", "b", "c", "d"].map((id) => step(id));
+        let d: Pick<PlanDraft, "seen" | "steps"> = beginPlan(HASH as never, live);
+        const names = new Map<string, string>();
+        const removed = new Set<string>();
+        acts.forEach((act, n) => {
+          if (act.by === "run") {
+            const i = act.at % live.length;
+            const s = live[i] as Step;
+            if (act.does === "start") {
+              // The run works in order, so everything before a started step has started as well
+              live = live.map((l, k) => (k <= i ? { ...l, ...started(l.id), label: l.label } : l));
+            } else if (act.does === "insert") live.splice(i + 1, 0, step(`run-${n}`));
+            else if (!isEditable(s)) live.splice(i + 1, 0, started(`again-${n}`));
+            return;
+          }
+          const shown = reconcile(d.steps, live, d.seen);
+          const s = shown[act.at % Math.max(shown.length, 1)];
+          if (act.does === "add") {
+            names.set(`mine-${n}`, `Mine ${n}`);
+            const mine = step(`mine-${n}`, { label: `Mine ${n}` });
+            d = changeSteps(d, live, (all) => [...all, mine]);
+          } else if (s && isEditable(s)) {
+            if (act.does === "rename") {
+              names.set(s.id, `Named ${n}`);
+              d = changeSteps(d, live, (all) =>
+                all.map((x) => (x.id === s.id ? { ...x, label: `Named ${n}` } : x)),
+              );
+            } else if (act.does === "remove") {
+              removed.add(s.id);
+              names.delete(s.id);
+              d = changeSteps(d, live, (all) => all.filter((x) => x.id !== s.id));
+            } else if (act.does === "move")
+              d = changeSteps(d, live, (all) => moveStep(all, s.id, act.to));
+          }
+        });
+        const shown = reconcile(d.steps, live, d.seen);
+        const ids = shown.map((s) => s.id);
+        expect(new Set(ids).size).toBe(ids.length);
+        for (const id of removed) expect(ids).not.toContain(id);
+        const late = new Set(lateNames(d, live).map((s) => s.id));
+        for (const [id, name] of names) {
+          const s = shown.find((x) => x.id === id);
+          expect(s).toBeDefined();
+          // Either the plan would go out with the person's name, or they are told that it can't
+          if (s?.label !== name) expect(late).toContain(id);
+        }
+        if (clashes(shown, live)) return;
+        // What the run has started goes out as it is, all of it and in the run's order
+        const fixed = live.filter((l) => !isEditable(l));
+        expect(shown.filter((x) => !isEditable(x))).toEqual(fixed);
+        for (const l of live) if (!removed.has(l.id)) expect(ids).toContain(l.id);
+      }),
+      { numRuns: 2000 },
+    );
   });
 
   it("draws a step whatever its id is called", () => {
