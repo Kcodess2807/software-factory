@@ -69,12 +69,12 @@ import {
   prepareAgents,
   replaceWorkspaceRevision,
   WORKFLOW_NODE,
+  type WorkspaceAgents,
 } from "./up-agents.ts";
 import { localModeError, type UpArgs } from "./up-args.ts";
 import { gatewayBuild } from "./up-docker-gateway.ts";
 import { readForgeDirectoryBinding } from "./up-forge.ts";
 import { findFactoryNet } from "./up-git-proxy.ts";
-import { LOCAL_REPO } from "./up-local-git.ts";
 import { planServeWorkers, type ServeWorkersPlan, showAddress } from "./up-serve-workers.ts";
 import { prepareVerify, type VerifyRuntime } from "./up-verify.ts";
 
@@ -305,7 +305,7 @@ export async function startUp(
   let server: RunningServer | undefined;
   let liveTimer: ReturnType<typeof setTimeout> | undefined;
   let verification: Awaited<ReturnType<typeof prepareVerify>> | undefined;
-  let agents: AgentsStarted | undefined;
+  let agents: WorkspaceAgents | undefined;
   let stopped = false;
   const cleanup = async () => {
     stopped = true;
@@ -939,7 +939,7 @@ export function stewardHost(
 
 function workspaceHost(
   source: CoreSource,
-  agents: AgentsStarted | undefined,
+  agents: WorkspaceAgents | undefined,
   project: string,
   stateDir: string,
   args: UpArgs,
@@ -947,13 +947,9 @@ function workspaceHost(
   rt: UpRuntime,
   warn: (text: string) => void,
 ): WorkspaceOptions {
-  const slug = args.local ? LOCAL_REPO : githubSlug(gitRemote(project));
+  const binding = agents?.workspaceRepository;
   const repository = (repo: string) =>
-    slug && repo.toLowerCase() === slug.toLowerCase()
-      ? args.local
-        ? join(stateDir, "local-checkout.git")
-        : project
-      : undefined;
+    binding && repo.toLowerCase() === binding.slug.toLowerCase() ? binding.root : undefined;
   const replaceRevision: StewardHost["replaceRevision"] = async (input) => {
     const root = repository(input.artifact.git.repo);
     if (!agents || !root || input.signal?.aborted) return false;
@@ -967,7 +963,15 @@ function workspaceHost(
     stateDir: join(
       stateDir,
       "workspace",
-      sha256Hex(JSON.stringify([realpathSync(project), slug, args.node, owner.id])),
+      sha256Hex(
+        JSON.stringify([
+          realpathSync(project),
+          binding?.origin,
+          binding?.slug,
+          args.node,
+          owner.id,
+        ]),
+      ),
     ),
     patch: { repository, replaceRevision },
     steward: stewardHost(source, replaceRevision, rt.repairCandidate, warn),

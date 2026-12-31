@@ -106,6 +106,7 @@ import {
 } from "@agentrail/workflow";
 import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
+import { githubSlug, gitRemote } from "./init.ts";
 import { previewPolicy, wireAdmission } from "./up-admission.ts";
 import { loadAgentsConfig } from "./up-agents-config.ts";
 import { runEvents, wireAgentEffectors } from "./up-agents-effectors.ts";
@@ -123,7 +124,7 @@ import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git
 import { repoResolver, resolverInputs } from "./up-github.ts";
 import { embeddedJudge, embeddedJudgeCatalog, judgeSpend } from "./up-judge.ts";
 import { wireLocalEffectors } from "./up-local-agents.ts";
-import { openLocalGit } from "./up-local-git.ts";
+import { LOCAL_REPO, openLocalGit } from "./up-local-git.ts";
 import { localMcpHook, remoteMcpAccess, wireMcp } from "./up-mcp.ts";
 import { spendOf, startModelProxy } from "./up-model-proxy.ts";
 import { peopleDirectoryDomain } from "./up-people.ts";
@@ -184,7 +185,11 @@ export function workerId(): string {
   return `${host.slice(0, 40)}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
 }
 
-export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> {
+export type WorkspaceAgents = AgentsStarted & {
+  workspaceRepository: { slug: string; root: string; origin: string } | undefined;
+};
+
+export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents> {
   const { args, rt, source, owner, warn } = input;
   const env = rt.env ?? process.env;
   const now = rt.now ?? Date.now;
@@ -804,7 +809,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     ...(local ? {} : wireAdmission({ ...admission, warn })),
   });
 
-  return startAgentsRuntime(input, config, {
+  const started = await startAgentsRuntime(input, config, {
     directory,
     env,
     now,
@@ -832,6 +837,22 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     sessions,
     effectors: wiredEffectors,
   });
+  // Bind the worktree once to the same repository the coordinator admitted. A matching
+  // slug at a different forge never authorizes the local checkout.
+  const remote = local ? undefined : gitRemote(input.root);
+  const slug = config.repos.find((repo) => {
+    if (!remote) return false;
+    if (!forge && host === "github.com" && githubSlug(remote)?.toLowerCase() === repo.toLowerCase())
+      return true;
+    const expected = forge ? forgeCloneUrl(forge, repo) : `${web}/${repo}.git`;
+    return remote.replace(/\.git$/, "") === expected.replace(/\.git$/, "");
+  });
+  const workspaceRepository = local
+    ? { slug: LOCAL_REPO, root: local.bare, origin: "local" }
+    : slug
+      ? { slug, root: input.root, origin: web }
+      : undefined;
+  return Object.assign(started, { workspaceRepository });
 }
 
 /** An attempt's MCP hook, given the request its gateway binding is scoped by (`mcpScoped`). */
