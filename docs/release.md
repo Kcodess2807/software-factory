@@ -148,15 +148,14 @@ The release workflow is [.github/workflows/release.yml](../.github/workflows/rel
 
 ## Mac app DMG
 
-The macOS desktop app (`apps/mac`) is packaged separately from the CLI archives and is currently **Apple Silicon (`arm64`) only**. Without a Developer ID the build is **ad-hoc signed**:
+The macOS desktop app (`apps/mac`) is packaged separately from the CLI archives and is currently **Apple Silicon (`arm64`) only**. With all signing and notarization variables unset, the build is **ad-hoc signed** for local testing only:
 
 ```sh
-source ~/.nvm/nvm.sh && nvm use
 bun install --frozen-lockfile
 bun run --cwd apps/mac build
 ```
 
-This writes `apps/mac/build/Agentrail Factory.app` and `apps/mac/build/Agentrail Factory.dmg`. When attaching an ad-hoc DMG to a GitHub Release, include the quarantine command in the release notes so Gatekeeper allows launching it after download:
+This writes `apps/mac/build/electron/mac-arm64/Agentrail Factory.app`, `apps/mac/build/electron/Agentrail Factory.dmg`, and the updater ZIP. When attaching an ad-hoc DMG to a GitHub Release, include the quarantine command in the release notes so Gatekeeper allows launching it after download:
 
 ```sh
 xattr -dr com.apple.quarantine "/Applications/Agentrail Factory.app"
@@ -167,20 +166,24 @@ xattr -dr com.apple.quarantine "/Applications/Agentrail Factory.app"
 A signed and notarized DMG needs an Apple Developer membership, a **Developer ID Application** certificate in the login Keychain (only the Account Holder can create one), and notarization credentials. Store the credentials in the Keychain once, with an App Store Connect team API key:
 
 ```sh
-xcrun notarytool store-credentials agentrail-notary --key AuthKey_XXXX.p8 --key-id XXXX --issuer <issuer ID>
+xcrun notarytool store-credentials factory-notary --key AuthKey_XXXX.p8 --key-id XXXX --issuer <issuer ID>
 ```
 
-Then build with both variables set:
+Then build with both Electron signing variables set (omit the `Developer ID Application:` prefix from `CSC_NAME`, and make sure legacy `ELECTROBUN_DEVELOPER_ID` / `MAC_NOTARY_PROFILE` are unset — `apps/mac/scripts/sign.ts` fails closed if legacy or incomplete signing variables are present):
 
 ```sh
-export ELECTROBUN_DEVELOPER_ID="Developer ID Application: Name (TEAMID)"   # security find-identity -v -p codesigning
-export MAC_NOTARY_PROFILE=agentrail-notary
+export CSC_NAME="Name (TEAMID)"   # security find-identity -v -p codesigning
+export APPLE_KEYCHAIN_PROFILE=factory-notary
 bun run --cwd apps/mac build
 ```
 
-`apps/mac/scripts/sign.ts` signs every binary with the hardened runtime, has Apple notarize the DMG and staples the ticket to it. Electrobun's own `codesign` and `notarize` stay off: it signs the nested Bun under another identifier, and macOS refuses notifications from that ([ADR-0010](decisions/0010-mac-app.md)). Check the result before publishing it, then open a downloaded copy on another Mac and click a notification:
+`apps/mac/scripts/sign.ts` verifies the signed app bundle, its notarization ticket, and Gatekeeper assessment, then submits and staples the signed DMG ([ADR-0030](decisions/0030-desktop-daemon-and-electron-shell.md)). Check the result before publishing it, then open a downloaded copy on another Mac and click a notification:
 
 ```sh
-xcrun stapler validate "apps/mac/build/Agentrail Factory.dmg"
-spctl --assess --type execute --verbose "apps/mac/build/Agentrail Factory.app"
+out="apps/mac/build/electron"
+app="$out/mac-arm64/Agentrail Factory.app"
+codesign --verify --deep --strict "$app"
+xcrun stapler validate "$app"
+spctl --assess --type execute --verbose "$app"
+xcrun stapler validate "$out/Agentrail Factory.dmg"
 ```
