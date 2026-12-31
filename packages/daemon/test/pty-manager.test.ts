@@ -79,11 +79,29 @@ describe("pty manager", () => {
   it("keeps interactive agents alive across interrupted turns and escalates back-to-back interrupts", async () => {
     const { manager, start, status } = setup({ spawners: {} });
     // Directly launched interactive program that handles Ctrl-C and keeps accepting turns.
+    // Avoids /bin/sh `while read` because Debian/Ubuntu dash exits the loop on EINTR (130).
     const agent = start({
       command: [
-        "/bin/sh",
-        "-c",
-        `trap 'echo turn-cancelled' INT; echo agent-ready; while read line; do echo "got:$line"; done`,
+        process.execPath,
+        "-e",
+        [
+          'process.on("SIGINT", () => process.stdout.write("turn-cancelled\\n"));',
+          'process.stdin.setEncoding("utf8");',
+          'let buf = "";',
+          'process.stdin.on("data", (c) => {',
+          "  buf += c;",
+          "  for (;;) {",
+          '    const n = buf.indexOf("\\n");',
+          '    const r = buf.indexOf("\\r");',
+          "    const i = n >= 0 && r >= 0 ? Math.min(n, r) : Math.max(n, r);",
+          "    if (i < 0) break;",
+          "    const line = buf.slice(0, i).trim();",
+          "    buf = buf.slice(i + 1);",
+          '    if (line) process.stdout.write("got:" + line + "\\n");',
+          "  }",
+          "});",
+          'process.stdout.write("agent-ready\\n");',
+        ].join("\n"),
       ],
     });
     await until("agent ready", () => !!manager.scrollback(agent)?.includes("agent-ready"));

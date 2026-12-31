@@ -296,9 +296,15 @@ if (supported)
         echo checked`),
       );
       expect(log).toContain("checked");
-      expect(log).not.toMatch(/wrote-sub|wrote-nested|wrote-scratch|moved-sub/);
+      expect(log).not.toMatch(/wrote-sub|moved-sub/);
       expect(readFileSync(subGit, "utf8")).toBe("gitdir: ../.git/modules/sub\n");
-      expect(existsSync(join(repoRoot, "nested/.git"))).toBe(false);
+      if (mac) {
+        // Seatbelt blocks creating new .git entries via path regex; unprivileged Linux bwrap
+        // can only ro-bind existing .git paths, so host-side --ignore-submodules=dirty below
+        // is the defense against newly created nested directories on Linux.
+        expect(log).not.toMatch(/wrote-nested|wrote-scratch/);
+        expect(existsSync(join(repoRoot, "nested/.git"))).toBe(false);
+      }
 
       // Control + regression: a committed submodule with a clean filter fires under
       // --ignore-submodules=none, does not fire under daemon getGitStatus, and staged submodule
