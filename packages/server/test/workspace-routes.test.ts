@@ -17,6 +17,7 @@ import {
   type StewardHost,
   type WorkspaceOptions,
 } from "../src/index.ts";
+import { parseWorkItem } from "../src/requests.ts";
 import { demoEvents, NOW, ORIGIN, OWNER, PORT } from "./helpers.ts";
 
 const dirs: string[] = [];
@@ -575,4 +576,66 @@ it("follows a force-push back to the previously replaced head for both pass and 
     }
     rig.close();
   }
+});
+
+it("serves the canonical unified diff on GET patchSelection for hunk review", async () => {
+  const dir = temp();
+  const git = (...args: string[]) =>
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        ...args,
+      ],
+      { cwd: dir, encoding: "utf8" },
+    ).trim();
+  git("init", "-q");
+  writeFileSync(join(dir, "app.txt"), "one\ntwo\n");
+  git("add", "app.txt");
+  git("commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  writeFileSync(join(dir, "app.txt"), "one\nTWO\n");
+  git("add", "app.txt");
+  git("commit", "-qm", "head");
+  const head = git("rev-parse", "HEAD");
+  const f = await fixture(base, head);
+  const { request, close } = client(
+    {
+      stateDir: temp(),
+      patch: { repository: () => dir, replaceRevision: f.replaceRevision },
+    },
+    f.source,
+  );
+  const res = await request(patchPath);
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as {
+    revision: { runId: string; hash: string; baseSha: string; headSha: string };
+    diff: string;
+  };
+  expect(body.revision).toEqual(f.reviewed);
+  expect(body.diff).toContain("diff --git a/app.txt b/app.txt");
+  expect(body.diff).toContain("@@ -1,2 +1,2 @@");
+  close();
+});
+
+it("accepts LaunchConfig fields in parseWorkItem and rejects invalid values", () => {
+  const valid = parseWorkItem({
+    title: "Fix retry backoff",
+    repo: "acme/billing",
+    mode: "local_isolated_subscription",
+    providerId: "codex",
+    worktreePath: "/tmp/wt-1",
+    sources: ["https://github.com/acme/billing/issues/42"],
+  });
+  expect(typeof valid).toBe("object");
+  expect(parseWorkItem({ title: "Fix", mode: "bogus_tier" })).toBe("invalid field: mode");
+  expect(parseWorkItem({ title: "Fix", sources: [123] })).toBe("invalid field: sources");
+  expect(parseWorkItem({ title: "Fix", providerId: "   " })).toBe("invalid field: providerId");
 });

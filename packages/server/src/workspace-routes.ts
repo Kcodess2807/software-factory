@@ -19,7 +19,7 @@ import type {
   isTimestamp as timestampFn,
 } from "./app.ts";
 import { createSteward, parseStewardAction, type StewardHost } from "./ci-steward.ts";
-import { currentChange, type PatchHost, selectPatch } from "./patch-selection.ts";
+import { currentChange, type PatchHost, readPatchDiff, selectPatch } from "./patch-selection.ts";
 import { actionRefusal, denied, type ServerEnv } from "./team.ts";
 import { workspaceState } from "./workspace-state.ts";
 
@@ -258,6 +258,15 @@ export function workspaceRoutes(
     }
     return { run, change };
   }
+  app.get(API_ROUTES.patchSelection, async (c) => {
+    const access = await accessible(c, c.req.param("id"), false);
+    if (access instanceof Response) return access;
+    if (!workspace?.patch) return error(c, 501, "patch diff unavailable");
+    const result = await readPatchDiff(workspace.patch, access.run);
+    return result.ok
+      ? c.json({ revision: result.revision, diff: result.diff })
+      : error(c, 404, result.error);
+  });
   app.post(API_ROUTES.patchSelection, async (c) => {
     const body = await jsonBody(c, 512 * 1024);
     if (!body.ok) return body.response;

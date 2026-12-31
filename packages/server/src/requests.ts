@@ -1,5 +1,6 @@
 import {
   type ActionRefusal,
+  isDaemonTrustTier,
   parseDiffLineComments,
   type RunActionRequest,
   type WorkItemCreateRequest,
@@ -112,6 +113,10 @@ const formFields: Fields = {
     (value) => Array.isArray(value) && value.every(text) && new Set(value).size === value.length,
   ),
   params: optional(isRecord),
+  mode: optional(isDaemonTrustTier),
+  providerId: optional(text),
+  worktreePath: optional(text),
+  sources: optional((value) => Array.isArray(value) && value.every(text)),
 };
 
 export function parseWorkItem(body: unknown): WorkItemCreateRequest | string {

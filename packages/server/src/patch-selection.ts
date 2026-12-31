@@ -131,38 +131,42 @@ function select(diff: Buffer, request: PatchSelectionRequest) {
   return Buffer.from(selected.join(""), "latin1");
 }
 
-async function reconstruct(cwd: string, request: PatchSelectionRequest) {
-  const dir = await mkdtemp(join(tmpdir(), "sf-selection-"));
-  const { baseSha, headSha } = request.reviewed;
-  const git = async (args: string[]) => {
-    const result = await execute(
-      "git",
-      ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", ...args],
-      {
-        cwd,
-        encoding: "buffer",
-        maxBuffer: 256 * 1024 * 1024,
-        env: {
-          PATH: process.env.PATH,
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: "/dev/null",
-          GIT_NO_LAZY_FETCH: "1",
-          GIT_INDEX_FILE: join(dir, "index"),
-          GIT_AUTHOR_NAME: "Factory review",
-          GIT_AUTHOR_EMAIL: "review@example.com",
-          GIT_COMMITTER_NAME: "Factory review",
-          GIT_COMMITTER_EMAIL: "review@example.com",
-        },
+async function gitIn(cwd: string, args: string[], indexFile?: string) {
+  const result = await execute(
+    "git",
+    ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", ...args],
+    {
+      cwd,
+      encoding: "buffer",
+      maxBuffer: 256 * 1024 * 1024,
+      env: {
+        PATH: process.env.PATH,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_NO_LAZY_FETCH: "1",
+        ...(indexFile ? { GIT_INDEX_FILE: indexFile } : {}),
+        GIT_AUTHOR_NAME: "Factory review",
+        GIT_AUTHOR_EMAIL: "review@example.com",
+        GIT_COMMITTER_NAME: "Factory review",
+        GIT_COMMITTER_EMAIL: "review@example.com",
       },
-    );
-    return result.stdout;
-  };
-  try {
-    for (const sha of [baseSha, headSha]) {
-      if ((await git(["rev-parse", "--verify", `${sha}^{commit}`])).toString().trim() !== sha)
-        return;
-    }
-    const diff = await git([
+    },
+  );
+  return result.stdout;
+}
+
+async function readGitDiff(cwd: string, baseSha: string, headSha: string, indexFile?: string) {
+  for (const sha of [baseSha, headSha]) {
+    if (
+      (await gitIn(cwd, ["rev-parse", "--verify", `${sha}^{commit}`], indexFile))
+        .toString()
+        .trim() !== sha
+    )
+      return;
+  }
+  return gitIn(
+    cwd,
+    [
       "diff",
       "--no-ext-diff",
       "--no-textconv",
@@ -175,7 +179,35 @@ async function reconstruct(cwd: string, request: PatchSelectionRequest) {
       baseSha,
       headSha,
       "--",
-    ]);
+    ],
+    indexFile,
+  );
+}
+
+/** Read the exact unified diff for the run's current Git change so hunk IDs match selectPatch(). */
+export async function readPatchDiff(
+  host: PatchHost,
+  run: RunDetailResponse,
+): Promise<{ ok: true; revision: PatchRevision; diff: string } | { ok: false; error: string }> {
+  const change = currentChange(run);
+  if (!change) return { ok: false, error: "change unavailable" };
+  const cwd = await host.repository(change.git.repo);
+  if (!cwd) return { ok: false, error: "repository unavailable" };
+  const diff = await readGitDiff(cwd, change.git.baseSha, change.git.headSha).catch(
+    () => undefined,
+  );
+  if (!diff) return { ok: false, error: "diff unavailable" };
+  return { ok: true, revision: revision(run.run.id, change), diff: diff.toString("utf8") };
+}
+
+async function reconstruct(cwd: string, request: PatchSelectionRequest) {
+  const dir = await mkdtemp(join(tmpdir(), "sf-selection-"));
+  const { baseSha, headSha } = request.reviewed;
+  const indexFile = join(dir, "index");
+  const git = (args: string[]) => gitIn(cwd, args, indexFile);
+  try {
+    const diff = await readGitDiff(cwd, baseSha, headSha, indexFile);
+    if (!diff) return;
     const selected = select(diff, request);
     if (!selected) return;
     await git(["read-tree", baseSha]);

@@ -236,6 +236,9 @@ export type WorkItemCreated = { workItemId: string; runId: string; duplicate: bo
 export type BlobText = { hash: string; mediaType: string; text: string };
 
 export interface WorkspaceClient {
+  getPatchDiff(
+    runId: string,
+  ): Promise<Result<{ revision: PatchSelectionRequest["reviewed"]; diff: string }>>;
   patchSelection(request: PatchSelectionRequest): Promise<PatchSelectionResult>;
   getCiSteward(runId: string): Promise<Result<CiStewardStatus>>;
   actCiSteward(runId: string, request: CiStewardActionRequest): Promise<Result<CiStewardStatus>>;

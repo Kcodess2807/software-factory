@@ -128,6 +128,10 @@ function useHunks(client: FactoryClient, runId: string, change: Change | null) {
       if (!blob.ok) throw new Error(blob.error);
       return hunksOf(blob.value.text);
     }
+    if (client.getPatchDiff) {
+      const patch = await client.getPatchDiff(runId);
+      if (patch.ok && patch.value.revision.hash === hash) return hunksOf(patch.value.diff);
+    }
     const run = await client.getRun(runId);
     return run?.artifact?.hash === hash ? hunksOfFiles(run.files) : [];
   });

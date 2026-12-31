@@ -908,6 +908,7 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       refusalListeners.add(listener);
       return () => refusalListeners.delete(listener);
     },
+    getPatchDiff: (id) => jsonRequest(withId(ROUTES.patchSelection, id)),
     async patchSelection(request) {
       const result = await jsonRequest<PatchSelectionResult>(
         withId(ROUTES.patchSelection, request.reviewed.runId),
