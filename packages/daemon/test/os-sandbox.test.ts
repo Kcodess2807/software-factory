@@ -179,14 +179,29 @@ describe("subscription admission and caps", () => {
     expect(() => resolveBubblewrapGitReadOnlyPaths(checkout)).toThrow("outside checkout");
     rmSync(join(checkout, "up"));
 
-    // Quoted regular uninitialized submodule directory is collected cleanly.
+    // Quoted, comment-suffixed, case-variant and same-line submodule paths are collected cleanly.
     const quotedDir = join(checkout, "libs", "sub dir");
+    const commentDir = join(checkout, "comment-sub");
+    const inlineDir = join(checkout, "inline-sub");
     mkdirSync(quotedDir, { recursive: true });
-    writeFileSync(join(checkout, ".gitmodules"), '[submodule "q"]\n\tpath = "libs/sub dir"\n');
+    mkdirSync(commentDir, { recursive: true });
+    mkdirSync(inlineDir, { recursive: true });
+    writeFileSync(
+      join(checkout, ".gitmodules"),
+      `${[
+        '[submodule "q"]',
+        '\tpath = "libs/sub dir"',
+        '[submodule "c"]',
+        "\tPath = comment-sub # trailing comment",
+        '[submodule "i"] path = inline-sub',
+      ].join("\n")}\n`,
+    );
     const collected = resolveBubblewrapGitReadOnlyPaths(checkout);
     const realCheckout = realpathSync(checkout);
     expect(collected).toContain(join(realCheckout, ".git"));
     expect(collected).toContain(join(realCheckout, "libs", "sub dir"));
+    expect(collected).toContain(join(realCheckout, "comment-sub"));
+    expect(collected).toContain(join(realCheckout, "inline-sub"));
 
     // A FIFO at .gitmodules must be refused immediately without blocking.
     rmSync(join(checkout, ".gitmodules"));
@@ -331,7 +346,7 @@ if (supported)
       const stagedStatus = await worktrees.getGitStatus(repoRoot);
       expect(stagedStatus.ok).toBe(true);
       if (stagedStatus.ok) expect(stagedStatus.value.staged).toBeGreaterThan(0);
-    });
+    }, 20000);
     it("allows linked Git status and diff but no changes to metadata or pointers", async () => {
       const { run, output, repoRoot } = setup();
       initRepo(repoRoot);

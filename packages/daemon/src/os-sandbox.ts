@@ -202,15 +202,40 @@ function parseGitmodulesPaths(gitmodulesPath: string): string[] {
   if (!stat.isFile() || stat.size > 65_536) {
     throw new Error("unsafe .gitmodules file in checkout");
   }
-  const text = readFileSync(gitmodulesPath, "utf8");
+  let output: string;
+  try {
+    output = execFileSync(
+      "git",
+      [
+        "config",
+        "--no-includes",
+        "-f",
+        gitmodulesPath,
+        "-z",
+        "--get-regexp",
+        "^submodule\\..*\\.path$",
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: BIN.join(":"),
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+        },
+        timeout: 5_000,
+      },
+    );
+  } catch (error) {
+    if ((error as { status?: number }).status === 1) return [];
+    throw new Error("unsafe .gitmodules file in checkout");
+  }
   const paths: string[] = [];
-  for (const match of text.matchAll(/^\s*path\s*=\s*(.+?)\s*$/gm)) {
-    let raw = match[1]?.trim() ?? "";
-    if (!raw) continue;
-    if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
-      raw = raw.slice(1, -1).replace(/\\(["\\])/g, "$1");
-    }
-    paths.push(raw);
+  for (const record of output.split("\0")) {
+    if (!record) continue;
+    const nl = record.indexOf("\n");
+    if (nl === -1) continue;
+    const value = record.slice(nl + 1);
+    if (value) paths.push(value);
   }
   return paths;
 }
