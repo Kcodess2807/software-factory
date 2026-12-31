@@ -275,6 +275,33 @@ describe("the merge queue", () => {
     expect(off(shown, "Remove #3")).toBe(false);
   });
 
+  it("starts landing only while every entry is at the commit that was queued", () => {
+    const q = queue(entry(1), entry(3));
+    const start = { revision: "q1", intent: { kind: "start" as const } };
+    const pause = { revision: "q1", intent: { kind: "pause" as const } };
+    const moved = [pull(1), pull(3, { head: sha(9) })];
+    expect(intentBlock(start, q, pulls)).toBeNull();
+    // The queue's own revision didn't change, only the head did
+    expect(intentBlock(start, q, moved)).toContain("#3 changed");
+    expect(intentBlock(start, q, [pull(1)])).toContain("#3 changed");
+    // Pausing is always safe, and what has landed can't hold up the rest
+    expect(intentBlock(pause, q, moved)).toBeNull();
+    const landed = queue(entry(3, { phase: "landed" }), entry(1));
+    expect(intentBlock(start, landed, moved)).toBeNull();
+
+    const button = (pulls: Pull[], paused: boolean) => {
+      const shown = html({ tab: "queue", pulls, queue: { ...q, paused } });
+      const at = shown.indexOf(paused ? ">Start landing<" : ">Pause landing<");
+      expect(at).toBeGreaterThan(0);
+      return shown.slice(shown.lastIndexOf("<button", at), at).includes("disabled");
+    };
+    expect(button(pulls, true)).toBe(false);
+    expect(button(moved, true)).toBe(true);
+    expect(button(moved, false)).toBe(false);
+    const shown = text({ tab: "queue", pulls: moved, queue: { ...q, paused: true } });
+    expect(shown).toContain("Landing can't start: #3 changed since it was queued.");
+  });
+
   it("asks for nothing on an outdated view", () => {
     const shown = html({
       tab: "queue",

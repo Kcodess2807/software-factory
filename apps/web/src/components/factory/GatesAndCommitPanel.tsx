@@ -143,11 +143,15 @@ export const isMandatory = (row: Pick<GateRow, "enforcement">): boolean =>
 const covers = (card: EvidenceCard, hashes: readonly Sha256[]): boolean =>
   hashes.length > 0 && hashes.every((h) => card.approving.some((a) => a.hash === h));
 
-/** The newest evidence for exactly these versions. */
+/**
+ * The newest evidence a run has for one version. The server makes a card for each artifact. Another
+ * run's card never counts, not even for the same hash: its checks ran under its own rules.
+ */
 export const evidenceFor = (
   cards: readonly EvidenceCard[],
-  hashes: readonly Sha256[],
-): EvidenceCard | null => cards.find((c) => covers(c, hashes)) ?? null;
+  runId: RunId,
+  hash: Sha256,
+): EvidenceCard | null => cards.find((c) => c.runId === runId && covers(c, [hash])) ?? null;
 
 export type Readiness = {
   ok: boolean;
@@ -160,7 +164,14 @@ export type Readiness = {
 export function readinessOf(
   card: EvidenceCard | null,
   hashes: readonly Sha256[],
-  missingScanner: string | null = null,
+  {
+    missingScanner = null,
+    needsChecks = true,
+  }: {
+    missingScanner?: string | null;
+    /** Whether having no required check at all is a gap */
+    needsChecks?: boolean;
+  } = {},
 ): Readiness {
   const blockers: string[] = [];
   const warnings: string[] = [];
@@ -181,7 +192,7 @@ export function readinessOf(
       );
     if (card.readiness && card.readiness.state !== "ready") {
       if (blockers.length === 0) blockers.push(`${card.readiness.headline}.`.replace(/\.\.$/, "."));
-    } else if (mandatory === 0 && !card.readiness)
+    } else if (needsChecks && mandatory === 0 && !card.readiness)
       blockers.push("No required check is recorded for this version.");
   }
   return { ok: blockers.length === 0, blockers, warnings };
@@ -712,7 +723,7 @@ function Gates({ props, card, hold }: { props: Props; card: EvidenceCard | null;
       `Asked to run ${gate ?? "every check"} again. The result shows here when it is recorded.`,
       gate ?? "",
     );
-  const mayRun = props.canRerun && !hold && !blocked && !busy;
+  const mayRun = props.canRerun && !hold && !state.pending && !blocked && !busy;
   const rows = card?.gates ?? [];
   const judged = (r: GateRow) => r.kind === "external_check" || r.kind === "llm_judge";
   const list = (mine: readonly GateRow[], label: string, none: string) =>
@@ -803,6 +814,41 @@ function Gates({ props, card, hold }: { props: Props; card: EvidenceCard | null;
 
 /* ------------------------------------------------------------------ commit and publish */
 
+/** Where a push would go, as far as it is known. */
+type Destination = { repo: string | null; branch: string | null; pr: number | null };
+/** What is being confirmed: exactly what will be sent, and exactly what is shown. */
+export type PublishAsk = { intent: PublishIntent; to: Destination };
+
+export const askPublish = (
+  p: Pick<Props, "revision" | "artifact" | "status">,
+  commit: string,
+): PublishAsk => {
+  const pr = p.status?.pr ?? p.artifact.pullRequest;
+  return {
+    intent: { revision: p.revision, commit, target: pr ? "existing" : "draft" },
+    to: {
+      repo: p.artifact.git?.repo ?? null,
+      branch: p.status?.branch ?? null,
+      pr: pr?.number ?? null,
+    },
+  };
+};
+
+/** Whether asking now would ask for the very same thing. If not, the person has to look again. */
+export const sameAsk = (a: PublishAsk, b: PublishAsk): boolean =>
+  sameRevision(a.intent.revision, b.intent.revision) &&
+  a.intent.commit === b.intent.commit &&
+  a.intent.target === b.intent.target &&
+  a.to.repo === b.to.repo &&
+  a.to.branch === b.to.branch &&
+  a.to.pr === b.to.pr;
+
+/** The words of a confirmation come from what will be sent, never from what is around it. */
+export const askText = ({ intent, to }: PublishAsk): { title: string; send: string } =>
+  intent.target === "existing"
+    ? { title: `Push to pull request #${to.pr}?`, send: "Push" }
+    : { title: "Push and open a draft pull request?", send: "Push & open draft" };
+
 type Form = { message: string };
 type Sent = ReturnType<typeof useHandoff>;
 const NO_FORM: Form = { message: "" };
@@ -850,7 +896,7 @@ function Commit({
   // Signing off is about one version and one person, never about the next one
   const [attested, setAttested] = useKept(keyOf("signoff", runId, hash, signer ?? ""), false);
   const [memory, setMemory] = useKept(keyOf("staged", runId), NO_MEMORY);
-  const [confirm, setConfirm] = useState<PublishIntent | null>(null);
+  const [confirm, setConfirm] = useState<PublishAsk | null>(null);
   const sending = committing.waiting || publishing.waiting;
   const wait =
     hold ??
@@ -863,14 +909,17 @@ function Commit({
   const toPublish = publishLocks(props, ready);
   const pr = status?.pr ?? artifact.pullRequest;
   const prHref = safeHref(pr?.url);
-  const target = pr ? "existing" : "draft";
   const canPublish = wait === null && toPublish.length === 0;
-  // A confirmation is for the version it was opened on. A refresh only holds it up.
+  // A confirmation is for the version and the destination it was opened on. A refresh that changes
+  // neither only holds it up.
   const confirming =
     confirm &&
+    committed &&
     toPublish.length === 0 &&
     patch.lock === null &&
-    sameRevision(confirm.revision, revision);
+    sameAsk(confirm, askPublish(props, committed.sha))
+      ? confirm
+      : null;
   const [dropped, setDropped] = useState(false);
   useEffect(() => {
     if (!confirm || confirming) return;
@@ -898,7 +947,7 @@ function Commit({
   const publish = () => {
     if (!props.onPublish || !confirming || !canPublish) return;
     setConfirm(null);
-    if (publishing.start(confirm)) props.onPublish(confirm);
+    if (publishing.start(confirming.intent)) props.onPublish(confirming.intent);
   };
   const answer = (h: Sent, what: string) => (
     <>
@@ -1136,7 +1185,7 @@ function Commit({
                 onClick={() => {
                   if (!committed) return;
                   setDropped(false);
-                  setConfirm({ revision, commit: committed.sha, target });
+                  setConfirm(askPublish(props, committed.sha));
                 }}
               >
                 {pr ? `Push to pull request #${pr.number}` : "Push & open draft PR"}
@@ -1149,37 +1198,39 @@ function Commit({
         </Card>
       </div>
 
-      <Dialog
-        open={Boolean(confirming)}
-        className="sf-fsh__dialog"
-        title={pr ? `Push to pull request #${pr.number}?` : "Push and open a draft pull request?"}
-        onOpenChange={(open) => !open && setConfirm(null)}
-        footer={
-          <>
-            <Button size="sm" variant="secondary" onClick={() => setConfirm(null)}>
-              Cancel
-            </Button>
-            <Button size="sm" disabled={!canPublish} onClick={publish}>
-              {pr ? "Push" : "Push & open draft"}
-            </Button>
-          </>
-        }
-      >
-        <dl className="sf-gc__facts">
-          <dt>Repository</dt>
-          <dd>{artifact.git?.repo ?? "Not reported"}</dd>
-          <dt>Branch</dt>
-          <dd>{status?.branch ?? "Not reported"}</dd>
-          <dt>Commit</dt>
-          <dd>
-            <code>{confirm?.commit}</code>
-          </dd>
-          <dt>Artifact</dt>
-          <dd>
-            <code>{hash}</code>
-          </dd>
-        </dl>
-      </Dialog>
+      {confirming && (
+        <Dialog
+          open
+          className="sf-fsh__dialog"
+          title={askText(confirming).title}
+          onOpenChange={(open) => !open && setConfirm(null)}
+          footer={
+            <>
+              <Button size="sm" variant="secondary" onClick={() => setConfirm(null)}>
+                Cancel
+              </Button>
+              <Button size="sm" disabled={!canPublish} onClick={publish}>
+                {askText(confirming).send}
+              </Button>
+            </>
+          }
+        >
+          <dl className="sf-gc__facts">
+            <dt>Repository</dt>
+            <dd>{confirming.to.repo ?? "Not reported"}</dd>
+            <dt>Branch</dt>
+            <dd>{confirming.to.branch ?? "Not reported"}</dd>
+            <dt>Commit</dt>
+            <dd>
+              <code>{confirming.intent.commit}</code>
+            </dd>
+            <dt>Artifact</dt>
+            <dd>
+              <code>{confirming.intent.revision.hash}</code>
+            </dd>
+          </dl>
+        </Dialog>
+      )}
     </div>
   );
 }
@@ -1190,18 +1241,20 @@ export function GatesAndCommitPanel(props: Props) {
   const { tab, state, revision, detail, artifact, onReload } = props;
   const guard = useContext(ShellGuardContext);
   const patch = usePatch(props);
-  const { hash } = revision;
+  const { runId, hash } = revision;
+  // Details of another run prove nothing here, and neither does its evidence
   const card =
-    evidenceFor(detail.evidence, [hash]) ??
-    (props.evidence && evidenceFor([props.evidence], [hash]));
-  const checks = readinessOf(card, [hash], props.missingScanner);
+    detail.run.id === runId
+      ? (evidenceFor(detail.evidence, runId, hash) ??
+        (props.evidence && evidenceFor([props.evidence], runId, hash)))
+      : null;
+  const checks = readinessOf(card, [hash], { missingScanner: props.missingScanner });
   const version = versionProblem(revision, artifact);
   const outdated = patch.lock?.text ?? version?.text ?? (state.stale || guard.stale ? "" : null);
   const ready: Readiness =
     outdated === null
       ? checks
       : { ...checks, ok: false, blockers: ["This isn't the current version.", ...checks.blockers] };
-  const { runId } = revision;
   const [form, setForm] = useKept(keyOf("message", runId), NO_FORM);
   const committing = useHandoff(state, runId, keyOf("commit", runId), (sent) =>
     setForm((now) => (now === sent ? NO_FORM : now)),

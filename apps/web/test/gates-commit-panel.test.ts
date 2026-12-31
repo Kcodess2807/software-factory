@@ -9,6 +9,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
   approvalLocks,
+  askPublish,
+  askText,
   commitLocks,
   evidenceFor,
   GatesAndCommitPanel,
@@ -17,6 +19,7 @@ import {
   publishLocks,
   readinessOf,
   type Steward,
+  sameAsk,
   stagesOf,
   stewardActions,
   stewardProblem,
@@ -215,12 +218,29 @@ describe("what a check proves", () => {
     expect(r).toEqual({ ok: true, blockers: [], warnings: ["ai: Failed."] });
   });
 
-  it("reads the newest evidence that covers every version", () => {
+  it("reads the newest evidence of a version", () => {
     const old = card([gate()], { evidenceHash: "old" });
     const now = card([gate()], { evidenceHash: "now" });
-    expect(evidenceFor([now, old], [HASH])).toBe(now);
-    expect(evidenceFor([now], [HASH, HASH2])).toBeNull();
-    expect(evidenceFor([now], [])).toBeNull();
+    expect(evidenceFor([now, old], "r_1", HASH)).toBe(now);
+    expect(evidenceFor([now], "r_1", HASH2)).toBeNull();
+  });
+
+  it("never counts another run's evidence, not even for the same hash", () => {
+    const foreign = card([gate()], { runId: "r_2" });
+    expect(evidenceFor([foreign], "r_1", HASH)).toBeNull();
+    for (const over of [
+      { detail: detail({ evidence: [] }), evidence: foreign },
+      { detail: detail({ evidence: [foreign] }) },
+      // The details on screen are another run's
+      { detail: detail({ run: { id: "r_2" } }), evidence: card([gate()]) },
+    ]) {
+      expect(text(over)).not.toContain("Required checks passed");
+      expect(text(over)).toContain("There is no evidence for this version.");
+      expect(off(html({ tab: "commit", ...over }), "Push &amp; open draft PR")).toBe(true);
+    }
+    // This run's own card still counts when it comes on its own
+    const own = { detail: detail({ evidence: [] }), evidence: card([gate()]) };
+    expect(text(own)).toContain("Required checks passed");
   });
 });
 
@@ -353,6 +373,36 @@ describe("publishing", () => {
     expect(shown).not.toContain("javascript:");
   });
 
+  it("confirms exactly what it sends, and nothing once the destination changed", () => {
+    const sha = revision.headSha;
+    const asked = askPublish(props(), sha);
+    expect(asked.intent).toEqual({ revision, commit: sha, target: "draft" });
+    expect(askText(asked).title).toBe("Push and open a draft pull request?");
+    expect(sameAsk(asked, askPublish(props(), sha))).toBe(true);
+
+    // A pull request turned up at the same revision while the draft was being confirmed
+    const pullRequest = { number: 42, url: "https://example.com/pull/42" };
+    const found = askPublish(props({ artifact: { ...props().artifact, pullRequest } }), sha);
+    expect(sameAsk(asked, found)).toBe(false);
+    expect(found.intent.target).toBe("existing");
+    const other = { ...asked, intent: { ...asked.intent, target: "existing" as const } };
+    expect(sameAsk(asked, other)).toBe(false);
+    expect(askText(found).title).toBe("Push to pull request #42?");
+    // What was asked still says what it would send
+    expect(askText(asked).title).not.toContain("#42");
+
+    const status = props().status;
+    if (!status) throw new Error("no status");
+    const pr = { number: 43, url: "https://example.com/pull/43" };
+    for (const now of [
+      askPublish(props({ status: { ...status, pr } }), sha),
+      askPublish(props({ status: { ...status, branch: "other" } }), sha),
+      askPublish(props(), "9".repeat(40)),
+      askPublish(props({ revision: { ...revision, hash: HASH2 } }), sha),
+    ])
+      expect(sameAsk(found, now) || sameAsk(asked, now)).toBe(false);
+  });
+
   it("listens to the newest approval of each policy, on this version only", () => {
     const at = (approvals: object[]) => approvalLocks(detail({ approvals }), HASH);
     expect(at([approval({ status: "changes_requested" }), approval()])).toEqual([]);
@@ -448,5 +498,6 @@ describe("what the gates view shows", () => {
     expect(html({ state: { ...idle, stale: true } })).not.toContain("Re-run unit_tests");
     const running = detail({ evidence: [card([gate({ state: "running", result: undefined })])] });
     expect(html({ detail: running })).not.toContain("Re-run unit_tests");
+    expect(html({ state: { ...idle, pending: true } })).not.toContain("Re-run unit_tests");
   });
 });

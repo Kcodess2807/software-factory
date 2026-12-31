@@ -12,8 +12,10 @@ import {
   type AwayModePolicy,
   type Binding,
   type DiffLineComment,
+  type EvidenceCard,
   type InboxItem,
   type InboxResponse,
+  isSha256,
   type MeResponse,
   type PlanComment,
   parseDiffLineComments,
@@ -66,6 +68,7 @@ import {
   LoadError,
   OutcomeNote,
   pressOf,
+  type ShellGuard,
   ShellGuardContext,
   StaleNote,
   Status,
@@ -127,7 +130,7 @@ export interface Props {
 
 /* ------------------------------------------------------------------ is it still what was read */
 
-/** The same names with the same full hashes, each name once. */
+/** The same names with the same full hashes, each name once. Two equal typos aren't a match. */
 export function sameBindings(a: readonly Binding[], b: readonly Binding[]): boolean {
   const names = new Map(a.map((x) => [x.name, x.hash]));
   return (
@@ -135,6 +138,7 @@ export function sameBindings(a: readonly Binding[], b: readonly Binding[]): bool
     a.length === b.length &&
     names.size === a.length &&
     new Set(b.map((x) => x.name)).size === b.length &&
+    a.every((x) => isSha256(x.hash)) &&
     b.every((x) => names.get(x.name) === x.hash)
   );
 }
@@ -180,20 +184,59 @@ export function movedSince(
 /** Artifacts that are read, not run. Everything else needs checks that passed. */
 const READ_ONLY_TYPES = new Set(["text/spec", "factory/triage"]);
 
-/** Whether the checks allow an approval of exactly these artifacts. */
+const isReadOnly = (detail: Pick<RunDetailResponse, "artifacts">, b: Binding): boolean => {
+  const type = detail.artifacts?.find((a) => a.hash === b.hash && a.name === b.name)?.type;
+  return type !== undefined && READ_ONLY_TYPES.has(type);
+};
+
+/** Each card this run has for what is decided on, once, with the artifacts it is about. */
+export function cardsFor(
+  detail: Pick<RunDetailResponse, "run" | "evidence">,
+  bindsTo: readonly Binding[],
+): Map<EvidenceCard, Binding[]> {
+  const cards = new Map<EvidenceCard, Binding[]>();
+  for (const b of bindsTo) {
+    const card = evidenceFor(detail.evidence, detail.run.id, b.hash);
+    if (card) cards.set(card, [...(cards.get(card) ?? []), b]);
+  }
+  return cards;
+}
+
+/**
+ * Whether the checks allow an approval of all of these artifacts. Each is judged on its own card,
+ * and one required check that isn't met on any of them stops the approval.
+ */
 export function proofOf(
   detail: Pick<RunDetailResponse, "run" | "artifacts" | "evidence">,
   bindsTo: readonly Binding[],
 ): Readiness & { recorded: boolean } {
-  const hashes = bindsTo.map((b) => b.hash);
-  const card = evidenceFor(detail.evidence, hashes);
-  const needed = bindsTo.some((b) => {
-    const type = detail.artifacts?.find((a) => a.hash === b.hash && a.name === b.name)?.type;
-    return type === undefined || !READ_ONLY_TYPES.has(type);
-  });
-  if (!needed && (card === null || card.gates.length === 0))
-    return { ok: true, blockers: [], warnings: [], recorded: false };
-  return { ...readinessOf(card, hashes), recorded: card !== null };
+  const cards = cardsFor(detail, bindsTo);
+  const covered = new Set([...cards.values()].flat());
+  const blockers: string[] = [];
+  const warnings: string[] = [];
+  const named = (about: readonly Binding[], lines: readonly string[]) =>
+    bindsTo.length > 1 ? lines.map((l) => `${about.map((b) => b.name).join(", ")}: ${l}`) : lines;
+  if (bindsTo.length === 0) blockers.push("Nothing is bound to this approval.");
+  for (const b of bindsTo)
+    if (!covered.has(b) && !isReadOnly(detail, b))
+      blockers.push(...named([b], ["There is no evidence for this version."]));
+  const main = detail.run.artifact?.hash;
+  for (const [card, about] of cards) {
+    const needsChecks = about.some((b) => !isReadOnly(detail, b));
+    if (!needsChecks && card.gates.length === 0 && card.gateSummary.total === 0) continue;
+    // The server's own verdict calls every card but the one of the run's main artifact outdated.
+    // For the others only their checks speak. Whether they are current is `movedSince`'s business.
+    const speaks = main === undefined || about.some((b) => b.hash === main);
+    const { readiness: _, ...checks } = card;
+    const read = readinessOf(
+      speaks ? card : checks,
+      about.map((b) => b.hash),
+      { needsChecks },
+    );
+    blockers.push(...named(about, read.blockers));
+    warnings.push(...named(about, read.warnings));
+  }
+  return { ok: blockers.length === 0, blockers, warnings, recorded: cards.size > 0 };
 }
 
 /* ------------------------------------------------------------------ who may decide what */
@@ -207,6 +250,11 @@ export type Review = {
   reviewed: Reviewed;
   /** What the policy asks of this viewer first. Null: it isn't known. */
   friction: Friction | null;
+  /**
+   * What the server lets this viewer do about it, with its reasons. Only the inbox says that
+   * another group approves first. Null: it hasn't said.
+   */
+  actions: InboxItem["actions"] | null;
   /** Why nothing may be sent at all right now */
   hold: string | null;
   now: number;
@@ -220,6 +268,10 @@ const CLOSED: Record<ApprovalView["status"], string> = {
   expired: "This approval has expired.",
   invalidated: CHANGED,
 };
+
+/** Why nothing may be sent this moment. A request that is still open counts, whoever sent it. */
+const sendHold = (guard: ShellGuard, state: ViewState): string | null =>
+  holdReason(guard, state) ?? (state.pending ? "Waiting for the last request to finish." : null);
 
 /** Why this approval takes no decision from anyone here, whatever the viewer may do. */
 function closedText(r: Review): string | null {
@@ -257,7 +309,15 @@ export function decisionBlock(r: Review, decision: DecisionKind): string | null 
   if (lock) return lock;
   const offered = r.approval.rules?.decisions;
   if (offered && !offered.includes(decision)) return "The policy doesn't offer this decision.";
+  if (r.actions) {
+    const action = r.actions.find((a) => a.id === decision);
+    if (!action) return "The policy doesn't offer this decision.";
+    if (action.disabledReason !== undefined)
+      return `${action.disabledReason || "You can't do this now"}.`.replace(/\.\.$/, ".");
+  }
   if (decision !== "approve") return null;
+  // Without the server's word nobody knows whether it is this viewer's turn to approve
+  if (!r.actions) return "It isn't known yet whether you may approve this. Reload to see.";
   const proof = proofOf(r.detail, r.reviewed.bindsTo);
   if (!proof.ok) return proof.blockers[0] ?? "The required checks haven't passed.";
   if ((r.friction?.viewArtifact ?? true) && !r.reviewed.viewed)
@@ -545,7 +605,10 @@ function ReviewPanel({
   const patch = usePatchLock(detail.run.id);
   const toDiff = useTabLink("diff");
   const row = props.rows.find(
-    (r) => "approval" in r && r.approval.approvalId === approval.approvalId,
+    (r) =>
+      "approval" in r &&
+      r.run.id === detail.run.id &&
+      r.approval.approvalId === approval.approvalId,
   );
   const friction = row && "approval" in row ? row.approval.friction : null;
   const now = useNow(approval.expiresAt);
@@ -592,10 +655,11 @@ function ReviewPanel({
     approval,
     reviewed,
     friction,
+    actions: row?.actions ?? null,
     hold: patch?.text ?? (outdated ? holdReason(guard, state) : over),
     now,
   };
-  const review: Review = { ...firm, hold: firm.hold ?? holdReason(guard, state) };
+  const review: Review = { ...firm, hold: firm.hold ?? sendHold(guard, state) };
   const moved = movedSince(reviewed, approval, detail);
   const stale = moved !== null || patch !== null || refusal === "stale_binding" || outdated;
   const lock = decisionLock(review);
@@ -672,7 +736,8 @@ function ReviewPanel({
     }
   };
 
-  const card = evidenceFor(detail.evidence, hashes);
+  const cards = [...cardsFor(detail, reviewed.bindsTo)];
+  const claims = cards.flatMap(([card]) => card.claims);
   const proof = proofOf(detail, reviewed.bindsTo);
   const { requester, lastPusher } = detail.run;
   return (
@@ -769,10 +834,22 @@ function ReviewPanel({
       <div className="sf-ad__groups">
         <section aria-label="Checks of this version">
           <h4>Checks of this version</h4>
-          {card ? (
-            <ul className="sf-fv__plain">
+          {cards.map(([card, about]) => (
+            <ul
+              key={card.evidenceHash}
+              className="sf-fv__plain"
+              aria-label={`Checks of ${about.map((b) => b.name).join(", ")}`}
+            >
+              {cards.length > 1 && (
+                <li>
+                  <strong>{about.map((b) => b.name).join(", ")}</strong>
+                </li>
+              )}
               {card.gates.map((g) => {
-                const v = gateVerdict(g, hashes);
+                const v = gateVerdict(
+                  g,
+                  about.map((b) => b.hash),
+                );
                 return (
                   <li key={g.name}>
                     <Status
@@ -798,7 +875,7 @@ function ReviewPanel({
                 );
               })}
             </ul>
-          ) : null}
+          ))}
           {proof.recorded ? (
             proof.blockers.length > 0 && (
               <p>
@@ -810,13 +887,13 @@ function ReviewPanel({
           ) : (
             <p>{proof.blockers[0]}</p>
           )}
-          {card && card.claims.length > 0 && (
+          {claims.length > 0 && (
             <>
               <h4>
                 What the agent says <Badge>Unverified</Badge>
               </h4>
               <ul className="sf-fv__plain">
-                {card.claims.map((c) => (
+                {claims.map((c) => (
                   <li key={c.text}>{c.text}</li>
                 ))}
               </ul>
@@ -1009,7 +1086,7 @@ function AskPanel({
   const key = keyOf("ask", item.run.id, item.id, about);
   const [text, setText] = useKept(keyOf("text", key), "");
   const { send, busy, blocked, outcome, arrived, lost } = useSend(props.onAct, item.run.id, key);
-  const hold = holdReason(guard, state);
+  const hold = sendHold(guard, state);
   const actions = askActions(item);
   const options = "question" in item ? (item.question.options ?? []) : [];
   const writes = actions.some((a) => a.needs > 0);
@@ -1397,7 +1474,7 @@ export function AwayPanel({
   const next = awayRequest(policy, form);
   const changes = next ? awayChanges(policy, next) : [];
   const problem = next ? awayProblem(next, now) : null;
-  const hold = holdReason(guard, state);
+  const hold = sendHold(guard, state);
   const off = !onAway || sent.busy || conflict || hold !== null;
   const edit = (change: Partial<AwayDraft>) => {
     setConfirming(false);

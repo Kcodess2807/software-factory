@@ -969,7 +969,13 @@ function emptyText(files: readonly FileGroup[], hunks: readonly Hunk[]) {
 }
 
 export function PatchDiffPane(props: Props) {
-  const { state, revision, artifact, evidence, hunks, comments, testWarnings, onReload } = props;
+  const { state, revision, artifact, hunks, comments, testWarnings, onReload } = props;
+  // Files and approvals of another run or version say nothing about this one
+  const evidence =
+    props.evidence?.runId === revision.runId &&
+    props.evidence.approving.some((a) => a.hash === revision.hash)
+      ? props.evidence
+      : null;
   const id = useId();
   const guard = useContext(ShellGuardContext);
   const toGates = useTabLink("gates");

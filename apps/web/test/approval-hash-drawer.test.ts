@@ -73,11 +73,14 @@ const gate = (over: object = {}) => ({
   artifactHash: HASH,
   ...over,
 });
-const card = (gates: object[]) => ({
+const card = (gates: object[], over: object = {}) => ({
+  runId: "r_1",
+  evidenceHash: `evidence of ${gates.length}`,
   approving: [{ name: "change", type: "git/change", hash: HASH }],
   gates,
   gateSummary: { total: gates.length },
   claims: [{ text: "Done", verified: false }],
+  ...over,
 });
 const detail = (over: object = {}): RunDetailResponse =>
   ({
@@ -88,12 +91,23 @@ const detail = (over: object = {}): RunDetailResponse =>
     approvals: [],
     ...over,
   }) as unknown as RunDetailResponse;
+const offered = [
+  { id: "open" as const, label: "Review change" },
+  { id: "approve" as const, label: "Approve" },
+  { id: "request_changes" as const, label: "Request changes" },
+  { id: "reject" as const, label: "Reject" },
+];
+/** What the server sends a reviewer whose group isn't asked to approve yet */
+const outOfTurn = offered.map((a) =>
+  a.id === "approve" ? { ...a, disabledReason: "An earlier approval group decides first" } : a,
+);
 const review = (over: Partial<Review> = {}): Review => ({
   viewer,
   detail: detail(),
   approval: approval(),
   reviewed,
   friction: { viewArtifact: true, reason: false, channels: ["web"] },
+  actions: offered,
   hold: null,
   now: NOW,
   ...over,
@@ -113,6 +127,7 @@ const item = (over: object): InboxItem =>
     ...over,
   }) as unknown as InboxItem;
 const row = item({
+  actions: offered,
   approval: {
     approvalId: "ap1",
     quorum: { required: 2, received: 0 },
@@ -150,6 +165,19 @@ const keys = (markup: string) =>
   [...markup.matchAll(/aria-keyshortcuts="([^"]+)"/g)].map((m) => m[1]);
 
 describe("whether it is still what was read", () => {
+  it("matches real hashes only, never two equal strings that aren't one", () => {
+    for (const hash of ["", "sha256:short", HASH.toUpperCase(), HASH.slice(7), `${HASH}0`]) {
+      const same = [{ name: "change", hash }];
+      expect(sameBindings(same, same)).toBe(false);
+      const bad = review({
+        reviewed: { ...reviewed, bindsTo: same },
+        approval: approval({ bindsTo: same }),
+        detail: detail({ artifacts: [artifact({ hash })] }),
+      });
+      expect(decisionBlock(bad, "approve")).not.toBeNull();
+    }
+  });
+
   it("compares every name with its full hash, once each", () => {
     const a = { name: "change", hash: HASH };
     const b = { name: "plan", hash: HASH2 };
@@ -231,6 +259,130 @@ describe("what a decision needs", () => {
     expect(open(review({ approval: some }))).toEqual(["approve"]);
   });
 
+  it("lets a reviewer out of turn give feedback, and nothing else", () => {
+    const later = review({ actions: outOfTurn });
+    expect(open(later)).toEqual(["request_changes", "reject"]);
+    expect(decisionBlock(later, "approve")).toBe("An earlier approval group decides first.");
+    const rows = [item({ ...row, actions: outOfTurn })];
+    const shown = html({ rows });
+    expect(keys(shown)).toEqual(["R", "X"]);
+    expect(textOf(shown)).toContain("An earlier approval group decides first.");
+  });
+
+  it("offers nothing the server left out, and no approval it said nothing about", () => {
+    const some = offered.filter((a) => a.id !== "reject");
+    expect(open(review({ actions: some }))).toEqual(["approve", "request_changes"]);
+    expect(open(review({ actions: null }))).toEqual(["request_changes", "reject"]);
+    // The same approval in another run's row isn't its row
+    const other = item({ ...row, run: { id: "r_2", status: "awaiting_approval" } });
+    expect(keys(html({ rows: [other], selectedId: null }))).toEqual(["R", "X"]);
+  });
+
+  it("offers nothing while another request is still open", () => {
+    const shown = html({ state: { ...idle, pending: true } });
+    expect(keys(shown)).toEqual([]);
+    expect(textOf(shown)).toContain("Waiting for the last request to finish.");
+    for (const label of ["Approve", "Request changes", "Reject"]) {
+      const at = shown.lastIndexOf(`>${label}<`);
+      expect(shown.slice(shown.lastIndexOf("<button", at), at)).toContain("disabled");
+    }
+  });
+
+  describe("with several artifacts", () => {
+    const both = [
+      { name: "change", hash: HASH },
+      { name: "plan", hash: HASH2 },
+    ];
+    const plan = artifact({ name: "plan", type: "text/spec", hash: HASH2, git: undefined });
+    /** The server's own words for every card but the run's main one */
+    const outdated = {
+      state: "not_ready",
+      headline: "Not ready: a newer artifact version is available",
+    };
+    const planCard = (gates: object[], over: object = {}) =>
+      card(gates, {
+        evidenceHash: "evidence of the plan",
+        approving: [{ name: "plan", type: "text/spec", hash: HASH2 }],
+        readiness: outdated,
+        ...over,
+      });
+    const ready = { state: "ready", headline: "Ready for review" };
+    const changeCard = (gates: object[]) => card(gates, { readiness: ready });
+    const of = (evidence: object[], artifacts: object[] = [plan, artifact()]) =>
+      detail({
+        run: { ...detail().run, artifact: { name: "change", type: "git/change", hash: HASH } },
+        artifacts,
+        evidence,
+      });
+    const planGate = (over: object = {}) =>
+      gate({ name: "spec_lint", artifactHash: HASH2, ...over });
+
+    it("reads one card for each and approves a change with its plan", () => {
+      for (const evidence of [
+        [changeCard([gate()]), planCard([planGate()])],
+        [planCard([planGate()]), changeCard([gate()])],
+        // Nothing was checked on the plan, which is fine for something that is read
+        [changeCard([gate()])],
+      ])
+        expect(proofOf(of(evidence), both)).toMatchObject({
+          ok: true,
+          blockers: [],
+          recorded: true,
+        });
+      const two = review({
+        detail: of([changeCard([gate()]), planCard([planGate()])]),
+        approval: approval({ bindsTo: both }),
+        reviewed: { ...reviewed, bindsTo: both },
+      });
+      expect(decisionBlock(two, "approve")).toBeNull();
+    });
+
+    it("stops at a required check that failed on any of them", () => {
+      const failed = planCard([planGate({ result: "fail" })]);
+      expect(proofOf(of([changeCard([gate()]), failed]), both)).toMatchObject({
+        ok: false,
+        blockers: ["plan: spec_lint: Failed."],
+      });
+      expect(proofOf(of([changeCard([gate({ result: "error" })]), planCard([])]), both).ok).toBe(
+        false,
+      );
+    });
+
+    it("stops at a failure on one of two artifacts that are only read", () => {
+      const triage = artifact({ name: "change", type: "factory/triage", git: undefined });
+      const failed = planCard([planGate({ result: "fail" })]);
+      expect(proofOf(of([failed], [plan, triage]), both).ok).toBe(false);
+      expect(proofOf(of([], [plan, triage]), both).ok).toBe(true);
+    });
+
+    it("stops when the change among them was never checked", () => {
+      expect(proofOf(of([planCard([planGate()])]), both).blockers).toEqual([
+        "change: There is no evidence for this version.",
+      ]);
+      // Checks that are still missing count too, and so does what the server says of the main one
+      const short = planCard([planGate()], { gateSummary: { total: 2 } });
+      expect(proofOf(of([changeCard([gate()]), short]), both).ok).toBe(false);
+      const late = card([gate()], { readiness: outdated });
+      expect(proofOf(of([late, planCard([planGate()])]), both).ok).toBe(false);
+    });
+
+    it("shows the checks of each", () => {
+      const shown = text({
+        detail: of([changeCard([gate()]), planCard([planGate()])]),
+        approval: approval({ bindsTo: both }),
+        reviewed: { ...reviewed, bindsTo: both },
+      });
+      expect(shown).toContain("unit_tests");
+      expect(shown).toContain("spec_lint");
+    });
+  });
+
+  it("doesn't count another run's checks of the same hash", () => {
+    const foreign = detail({ evidence: [card([gate()], { runId: "r_2" })] });
+    expect(proofOf(foreign, reviewed.bindsTo).ok).toBe(false);
+    expect(open(review({ detail: foreign }))).toEqual(["request_changes", "reject"]);
+  });
+
   it("asks for no checks of a plan, but still for those that ran", () => {
     const plan = [{ name: "plan", hash: HASH }];
     const spec = artifact({ name: "plan", type: "text/spec", git: undefined });
@@ -242,6 +394,7 @@ describe("what a decision needs", () => {
     expect(proofOf(failed, plan).ok).toBe(false);
     // An artifact of an unknown type counts as a change
     expect(proofOf(detail({ artifacts: [], evidence: [] }), plan).ok).toBe(false);
+    expect(proofOf(detail(), []).ok).toBe(false);
   });
 
   it("lets a requester take the request back without letting them decide", () => {

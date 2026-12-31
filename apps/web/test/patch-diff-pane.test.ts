@@ -399,6 +399,18 @@ describe("what the pane shows", () => {
     expect(enabled(replaced, "Comment on added line 11")).toBe(false);
   });
 
+  it("takes files only from this run's evidence of this version", () => {
+    const evidence = (runId: string, hash: string) =>
+      ({
+        runId,
+        approving: [{ name: "change", type: "git/change", hash }],
+        files: [{ path: "logo.png", added: 0, removed: 0 }],
+      }) as unknown as Props["evidence"];
+    expect(text({ evidence: evidence("r_1", HASH) })).toContain("logo.png");
+    expect(text({ evidence: evidence("r_2", HASH) })).not.toContain("logo.png");
+    expect(text({ evidence: evidence("r_1", HASH2) })).not.toContain("logo.png");
+  });
+
   it("says why a locked hunk can't be chosen", () => {
     const shown = html({ hunks: [hunk("h1", { locked: "Binary file", rows: [] })] });
     expect(shown).toContain("Binary file");

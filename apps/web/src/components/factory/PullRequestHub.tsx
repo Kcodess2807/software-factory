@@ -642,6 +642,9 @@ function MergeQueue({
   const { pulls } = props;
   const { entries, paused } = queue;
   const can = props.onQueue !== undefined;
+  const start = paused
+    ? intentBlock({ revision: queue.revision, intent: { kind: "start" } }, queue, pulls)
+    : null;
   return (
     <div className="sf-fv__stack">
       <div className="sf-fx-row">
@@ -654,13 +657,19 @@ function MergeQueue({
           <Button
             size="sm"
             variant={paused ? "primary" : "secondary"}
-            disabled={off}
+            disabled={off || start !== null}
             onClick={() => onAsk({ kind: paused ? "start" : "pause" })}
           >
             {paused ? "Start landing" : "Pause landing"}
           </Button>
         )}
       </div>
+      {start && (
+        <p className="sf-fx-note sf-s" data-s="stale" role="status">
+          <Icon name="lock" />{" "}
+          <span>Landing can't start: {start} Reload, or take what changed out of the queue.</span>
+        </p>
+      )}
       <p className="sf-muted">
         Each change is tested together with everything before it, then landed with a merge commit.
         Pausing doesn't undo a merge that is done.
@@ -676,7 +685,7 @@ function MergeQueue({
           <ol className="sf-ph__order" aria-label="Landing order">
             {entries.map((e, i) => {
               const pull = currentOf(pulls, e.pull);
-              const current = isCurrent(pulls, e.pull);
+              const current = e.phase === "landed" || isCurrent(pulls, e.pull);
               const phase = PHASE[e.phase];
               const checks = checksText(pull?.checks ?? null);
               const up = moveUpBlock(queue, i, pulls);
@@ -760,6 +769,13 @@ export function intentBlock(
   if (!queue || queue.revision !== asked.revision)
     return "The queue changed while you were deciding.";
   const { intent } = asked;
+  if (intent.kind === "start") {
+    // Landing takes the whole queue, so every entry has to be at the commit that was queued
+    const moved = queue.entries.filter((e) => e.phase !== "landed" && !isCurrent(pulls, e.pull));
+    return moved.length === 0
+      ? null
+      : `${moved.map((e) => `#${e.pull.number}`).join(", ")} changed since ${moved.length === 1 ? "it was" : "they were"} queued.`;
+  }
   if (!("pull" in intent)) return null;
   const pull = currentOf(pulls, intent.pull);
   if (intent.kind !== "remove" && !isCurrent(pulls, intent.pull))
