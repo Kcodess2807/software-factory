@@ -31,20 +31,24 @@
   },
 
   // macOS, Apple silicon. Signed with the Developer ID in the Keychain (CSC_NAME) and notarized
-  // with APPLE_KEYCHAIN_PROFILE. Without them, pass `-c.mac.identity=- -c.mac.notarize=false`
+  // with APPLE_KEYCHAIN_PROFILE. Without them, the build script opts in
   // for an ad-hoc build that runs on this Mac only.
   // The hardened runtime's exceptions are the ones the shipped app has (Bun's JIT, native
   // addons), and the bundled engine gets the same.
+  dmg: { artifactName: "Agentrail Factory.dmg" },
   mac: {
     category: "public.app-category.developer-tools",
-    icon: "shell/icon.iconset/icon_512x512@2x.png",
+    icon: "electron/icon.iconset/icon_512x512@2x.png",
     target: [
       { target: "dmg", arch: ["arm64"] },
       // The updater installs the zip.
       { target: "zip", arch: ["arm64"] },
     ],
-    extraResources: [{ from: "../../packages/cli/dist/factory", to: "engine/factory" }],
-    binaries: ["Contents/Resources/engine/factory"],
+    extraResources: [
+      { from: "../../packages/cli/dist/factory", to: "bin/factory" },
+      { from: "build/factory-net", to: "bin/factory-net" },
+    ],
+    binaries: ["Contents/Resources/bin/factory", "Contents/Resources/bin/factory-net"],
     hardenedRuntime: true,
     gatekeeperAssess: false,
     entitlements: "scripts/entitlements.plist",
@@ -60,14 +64,14 @@
   // in-app updater is macOS only. On Linux, safeStorage needs a Secret Service (GNOME Keyring,
   // KWallet); without one the app keeps logins in memory.
   win: {
-    icon: "shell/icon.iconset/icon_256x256.png",
+    icon: "electron/icon.iconset/icon_256x256.png",
     target: [{ target: "nsis", arch: ["x64"] }],
     extraResources: [{ from: "../../packages/cli/dist/factory.exe", to: "engine/factory.exe" }],
   },
   nsis: { oneClick: false, perMachine: false },
   linux: {
     category: "Development",
-    icon: "shell/icon.iconset",
+    icon: "electron/icon.iconset",
     target: [
       { target: "AppImage", arch: ["x64"] },
       { target: "deb", arch: ["x64"] },

@@ -4,7 +4,7 @@
  * again (../src/bridge.ts), so a page that gets past this still reaches only those functions.
  */
 import type { PtyServerFrame } from "@agentrail/contracts";
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 import {
   type AgentrailDesktop,
   type AgentrailPopover,
@@ -61,6 +61,7 @@ const desktop: AgentrailDesktop = {
   repos: {
     list: () => request("repos.list"),
     add: () => request("repos.add"),
+    addRepoPath: (path) => request("repos.addRepoPath", { path }),
     allowDirectLocal: (root) => request("repos.allowDirectLocal", { root }),
   },
   hosted: {
@@ -88,6 +89,13 @@ const popover: AgentrailPopover = {
 // The main process names the page's kind from its URL; this only decides which name it sees.
 const page = location.protocol === "file:" ? location.pathname.split("/").at(-1) : "";
 if (page === "popover.html") contextBridge.exposeInMainWorld("agentrailPopover", popover);
+else if (page === "repository.html")
+  contextBridge.exposeInMainWorld("agentrailPicker", {
+    recent: () => ipcRenderer.invoke("agentrail:picker:recent"),
+    browse: () => ipcRenderer.invoke("agentrail:picker:browse"),
+    addRepoPath: desktop.repos.addRepoPath,
+    pathForFile: (file: File) => webUtils.getPathForFile(file),
+  });
 else if (page === "sign-in.html")
   contextBridge.exposeInMainWorld("agentrailSignIn", {
     submit: (form: unknown) => ipcRenderer.invoke("agentrail:sign-in:submit", form),

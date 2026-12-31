@@ -1,6 +1,6 @@
 /**
  * `bun run --cwd apps/mac webkit-check [-- --docs]`: opens every screen of the web app in the
- * system WKWebView (the Mac app's view), in light and dark, against `factory up --demo`, and
+ * system WKWebView, in light and dark, against `factory up --demo`, and
  * records what each one rendered (ADR-0010, condition 4).
  *
  * - Builds apps/web/dist if it is missing, and the Swift checker (webkit-check.swift) with
@@ -18,7 +18,13 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseReady } from "../src/supervisor.ts";
-import { macDir, repoDir, run } from "./hutch.ts";
+
+const macDir = join(import.meta.dirname, "..");
+const repoDir = join(macDir, "../..");
+function run(cmd: string, args: string[]) {
+  const r = spawnSync(cmd, args, { cwd: repoDir, stdio: "inherit" });
+  if (r.status !== 0) throw new Error(`${cmd} failed`);
+}
 
 /** Every route of apps/web/src/router.tsx, and every tab of a run. */
 const RUN = "r_demo921";

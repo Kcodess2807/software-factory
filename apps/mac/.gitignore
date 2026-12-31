@@ -1,9 +1,1 @@
-# Electrobun / Hutch output and caches (scripts/dev.ts, scripts/build.ts)
-.hutch-home/
-shell/.hutch/
-shell/.cottontail-tmp/
-shell/build/
-shell/artifacts/
-shell/resources/
-shell/node_modules/
 build/

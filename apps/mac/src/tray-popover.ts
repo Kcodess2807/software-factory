@@ -6,6 +6,7 @@
 import type {
   DaemonPtySessionView,
   DaemonSessionMode,
+  DaemonTrustTier,
   InboxItem,
   WorkItemCreateRequest,
 } from "@agentrail/contracts";
@@ -61,9 +62,16 @@ const MAX_ITEMS = 6;
 
 /** ADR-0030, section 3: the two modes are always named in full. */
 export const MODE_LABEL: Record<DaemonSessionMode, string> = {
-  sandbox: "Governed Sandbox",
+  sandbox: "Sandbox",
   local_byos: "Direct Local",
   ssh: "Remote SSH",
+};
+
+const TRUST_LABEL: Record<DaemonTrustTier, string> = {
+  governed: "Governed Sandbox",
+  local_isolated_subscription: "Local Subscription (OS Sandbox)",
+  direct_local: "Direct Local",
+  cloud_microvm: "Cloud microVM",
 };
 
 const STATUS: Record<DaemonPtySessionView["status"], { label: string; tone: Tone; rank: number }> =
@@ -86,7 +94,7 @@ export function popoverSession(session: DaemonPtySessionView): PopoverSession {
     title: session.title,
     detail: [lastPart(session.repoRoot), session.branch].filter(Boolean).join(" · "),
     mode: session.mode,
-    modeLabel: MODE_LABEL[session.mode],
+    modeLabel: session.trustTier ? TRUST_LABEL[session.trustTier] : MODE_LABEL[session.mode],
     status: status.label,
     tone: status.tone,
     unread: session.unreadCount,

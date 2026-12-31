@@ -15,7 +15,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -40,7 +39,7 @@ import {
   Tray,
 } from "electron";
 import { ownerLoginUrl, ownerTransport, type Transport } from "../src/auth.ts";
-import { connectionConfig } from "../src/config.ts";
+import { connectionConfig, engineLaunch, soloProject } from "../src/config.ts";
 import {
   ACTION_LABEL,
   type BridgeResult,
@@ -99,9 +98,11 @@ import {
   type WindowCommand,
   watchInbox,
 } from "../src/index.ts";
+import { recentWorktrees, registerRepository } from "../src/repositories.ts";
+import { replaceableEngine } from "../src/supervisor.ts";
 import { desktopWindows, displays, guardPages, signInHidden } from "./desktop-windows.ts";
 import { prepareInstall } from "./install-update.ts";
-import { popoverPanel, signInPanel } from "./panels.ts";
+import { popoverPanel, repositoryPanel, signInPanel } from "./panels.ts";
 
 const exec = promisify(execFile);
 const MAC = process.platform === "darwin";
@@ -146,13 +147,16 @@ function writeJson(name: string, value: unknown) {
   try {
     writeFileSync(`${path}.tmp`, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
     renameSync(`${path}.tmp`, path);
+    return true;
   } catch (error) {
     log.write(`[app] could not save ${name}: ${(error as NodeJS.ErrnoException).code}`);
+    return false;
   }
 }
 
 type Settings = {
   demo?: boolean;
+  activeProject?: string;
   launchAtLogin?: boolean;
   /** Default true: terminals and agents go on after the app quits. */
   keepSessions?: boolean;
@@ -242,7 +246,7 @@ function locateFactory(): { command: string[]; webDir?: string } {
     return { command: JSON.parse(override) as string[], ...(webDir ? { webDir } : {}) };
   }
   const suffix = process.platform === "win32" ? ".exe" : "";
-  const bundled = join(process.resourcesPath, "engine", `factory${suffix}`);
+  const bundled = join(process.resourcesPath, MAC ? "bin" : "engine", `factory${suffix}`);
   if (!DEV) return { command: [bundled], webDir: join(process.resourcesPath, "web") };
   for (let dir = app.getAppPath(); dir !== dirname(dir); dir = dirname(dir)) {
     const bin = join(dir, "packages", "cli", "src", "bin.ts");
@@ -264,23 +268,95 @@ const childEnv = () => {
   return env;
 };
 
-function makeEngine() {
-  const args = demo ? ["--demo"] : ["--state-dir", config.stateDir];
-  if (config.mode === "coordinator") args.push(...config.coordinatorArgs);
-  if (factory.webDir) args.push("--web-dir", factory.webDir);
+// The daemon works only in repositories listed here, and reads the file on every request.
+const repos = (): RepoView[] => {
+  const raw = readJson<unknown>("repos.json");
+  return Array.isArray(raw)
+    ? raw
+        .filter((r): r is RepoView => typeof r?.root === "string")
+        .map(({ root, directLocal }) => ({ root, directLocal: directLocal === true }))
+    : [];
+};
+
+let activeProject: string | undefined;
+let workspaceOrigin: string | undefined;
+const workspaceRoute = (route: string) => /^\/workspace(?:[?#]|$)/.test(route);
+const localWorkspace = (route: string) => config.mode === "remote" && workspaceRoute(route);
+
+// A remote coordinator serves untrusted JavaScript. Use our own bundled web app and an
+// independent, empty store for the local workspace. Only factoryd owns its repositories.
+const workspaceLaunch = { args: ["--state-dir", join(support, "workspace")], cwd: support };
+function supervisor(
+  launch: typeof workspaceLaunch & { attachUrl?: string },
+  onStatus: (status: EngineStatus) => void,
+  project?: string,
+) {
+  const webArgs = factory.webDir ? ["--web-dir", factory.webDir] : [];
   return superviseEngine({
+    ...launch,
     command: factory.command,
-    args,
+    args: [...launch.args, ...webArgs],
+    ...(project
+      ? {
+          startupFallback: {
+            args: ["--state-dir", config.stateDir, ...webArgs],
+            cwd: support,
+            onFailure: (reason: string) => {
+              activeProject = undefined;
+              const message = "Solo agents could not start";
+              const detail = [
+                project,
+                reason || "Check for a commit at HEAD and valid .factory/factory.yaml.",
+                "The workspace remains available. Fix the project and choose Restart Engine in the tray. See Show Log for details.",
+              ].join("\n\n");
+              if (openedAtLogin)
+                new Notification({
+                  title: message,
+                  body: "Check the project and choose Show Log in the tray.",
+                }).show();
+              else void dialog.showMessageBox({ type: "error", message, detail });
+            },
+          },
+        }
+      : {}),
     env: childEnv(),
-    ...(config.origin ? { attachUrl: config.origin } : {}),
-    cwd: config.projectDir ?? (config.mode === "coordinator" ? dirname(config.stateDir) : support),
     spawn: nodeSpawn,
     log: (line) => log.write(line),
-    onStatus: onEngine,
+    onStatus,
   });
 }
+
+function makeEngine() {
+  const known = repos();
+  const selected = settings().activeProject;
+  const saved = known.find((r) => r.root === selected);
+  activeProject =
+    config.mode === "solo" && !demo
+      ? soloProject(config.projectDir, saved ? [saved, ...known] : known)
+      : undefined;
+  if (activeProject && config.projectDir)
+    registerRepository(activeProject, known, (next) => writeJson("repos.json", next));
+  const launch = engineLaunch(config, demo, support, activeProject);
+  const primary = supervisor(launch, onEngine, activeProject);
+  const workspace =
+    config.mode === "remote"
+      ? supervisor(workspaceLaunch, (status) => {
+          workspaceOrigin = status.state === "running" ? status.url : undefined;
+          if (!quitting) windows.reload(undefined, localWorkspace);
+        })
+      : undefined;
+  return {
+    start() {
+      primary.start();
+      workspace?.start();
+    },
+    async stop() {
+      await Promise.all([primary.stop(), workspace?.stop()]);
+    },
+  };
+}
 let engineStatus: EngineStatus = { state: "idle", restarts: 0 };
-let engine = makeEngine();
+const engine = replaceableEngine(makeEngine);
 
 const DAEMON_ACCOUNT = "factoryd";
 const daemon = superviseDaemon({
@@ -301,11 +377,7 @@ const daemon = superviseDaemon({
   },
 });
 const client = daemonClient({ connection: () => daemon.connection, env: process.env });
-const processes = superviseDesktop({
-  // The engine is replaced when the connection changes.
-  engine: { start: () => engine.start(), stop: () => engine.stop() },
-  daemon,
-});
+const processes = superviseDesktop({ engine, daemon });
 
 // ---- windows ----------------------------------------------------------------------------
 
@@ -313,15 +385,17 @@ const processes = superviseDesktop({
 let pagesOrigin: string | undefined;
 let opening = 0;
 let quitting = false;
+let openedAtLogin = false;
 
 let saveLayout: ReturnType<typeof setTimeout> | undefined;
 const windows = desktopWindows({
   name: APP_NAME,
   preload: page("preload.cjs"),
-  origin: () => pagesOrigin,
+  origin: (route) => (localWorkspace(route) ? workspaceOrigin : pagesOrigin),
   manager: () => manager,
   onPageGone: endStreams,
 });
+const savedLayout = readJson("windows.json");
 const manager = createWindowManager({
   host: windows.host,
   displays,
@@ -331,7 +405,7 @@ const manager = createWindowManager({
     clearTimeout(saveLayout);
     saveLayout = setTimeout(() => writeJson("windows.json", layout), 400);
   },
-  saved: readJson("windows.json"),
+  saved: savedLayout,
 });
 
 /** Shows the factory in every window once it can be reached, signing in as its owner first. */
@@ -349,7 +423,12 @@ async function showPages(origin: string) {
   }
   if (attempt !== opening) return;
   pagesOrigin = origin;
-  windows.reload();
+  windows.reload(undefined, (route) => !localWorkspace(route));
+}
+
+function reopen() {
+  popover.hide();
+  manager.openMain();
 }
 
 const openPath = (path: string) => {
@@ -359,7 +438,7 @@ const openPath = (path: string) => {
 
 /** Opens a page in the window that fits it: the workspace in its own, the rest in the main one. */
 function openRoute(route: string) {
-  if (!/^\/workspace(?:\?|$)/.test(route)) {
+  if (!workspaceRoute(route)) {
     openPath(route);
     return;
   }
@@ -460,12 +539,12 @@ async function reconnect() {
   watch = undefined;
   watched = undefined;
   pagesOrigin = undefined;
+  workspaceOrigin = undefined;
+  windows.reload("Connecting to the factory…");
   opening++;
   count = undefined;
   mine = [];
-  await engine.stop();
-  engine = makeEngine();
-  engine.start();
+  await engine.reconnect();
 }
 
 /** The daemon has a stream per terminal but none for the list, so the list is read on a timer. */
@@ -553,6 +632,7 @@ const popover = popoverPanel({
   preload: page("preload.cjs"),
   tray: () => tray as Tray,
 });
+const picker = repositoryPanel(page("repository.html"), page("preload.cjs"));
 const signIn = signInPanel({ page: page("sign-in.html"), preload: page("preload.cjs") });
 
 const currentModel = () =>
@@ -594,7 +674,7 @@ const desktopState = (windowId: string): DesktopState => ({
   platform: process.platform,
   windowId,
   ...windowTabs(windowId),
-  mode: config.mode,
+  mode: localWorkspace(manager.get(windowId)?.route ?? "") ? "local" : config.mode,
   daemon: pageDaemon(),
   hosted: {
     signedIn: hosted !== null,
@@ -636,7 +716,7 @@ function refresh() {
 
 const trayMenu = () =>
   Menu.buildFromTemplate([
-    { label: "Open Factory", click: () => openPath("/") },
+    { label: "Open Factory", click: reopen },
     { label: "Open Workspace", click: () => openRoute("/workspace") },
     { type: "separator" },
     {
@@ -733,6 +813,14 @@ function applicationMenu() {
     {
       label: "File",
       submenu: [
+        {
+          label: "Add Repository…",
+          enabled: config.mode !== "hosted",
+          click: () =>
+            void picker.open(windows.get(MAIN_WINDOW_ID)).then((result) => {
+              if (result.ok) openRoute("/workspace");
+            }),
+        },
         ...shortcuts("new-window", "new-tab", "find-file", "close-pane"),
         ...(!MAC ? [{ type: "separator" as const }, ...hostedMenuItems()] : []),
       ],
@@ -767,7 +855,7 @@ let hostedAuthGen = 0;
 
 function openSignIn() {
   popover.hide();
-  if (!windows.get(MAIN_WINDOW_ID)) manager.openMain("/");
+  if (!windows.get(MAIN_WINDOW_ID)) manager.openMain();
   signIn.open(windows.get(MAIN_WINDOW_ID));
 }
 
@@ -805,7 +893,7 @@ async function submitSignIn(form: unknown): Promise<BridgeResult> {
   // Also establish the hosted web session cookie in Chromium's defaultSession so the window
   // opens directly into the workspace without asking the person to sign in a second time.
   const webResult = await hostedWebLogin({ origin: probe.origin, email, password }, (url, init) =>
-    session.defaultSession.fetch(url, init),
+    session.defaultSession.fetch(String(url), init),
   );
   if (!webResult.ok) {
     await hostedLogout(result.session);
@@ -836,7 +924,7 @@ async function signOut() {
   if (current) {
     await hostedLogout(current);
     const webOut = await hostedWebLogout(current.origin, (url, init) =>
-      session.defaultSession.fetch(url, init),
+      session.defaultSession.fetch(String(url), init),
     );
     if (!webOut.ok) {
       log.write(`[app] hosted browser sign-out failed (${webOut.error}); clearing local cookies`);
@@ -924,33 +1012,32 @@ async function launchTask(text: unknown): Promise<BridgeResult<{ runId: string }
 
 // ---- repositories -----------------------------------------------------------------------
 
-// The daemon works only in repositories listed here, and reads the file on every request.
-const repos = (): RepoView[] => {
-  const raw = readJson<unknown>("repos.json");
-  return Array.isArray(raw)
-    ? raw
-        .filter((r): r is RepoView => typeof r?.root === "string")
-        .map(({ root, directLocal }) => ({ root, directLocal: directLocal === true }))
-    : [];
-};
-
-async function addRepo(): Promise<BridgeResult<RepoView>> {
+async function browseRepo() {
   const picked = await dialog.showOpenDialog({
     message: "Choose a Git repository",
-    buttonLabel: "Add Repository",
-    properties: ["openDirectory"],
+    buttonLabel: "Choose Folder",
+    properties: ["openDirectory", "showHiddenFiles"],
   });
-  const [path] = picked.filePaths;
-  if (picked.canceled || !path) return { ok: false, error: "No folder was chosen" };
-  const root = realpathSync(path);
-  if (!existsSync(join(root, ".git")))
-    return { ok: false, error: "That folder is not the top of a Git repository" };
-  const known = repos();
-  const found = known.find((r) => r.root === root);
-  if (found) return { ok: true, value: found };
-  const repo = { root, directLocal: false };
-  writeJson("repos.json", [...known, repo]);
-  return { ok: true, value: repo };
+  return picked.canceled ? undefined : picked.filePaths[0];
+}
+
+function addRepoPath(path: unknown) {
+  const result = registerRepository(path, repos(), (next) => writeJson("repos.json", next));
+  if (
+    result.ok &&
+    config.mode === "solo" &&
+    !demo &&
+    !activeProject &&
+    soloProject(result.value.root, [])
+  ) {
+    if (!saveSettings({ ...settings(), activeProject: result.value.root }))
+      return { ok: false as const, error: "Could not save the active project" };
+    // Later additions grant workspace access only. Never interrupt another project's runs.
+    activeProject = result.value.root;
+    if (config.projectDir) config.projectDir = activeProject;
+    void reconnect();
+  }
+  return result;
 }
 
 /** ADR-0030, section 3: an explicit choice for each repository, in words that don't soften it. */
@@ -969,10 +1056,13 @@ async function allowDirectLocal(root: unknown): Promise<BridgeResult> {
     cancelId: 0,
   });
   if (response !== 1) return { ok: false, error: "Direct Local was not allowed" };
-  writeJson(
-    "repos.json",
-    repos().map((r) => (r.root === repo.root ? { ...r, directLocal: true } : r)),
-  );
+  if (
+    !writeJson(
+      "repos.json",
+      repos().map((r) => (r.root === repo.root ? { ...r, directLocal: true } : r)),
+    )
+  )
+    return { ok: false, error: "Could not save Direct Local consent" };
   return { ok: true, value: undefined };
 }
 
@@ -1181,7 +1271,15 @@ const handlers: Record<DesktopRequest, Handler> = {
     return done;
   },
   "repos.list": () => repos(),
-  "repos.add": () => addRepo(),
+  "repos.add": (_p, from) => picker.open(windows.get(windows.idOf(from.sender) ?? "")),
+  "repos.addRepoPath": ({ path }, from) => {
+    if (typeof path !== "string" || !path || path.length > 4096 || path.includes("\0"))
+      return refuse("Invalid repository path");
+    if (!picker.owns(from)) return picker.open(windows.get(windows.idOf(from.sender) ?? ""), path);
+    const result = addRepoPath(path);
+    picker.added(result);
+    return result;
+  },
   "repos.allowDirectLocal": ({ root }) => allowDirectLocal(root),
   "hosted.signIn": () => {
     openSignIn();
@@ -1201,6 +1299,10 @@ const handlers: Record<DesktopRequest, Handler> = {
   },
   "popover.model": () => currentModel(),
   "popover.open": ({ route }) => {
+    if (route === undefined) {
+      reopen();
+      return done;
+    }
     const path = safeRoute(route);
     if (!path) return refuse("not a page of this app");
     openRoute(path);
@@ -1225,14 +1327,22 @@ const handlers: Record<DesktopRequest, Handler> = {
 function kindOf({ sender, senderFrame }: IpcMainInvokeEvent) {
   return pageKind(
     { url: senderFrame?.url ?? "", topFrame: senderFrame === sender.mainFrame },
-    { appOrigin: pagesOrigin, popoverUrl: popover.url, signInUrl: signIn.url },
+    { appOrigin: pagesOrigin, workspaceOrigin, popoverUrl: popover.url, signInUrl: signIn.url },
   );
 }
 
 function listen() {
+  ipcMain.handle("agentrail:picker:recent", (event) =>
+    picker.owns(event) ? recentWorktrees() : [],
+  );
+  ipcMain.handle("agentrail:picker:browse", (event) =>
+    picker.owns(event) ? browseRepo() : undefined,
+  );
   for (const name of REQUESTS)
     ipcMain.handle(requestChannel(name), (event, payload) => {
-      if (!mayRequest(kindOf(event), name, config.mode)) {
+      const fromPicker =
+        name === "repos.addRepoPath" && picker.owns(event) && config.mode !== "hosted";
+      if (!fromPicker && !mayRequest(kindOf(event), name, config.mode)) {
         log.write(`[app] refused ${name} from ${event.sender.getURL().split(/[?#]/)[0]}`);
         return refuse("not allowed from this page");
       }
@@ -1335,7 +1445,7 @@ async function shutDown() {
 function loginItem() {
   const { launchAtLogin } = settings();
   // Only a signed, installed app can register, and only when the person chose either way.
-  if (launchAtLogin === undefined || DEV || !MAC) return;
+  if (launchAtLogin === undefined || DEV || !MAC || !app.isInApplicationsFolder()) return;
   const type = "mainAppService" as const;
   const set = (openAtLogin: boolean) => {
     app.setLoginItemSettings({ openAtLogin, type });
@@ -1365,10 +1475,10 @@ async function main() {
   app.on("second-instance", (_event: unknown, argv: string[]) => {
     const url = argv.find((arg) => arg.startsWith(`${SCHEME}://`));
     if (url) openLink(url);
-    else openPath("/");
+    else reopen();
   });
   app.on("activate", () => {
-    if (ready && !windows.get(MAIN_WINDOW_ID)) manager.openMain("/");
+    if (ready && !windows.get(MAIN_WINDOW_ID)) manager.openMain();
   });
   // The app lives in the menu bar after its last window closes.
   app.on("window-all-closed", () => {});
@@ -1379,9 +1489,10 @@ async function main() {
   });
 
   await app.whenReady();
+  openedAtLogin = MAC && app.getLoginItemSettings().wasOpenedAtLogin;
   log.write(`[app] ${APP_NAME} ${app.getVersion()} (pid ${process.pid})`);
-  // A development copy would take the links of every Electron app on this machine.
-  if (!DEV) app.setAsDefaultProtocolClient(SCHEME);
+  // A build tree or mounted DMG must not take links from the installed copy.
+  if (!DEV && (!MAC || app.isInApplicationsFolder())) app.setAsDefaultProtocolClient(SCHEME);
   log.write(`[app] hosted session import: ${hostedStore.migrate()}`);
   if (config.mode === "hosted") {
     hosted = hostedStore.read(config.origin);
@@ -1389,7 +1500,10 @@ async function main() {
       hosted = { ...hosted, workspaceId: config.workspaceId };
   }
 
-  guardPages(() => pagesOrigin);
+  guardPages(
+    () => pagesOrigin,
+    () => workspaceOrigin,
+  );
   listen();
   Menu.setApplicationMenu(applicationMenu());
   tray = new Tray(MAC ? nativeImage.createEmpty() : page("tray.png"));
@@ -1397,6 +1511,10 @@ async function main() {
   tray.on("right-click", () => tray?.popUpContextMenu(trayMenu()));
   popover.ensure();
   manager.start();
+  if (config.mode === "solo" && !demo && !activeProject && !openedAtLogin && !savedLayout) {
+    if (!existsSync(join(config.stateDir, "factory.sqlite"))) manager.openMain("/workspace");
+    void picker.open(windows.get(MAIN_WINDOW_ID), config.projectDir);
+  }
   useHotkey(hotkey.start(settings().hotkey));
   loginItem();
   ready = true;
