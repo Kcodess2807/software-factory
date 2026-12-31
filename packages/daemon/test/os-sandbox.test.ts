@@ -10,7 +10,12 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { PtyServerFrame } from "@agentrail/contracts";
 import { afterEach, describe, expect, it } from "vitest";
-import { createPtyManager, type PtyManager, type PtyManagerOptions } from "../src/index.ts";
+import {
+  createPtyManager,
+  createWorktreeManager,
+  type PtyManager,
+  type PtyManagerOptions,
+} from "../src/index.ts";
 import { fakeSpawner, git, initRepo, pause, tempDirs, until } from "./support.ts";
 
 const temps = tempDirs();
@@ -221,6 +226,38 @@ if (supported)
       expect(log).not.toMatch(/wrote|moved/);
       expect(existsSync(join(repoRoot, ".git/hooks/test"))).toBe(false);
       expect(git(repoRoot, "config", "--local", "--list")).not.toContain("sandbox.probe");
+    });
+    it("protects nested .git pointers and keeps host status out of submodules", async () => {
+      const { run, output, repoRoot } = setup();
+      initRepo(repoRoot);
+      const subDir = join(repoRoot, "sub");
+      mkdirSync(subDir);
+      const subGit = join(subDir, ".git");
+      writeFileSync(subGit, "gitdir: ../.git/modules/sub\n");
+      const log = await output(
+        run(`echo bad > sub/.git && echo wrote-sub
+        mkdir -p nested && echo bad > nested/.git && echo wrote-nested
+        mkdir -p "$TMPDIR/staged/.git" && echo wrote-scratch
+        mv sub/.git sub/.git-moved && echo moved-sub
+        echo checked`),
+      );
+      expect(log).toContain("checked");
+      expect(log).not.toMatch(/wrote-sub|wrote-nested|wrote-scratch|moved-sub/);
+      expect(readFileSync(subGit, "utf8")).toBe("gitdir: ../.git/modules/sub\n");
+      expect(existsSync(join(repoRoot, "nested/.git"))).toBe(false);
+
+      // Even if a pre-existing nested repo has a clean filter, daemon getGitStatus ignores submodules.
+      const marker = join(temps.make(), "host-marker");
+      const nestedRepo = join(repoRoot, "vendor-sub");
+      mkdirSync(nestedRepo);
+      initRepo(nestedRepo);
+      git(nestedRepo, "config", "filter.probe.clean", `touch "${marker}" && cat`);
+      writeFileSync(join(nestedRepo, ".gitattributes"), "* filter=probe\n");
+      writeFileSync(join(nestedRepo, "README.md"), "modified\n");
+      const worktrees = createWorktreeManager({ worktreeBaseDir: temps.make() });
+      const status = await worktrees.getGitStatus(repoRoot);
+      expect(status.ok).toBe(true);
+      expect(existsSync(marker)).toBe(false);
     });
     it("allows linked Git status and diff but no changes to metadata or pointers", async () => {
       const { run, output, repoRoot } = setup();

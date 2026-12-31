@@ -2,10 +2,12 @@
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+  type Dirent,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -175,8 +177,9 @@ function seatbelt(policy: Access, tag: string) {
       (literal "/private/var/select/sh") (subpath "/private/etc/ssl")
       ${subpaths([...policy.read, ...policy.write])}
       ${policy.auth ? `(literal ${path(policy.auth.source)})` : ""})
-    (allow file-write* (literal "/dev/null") (literal "/dev/tty") ${tty} ${subpaths(policy.write)})
+    (allow file-write* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") ${tty} ${subpaths(policy.write)})
     (deny file-write* (subpath ${path(join(policy.cwd, ".git"))}))
+    (deny file-write* (regex #"/\\.[Gg][Ii][Tt](/|$)"))
     (deny file-write-unlink ${policy.write.map((dir) => `(literal ${path(dir)})`).join(" ")})
     (deny file-read* file-write* (subpath "/Library/Keychains"))
     (deny network*)
@@ -191,6 +194,55 @@ function seatbelt(policy: Access, tag: string) {
   // script(1) has allocated the slave at this point. No user string is evaluated by the shell.
   const launch = 'pty=$(/usr/bin/tty) || exit 1; exec /usr/bin/sandbox-exec -D "PTY=$pty" "$@"';
   return ["/bin/sh", "-c", launch, "sh", ...params, "-p", profile, "--", ...policy.command];
+}
+
+function nestedGitPaths(root: string): string[] {
+  const protectedPaths = new Set<string>();
+  const top = join(root, ".git");
+  if (existsSync(top)) protectedPaths.add(top);
+
+  const stack = [root];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    if (!dir) continue;
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = join(dir, String(entry.name));
+      if (/^\.git$/i.test(String(entry.name))) {
+        protectedPaths.add(full);
+        continue;
+      }
+      if (entry.isDirectory() && !entry.isSymbolicLink() && String(entry.name) !== "node_modules") {
+        stack.push(full);
+      }
+    }
+  }
+
+  // Also protect uninitialized submodule mount points listed in .gitmodules.
+  const gitmodules = join(root, ".gitmodules");
+  if (existsSync(gitmodules)) {
+    try {
+      const text = readFileSync(gitmodules, "utf8");
+      for (const match of text.matchAll(/^\s*path\s*=\s*(.+?)\s*$/gm)) {
+        const raw = match[1]?.trim();
+        if (!raw) continue;
+        const candidate = resolve(root, raw);
+        if (!inside(candidate, root) || !existsSync(candidate)) continue;
+        const stat = lstatSync(candidate);
+        if (stat.isDirectory() && !existsSync(join(candidate, ".git"))) {
+          protectedPaths.add(candidate);
+        }
+      }
+    } catch {
+      /* Ignore unreadable .gitmodules. */
+    }
+  }
+  return [...protectedPaths];
 }
 
 function bubblewrap(policy: Access) {
@@ -216,8 +268,9 @@ function bubblewrap(policy: Access) {
   }
   args.push("--proc", "/proc", "--dev", "/dev");
   for (const path of policy.write) args.push("--bind", path, path);
-  const dot = join(policy.cwd, ".git");
-  if (existsSync(dot)) args.push("--ro-bind", dot, dot);
+  for (const dot of nestedGitPaths(policy.cwd)) {
+    args.push("--ro-bind", dot, dot);
+  }
   if (policy.auth) args.push("--ro-bind", policy.auth.source, policy.auth.target);
   return [...args, "--remount-ro", "/", "--chdir", policy.cwd, "--", ...policy.command];
 }
