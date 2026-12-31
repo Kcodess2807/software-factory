@@ -36,7 +36,7 @@ const npmDeps = new Set<string>();
 const failures: string[] = [];
 
 function slugOf(dep: string): string {
-  // Registry dependencies may be names, "@affectui/name" or full URLs to <name>.json.
+  // Registry dependencies may be names, scoped names or full URLs to <name>.json.
   const m = /([a-z0-9-]+)(?:\.json)?$/.exec(dep.replace(/\/$/, ""));
   return m?.[1] ?? dep;
 }

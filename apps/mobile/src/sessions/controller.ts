@@ -3,11 +3,12 @@
  *
  * Pure TypeScript: no React Native imports.
  */
-import type {
-  DaemonPtySessionView,
-  DaemonSessionMode,
-  DaemonTrustTier,
-  RunSummary,
+import {
+  type DaemonPtySessionView,
+  type DaemonSessionMode,
+  type DaemonTrustTier,
+  isDaemonTrustTier,
+  type RunSummary,
 } from "@agentrail/contracts";
 import type { SemanticStatusKey } from "@agentrail/design-tokens";
 import type { PairedHostMessage, PairedRunnerView } from "@agentrail/relay/e2e-pairing";
@@ -22,7 +23,12 @@ export type DesktopBackend = Pick<
 >;
 
 export type LiveSessionStatus = "active" | "needs_input" | "idle" | "ended";
-export type LiveSessionMode = "sandbox" | "direct_local" | "ssh";
+export type LiveSessionMode =
+  | "sandbox"
+  | "local_isolated_subscription"
+  | "direct_local"
+  | "ssh"
+  | "unknown";
 export type SessionSegment = "active" | "needs_input" | "idle" | "all";
 
 export type LiveSession = {
@@ -53,6 +59,8 @@ export type LiveSession = {
 
 export const MODE_LABELS: Record<LiveSessionMode, string> = {
   sandbox: "Sandbox",
+  local_isolated_subscription: "Isolated subscription",
+  unknown: "Unknown mode",
   direct_local: "Direct Local",
   ssh: "SSH",
 };
@@ -116,6 +124,8 @@ export function fromDesktopSession(
   view: DaemonPtySessionView,
   host: { hostId: string; hostName: string; connected: boolean },
 ): LiveSession {
+  const trustTier = isDaemonTrustTier(view.trustTier) ? view.trustTier : undefined;
+  const mode = Object.hasOwn(desktopModes, view.mode) ? desktopModes[view.mode] : "unknown";
   let current: Status;
   if (view.status === "exited") {
     current =
@@ -136,8 +146,8 @@ export function fromDesktopSession(
     title: view.title,
     ...(view.harness ? { harness: view.harness } : {}),
     ...(view.branch ? { branch: view.branch } : {}),
-    mode: desktopModes[view.mode],
-    ...(view.trustTier === undefined ? {} : { trustTier: view.trustTier }),
+    mode: mode === "sandbox" && trustTier === "local_isolated_subscription" ? trustTier : mode,
+    ...(trustTier ? { trustTier } : {}),
     ...current,
     unread: view.unreadCount > 0,
     updatedAt: view.lastActivityAt,

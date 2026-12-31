@@ -5,6 +5,7 @@
  * soft gates only) a recorded waiver, when the client can do them. Results on earlier versions are
  * kept but marked as not counting.
  */
+import type { IsolationTier } from "@agentrail/contracts";
 import { useState } from "react";
 import { ReadinessHeadline } from "../../components/agent/Readiness.tsx";
 import { ReasonInput } from "../../components/agent/ReasonInput.tsx";
@@ -88,8 +89,9 @@ const SEVERITY_TONE = {
   high: "danger",
 } as const;
 
-const ISOLATION: Record<string, string> = {
+const ISOLATION: Record<IsolationTier, string> = {
   microvm: "microVM",
+  os_sandbox: "OS sandbox",
   container: "container",
   vm: "VM",
   direct: "no isolation (direct)",

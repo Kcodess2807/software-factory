@@ -67,7 +67,7 @@
       "enum": ["read_only", "workspace_write"]
     },
     "IsolationTier": {
-      "description": "How a sandbox is isolated. 'direct' means no isolation and is only for trusted solo runs.",
+      "description": "How a sandbox is isolated. 'os_sandbox' uses operating system restrictions on a local process. 'direct' means no isolation and is only for trusted solo runs.",
       "type": "string",
       "enum": ["microvm", "container", "vm", "direct", "os_sandbox"]
     },

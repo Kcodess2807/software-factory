@@ -95,7 +95,7 @@ describe("routes", () => {
     expect(ROUTES).toEqual(API_ROUTES);
   });
 
-  it("every API v0 route is used by some client call", async () => {
+  it("accounts for every API v0 route, including reserved workspace routes", async () => {
     const s = agentState({ ...AVERY, mode: "team" });
     const server = fakeFetch(s);
     const r = await connectHttpClient({ fetch: server.fetch, EventSource: FakeEventSource });
@@ -155,7 +155,18 @@ describe("routes", () => {
     }
     // The owner CLI issues sessions and opens the browser's login page.
     const cliRoutes = ["login", "loginCode", "factoryMcpSessions", "factoryMcpSessionRevoke"];
-    expect([...used, ...cliRoutes].sort()).toEqual(Object.keys(API_ROUTES).sort());
+    // Pin the reserved templates until their server and client methods ship together.
+    const reserved = {
+      patchSelection: "/api/v0/runs/:id/patch-selection",
+      ciSteward: "/api/v0/runs/:id/ci-steward",
+      worktreeConfig: "/api/v0/config/worktree",
+      awayMode: "/api/v0/me/away-mode",
+      sourceResolve: "/api/v0/sources/resolve",
+    };
+    expect(API_ROUTES).toMatchObject(reserved);
+    expect([...used, ...cliRoutes, ...Object.keys(reserved)].sort()).toEqual(
+      Object.keys(API_ROUTES).sort(),
+    );
     stopSession();
     off1();
     off2();

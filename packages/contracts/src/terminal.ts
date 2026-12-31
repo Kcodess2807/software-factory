@@ -1,5 +1,5 @@
 import { isRepositoryRelativePath } from "./api.ts";
-import type { GitSha } from "./generated/index.ts";
+import type { GateRow, GitSha } from "./generated/index.ts";
 import { isBoundedText, isClosedArray, isId, isPlainClosedRecord, isRunId } from "./mobile.ts";
 
 export type DaemonSessionStatus = "starting" | "running" | "waiting_input" | "idle" | "exited";
@@ -28,6 +28,8 @@ export type DaemonPtySessionView = {
   mode: DaemonSessionMode;
   /** Reported by the host. Older sessions omit it, so never infer it from mode. */
   trustTier?: DaemonTrustTier;
+  /** Present while the watchdog reports a stall. Only include redacted terminal output. */
+  stall?: { since: string; tail: string };
   status: DaemonSessionStatus;
   unreadCount: number;
   cols: number;
@@ -125,6 +127,7 @@ export type WorktreeDiffView = {
 
 /** Shared by stage and unstage. Files are relative to the selected worktree. */
 export type WorktreeStageRequest = { path: string; files: string[] };
+export type WorktreeStageResult = { path: string; status: WorktreeGitStatusView };
 export type WorktreeCommitRequest = {
   path: string;
   message: string;
@@ -132,13 +135,16 @@ export type WorktreeCommitRequest = {
   signoff?: boolean;
 };
 export type WorktreePushRequest = { path: string; remote?: string; setUpstream?: boolean };
+export type WorktreePushResult = { path: string; remote: string; branch: string; headSha: GitSha };
 export type WorktreeDraftPrRequest = {
   path: string;
   title: string;
   body?: string;
   baseRef?: string;
 };
+export type WorktreeDraftPrResult = { path: string; number: number; url: string; headSha: GitSha };
 export type WorktreeGateRunRequest = { path: string; gates?: string[] };
+export type WorktreeGateRunResult = { path: string; headSha: GitSha; gates: GateRow[] };
 
 /** Hook consent is always a host decision. */
 export function parseWorktreeCommitRequest(value: unknown): WorktreeCommitRequest | undefined {

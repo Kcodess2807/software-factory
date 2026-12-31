@@ -410,6 +410,20 @@ export type RunActionResponse = { ok: true } | ApiError;
 export type WorkItemsResponse = { workItem: WorkItem; runIds: string[] }[];
 
 export type CiStewardStatus = {
+  scopeId: string;
+  generation: string;
+  enabled: boolean;
+  canStop: boolean;
+  canEnable: boolean;
+  attempts: {
+    number: number;
+    headSha: GitSha;
+    artifactHash: Sha256 | null;
+    outcome: string;
+    summary: string;
+    startedAt: Timestamp;
+    finishedAt: Timestamp | null;
+  }[];
   state:
     | "off"
     | "watching"
@@ -426,10 +440,25 @@ export type CiStewardStatus = {
   lastFailureReason: string | null;
 };
 
-export type CiStewardActionRequest = { action: "pause" | "resume" | "stop" };
+/** Reject commands from a previous generation, even when the scope is unchanged. */
+export type CiStewardActionRequest = {
+  scopeId: string;
+  expectedGeneration: string;
+  action: "pause" | "resume" | "stop";
+};
 
 /** Personal preferences can only narrow what repository policy already permits. */
 export type AwayModePolicy = {
+  version: string;
+  repo: string;
+  until: Timestamp | null;
+  rules: {
+    label: string;
+    effect: "hold" | "delegate" | "notify";
+    recipient: string | null;
+    locked: boolean;
+  }[];
+  summary: { label: string; count: number; runIds: RunId[] }[];
   enabled: boolean;
   notifyChannels: ApprovalChannel[];
   allowAutoProceedTiers: RiskTier[];
@@ -634,6 +663,10 @@ export const API_ROUTES = {
   /** SSE: one run's events. */
   runEvents: `${API_PREFIX}/runs/:id/events`,
   runActions: `${API_PREFIX}/runs/:id/actions`,
+  patchSelection: `${API_PREFIX}/runs/:id/patch-selection`,
+  ciSteward: `${API_PREFIX}/runs/:id/ci-steward`,
+  awayMode: `${API_PREFIX}/me/away-mode`,
+  sourceResolve: `${API_PREFIX}/sources/resolve`,
   /** GET: work items, newest first. POST: the New work item form (202, `WorkItemCreated`). */
   workItems: `${API_PREFIX}/work-items`,
   /** POST: the cost estimate for a work item that hasn't started (`EstimateRequest`). */
@@ -646,6 +679,7 @@ export const API_ROUTES = {
   configValidate: `${API_PREFIX}/config/validate`,
   configTestFilter: `${API_PREFIX}/config/test-filter`,
   configApply: `${API_PREFIX}/config/apply`,
+  worktreeConfig: `${API_PREFIX}/config/worktree`,
   /** Benchmark Suites & Pareto Frontier (ADR-0028). */
   benchmarks: `${API_PREFIX}/benchmarks`,
   benchmarkSuite: `${API_PREFIX}/benchmarks/:suite`,

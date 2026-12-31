@@ -174,6 +174,11 @@ export type WorkspaceWireChecks = [
   Accepts<
     AwayModePolicy,
     {
+      version: string;
+      repo: string;
+      until: null;
+      rules: [{ label: string; effect: "hold"; recipient: null; locked: true }];
+      summary: [{ label: string; count: 1; runIds: ["r_1"] }];
       enabled: false;
       notifyChannels: ["mobile_push"];
       allowAutoProceedTiers: ["low"];
@@ -182,9 +187,33 @@ export type WorkspaceWireChecks = [
   >,
   Accepts<
     CiStewardStatus,
-    { state: "paused"; attempt: 1; maxAttempts: 3; lastCommitSha: null; lastFailureReason: null }
+    {
+      scopeId: string;
+      generation: string;
+      enabled: false;
+      canStop: true;
+      canEnable: true;
+      state: "paused";
+      attempt: 1;
+      maxAttempts: 3;
+      lastCommitSha: string;
+      lastFailureReason: null;
+      attempts: [
+        {
+          number: 1;
+          headSha: string;
+          artifactHash: null;
+          outcome: string;
+          summary: string;
+          startedAt: string;
+          finishedAt: null;
+        },
+      ];
+    }
   >,
   Accepts<CiStewardActionRequest["action"], "pause" | "resume" | "stop">,
-  Rejects<{ action: "retry" } extends CiStewardActionRequest ? true : false>,
+  Accepts<CiStewardActionRequest, { scopeId: string; expectedGeneration: string; action: "stop" }>,
+  Rejects<{ scopeId: string; action: "resume" } extends CiStewardActionRequest ? true : false>,
+  Rejects<"retry" extends CiStewardActionRequest["action"] ? true : false>,
   Rejects<{ title: string; mode: "sandbox" } extends WorkItemCreateRequest ? true : false>,
 ];
