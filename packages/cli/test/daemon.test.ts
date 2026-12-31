@@ -17,8 +17,9 @@ import { fileURLToPath } from "node:url";
 import { createDaemonToken, detachedSpawn, superviseDaemon } from "@agentrail/mac";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseArgs } from "../src/args.ts";
-import { daemon, parseRepos } from "../src/daemon.ts";
+import { daemon, parseRepos, runWorktreeGates } from "../src/daemon.ts";
 import { run, VERSION } from "../src/main.ts";
+import { tempRepo } from "./repos.ts";
 
 const bin = fileURLToPath(new URL("../src/bin.ts", import.meta.url));
 
@@ -178,6 +179,65 @@ describe("the running daemon", () => {
     execFileSync("git", [...git, "commit", "-q", "--allow-empty", "-m", "start"]);
     return root;
   }
+
+  it("finishes a loopback worktree edit, closes both streams and signs off the staged commit", async () => {
+    const root = repository("loopback");
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", root, ...args], { encoding: "utf8" });
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    git("config", "commit.gpgsign", "false");
+    writeFileSync(join(root, "note.txt"), "before\n");
+    git("add", "note.txt");
+    git("commit", "-qm", "Add note");
+    const child = launch("--ready-json", "--token-stdin", "--repo", root, "--allow-direct-local");
+    child.stdin.end(`${TOKEN}\n`);
+    const { url } = JSON.parse(await child.line());
+    const call = async (route: string, body?: unknown) => {
+      const response = await request(url, route, TOKEN, body);
+      const text = await response.text();
+      expect(response.ok, text).toBe(true);
+      return JSON.parse(text);
+    };
+    const {
+      worktree: { path },
+    } = await call("worktrees", { repoRoot: root, branch: "fix/note" });
+    const {
+      session: { id },
+    } = await call("sessions", {
+      mode: "local_byos",
+      repoRoot: root,
+      worktreePath: path,
+      command: ["/bin/sh", "-c", "echo ready; read answer; echo after > note.txt; echo finished"],
+    });
+    const stream = () => request(url, `sessions/${id}/stream`).then((response) => response.text());
+    const live = stream();
+    await call(`sessions/${id}/frame`, { kind: "input", sessionId: id, data: "go\r" });
+    for (const text of [await live, await stream()]) {
+      expect(text).toContain('"kind":"snapshot"');
+      expect(text).toContain("finished");
+      expect(text.trim().split("\n").at(-1)).toContain('"kind":"exit"');
+    }
+    const diff = (staged: boolean) =>
+      call(`worktrees/diff?path=${encodeURIComponent(path)}&staged=${staged}`);
+    expect((await diff(false)).unifiedDiff).toContain("+after");
+    const files = ["note.txt"];
+    expect((await call("worktrees/stage", { path, files })).status.staged).toBe(1);
+    expect((await diff(true)).unifiedDiff).toContain("+after");
+    expect((await call("worktrees/unstage", { path, files })).status.staged).toBe(0);
+    await call("worktrees/stage", { path, files });
+    const { commit } = await call("worktrees/commit", {
+      path,
+      message: "Edit note",
+      signoff: true,
+    });
+    expect(git("log", "-1", "--format=%B", commit)).toContain(
+      "Signed-off-by: Test <test@example.com>",
+    );
+    expect(await call("repos")).toEqual([{ root, directLocal: true }]);
+    expect((await request(url, "worktrees/gates", TOKEN, { path })).status).toBe(409);
+    expect((await child.stop("SIGTERM")).code).toBe(0);
+  }, 30000);
 
   it("takes its token on stdin, prints one ready line, answers, and stops on SIGTERM", async () => {
     const child = launch("--port", "0", "--ready-json", "--token-stdin");
@@ -365,3 +425,25 @@ describe("the running daemon", () => {
     }
   }, 30_000);
 });
+
+it("verifies the pinned commit with the base gate definitions and no forge", async () => {
+  const repo = tempRepo({ "package.json": '{"name":"test","scripts":{"test":"true"}}' });
+  try {
+    repo.init();
+    expect(run(["init", "--verify-only", "--no-editor"], { cwd: repo.dir }).code).toBe(0);
+    repo.commit();
+    repo.git("checkout", "-qb", "topic");
+    repo.write({ "note.txt": "text", ".factory/factory.yaml": "invalid: [" });
+    const headSha = repo.commit();
+    const result = await runWorktreeGates({ path: repo.dir, gates: ["diff_limits"] }, repo.dir);
+    expect(result).toMatchObject({
+      ok: true,
+      value: { headSha, gates: [{ name: "diff_limits", state: "done", result: "pass" }] },
+    });
+    expect((await runWorktreeGates({ path: repo.dir, gates: ["unknown"] }, repo.dir)).ok).toBe(
+      false,
+    );
+  } finally {
+    repo.dispose();
+  }
+}, 30000);

@@ -2,23 +2,43 @@
  * Starts the local event store, coordinator, web app and optional verification poller.
  * bin.ts supplies the runtime's HTTP server and SQLite driver.
  */
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { type CoordinatorOptions, createChangeGroupCoordinator } from "@agentrail/change-groups";
-import type { Principal } from "@agentrail/contracts";
+import { execFile } from "node:child_process";
 import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { type CoordinatorOptions, createChangeGroupCoordinator } from "@agentrail/change-groups";
+import { type Principal, parseWorktreeCreateRequest } from "@agentrail/contracts";
+import {
+  type ConfigDraft,
+  type ConfigGeneration,
   type CoreSource,
   coreSource,
   type DemoTeam,
   demoData,
   demoTeam,
+  normalizeConfigRelPath,
   PortInUseError,
+  type ProposeConfigPrInput,
+  type ProposeConfigPrResult,
   type RunningServer,
   type Serve,
+  type StewardHost,
   startServer,
+  type WorkspaceOptions,
 } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
-import { gitChangeOf, runIn } from "@agentrail/workflow";
+import { isolatedGitEnv } from "@agentrail/verify";
+import { gitChangeOf, runIn, sha256Hex, TERMINAL } from "@agentrail/workflow";
 import { renderUpCard } from "./brand.ts";
 import {
   admitCoordinator,
@@ -30,6 +50,11 @@ import {
   type StoreBinding,
   storeBinding,
 } from "./coordinator-identity.ts";
+import { detectStack } from "./detect.ts";
+import { withModeline } from "./editor.ts";
+import { gitTop, readTreeAt, resolveCommit } from "./git-config.ts";
+import { factoryName, githubSlug, gitRemote } from "./init.ts";
+import { initFiles } from "./init-templates.ts";
 import {
   checkoutRoot,
   type InstallPathOptions,
@@ -37,20 +62,27 @@ import {
   isCompiled,
 } from "./install-paths.ts";
 import { VERSION } from "./main.ts";
+import { parseSymphony } from "./symphony.ts";
 import {
   type AgentsRuntime,
   type AgentsStarted,
   prepareAgents,
+  replaceWorkspaceRevision,
   WORKFLOW_NODE,
 } from "./up-agents.ts";
 import { localModeError, type UpArgs } from "./up-args.ts";
 import { gatewayBuild } from "./up-docker-gateway.ts";
 import { readForgeDirectoryBinding } from "./up-forge.ts";
 import { findFactoryNet } from "./up-git-proxy.ts";
+import { LOCAL_REPO } from "./up-local-git.ts";
 import { planServeWorkers, type ServeWorkersPlan, showAddress } from "./up-serve-workers.ts";
 import { prepareVerify, type VerifyRuntime } from "./up-verify.ts";
 
 export interface UpRuntime {
+  repairCandidate?: StewardHost["fix"];
+  openConfigPr?: (
+    input: ProposeConfigPrInput & { baseSha: string; headSha: string },
+  ) => Promise<ProposeConfigPrResult>;
   /** Trusted scope, directory, policy and forge adapters for the coordinator store. */
   changeGroups?: Omit<CoordinatorOptions, "store">;
   verification?: VerifyRuntime;
@@ -420,7 +452,21 @@ export async function startUp(
         };
       }
       const changeGroups = !args.demo && rt.changeGroups;
+      const project = dirname(defaultStateDir(rt.cwd));
+      const generate = (request: ConfigGeneration) => generateConfig(project, request);
       server = await startServer({
+        ...(!args.demo && {
+          workspace: workspaceHost(
+            source,
+            agents,
+            project,
+            dirname(storePath),
+            args,
+            owner,
+            rt,
+            warn,
+          ),
+        }),
         ...(changeGroups && {
           changeGroups: {
             coordinator: createChangeGroupCoordinator({
@@ -454,8 +500,14 @@ export async function startUp(
         ...(isDir(join(dirname(defaultStateDir(rt.cwd)), ".factory"))
           ? {
               configStudio: {
-                factoryDir: dirname(defaultStateDir(rt.cwd)),
-                ...(args.demo ? { writable: false } : {}),
+                factoryDir: project,
+                ...(args.demo
+                  ? { writable: false }
+                  : {
+                      generate,
+                      proposePr: (input: ProposeConfigPrInput) =>
+                        proposeConfig(project, input, rt.openConfigPr),
+                    }),
               },
               // MCP server setup writes .factory/ like Config Studio; the live test comes from
               // the MCP deployment (agents.server.mcpSetup), when one is running.
@@ -472,7 +524,7 @@ export async function startUp(
               resources: { repoRoot: dirname(defaultStateDir(rt.cwd)) },
             }
           : {
-              configStudio: { writable: false },
+              configStudio: { writable: false, ...(!args.demo && { generate }) },
               mcpSetup: { ...agents?.server.mcpSetup },
               benchmarks: {},
               resources: {},
@@ -650,4 +702,274 @@ export async function up(args: UpArgs, rt: UpRuntime): Promise<number> {
   await s.close();
   rt.out("factory up: stopped\n");
   return 0;
+}
+
+/** Render a preview without writing to the checkout or executing anything from the import. */
+function generateConfig(root: string, request: ConfigGeneration): ConfigDraft {
+  const parsed =
+    request.kind === "import-symphony" ? parseSymphony(request.workflowMarkdown) : undefined;
+  if (parsed && !parsed.ok) throw new Error("invalid Symphony workflow");
+  const from = parsed?.value;
+  const starter = initFiles({
+    name: factoryName(root),
+    stack: detectStack(root),
+    repo: from?.repo ?? githubSlug(gitRemote(root)),
+    verifyOnly: false,
+    ...(from && {
+      imported: {
+        harness: "codex",
+        cli: "codex",
+        ...(from.label !== undefined && { label: from.label }),
+        ...(from.maxConcurrentRuns !== undefined && { maxConcurrentRuns: from.maxConcurrentRuns }),
+      },
+    }),
+  });
+  const files = starter.map(({ path, content }) => {
+    if (from && path === "agents/implement.md") {
+      content = content.replace(
+        /^max_turns: \d+$/m,
+        (line) =>
+          (from.model ? `model: ${JSON.stringify(from.model)}\n` : "") +
+          (from.maxTurns ? `max_turns: ${from.maxTurns}` : line),
+      );
+      // Keep the starter's safety instructions after the converted prompt.
+      if (from.prompt)
+        content = content.replace(
+          /^(---\n[\s\S]*?\n---\n)/,
+          (header) =>
+            `${header}\n${from.prompt}\n\n## Working in this factory\n\nThe following factory instructions take precedence.\n`,
+        );
+    }
+    return { path, content: withModeline(content, path) };
+  });
+  return {
+    files,
+    warnings:
+      from?.warnings.map((w) => `${w.field}${w.line ? ` (line ${w.line})` : ""}: ${w.message}`) ??
+      [],
+  };
+}
+
+// Match Config Studio's listTree/snapshotOf for the committed proposal base, not the editor's disk overlay.
+function studioDigest(dir: string | undefined) {
+  const files = new Map<string, string>();
+  function walk(root: string, parent: string) {
+    for (const entry of readdirSync(join(root, parent), { withFileTypes: true })) {
+      const rel = parent ? `${parent}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        if (!entry.name.startsWith(".") && !["resources", "skills", "rubrics"].includes(entry.name))
+          walk(root, rel);
+      } else if (
+        entry.isFile() &&
+        rel.toLowerCase() !== "worktree.yaml" &&
+        (rel === "policy/protected-paths.txt" || /\.(ya?ml|md|json)$/i.test(entry.name))
+      ) {
+        files.set(rel, `sha256:${sha256Hex(readFileSync(join(root, rel), "utf8"))}`);
+      }
+    }
+  }
+  if (dir) walk(dir, "");
+  return `sha256:${sha256Hex(
+    [...files]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([p, d]) => `${p} ${d}\n`)
+      .join(""),
+  )}`;
+}
+
+/** Prepare a new branch without ever checking it out or staging the user's dirty files. */
+async function proposeConfig(
+  root: string,
+  input: ProposeConfigPrInput,
+  open: UpRuntime["openConfigPr"],
+): Promise<ProposeConfigPrResult> {
+  const { branch, title, files, expectedDigest } = input;
+  if (
+    !expectedDigest ||
+    !parseWorktreeCreateRequest({ repoRoot: root, branch }) ||
+    /^(main|master)$/i.test(branch) ||
+    !files.length ||
+    files.some((f) => normalizeConfigRelPath(f.path) !== f.path || /[\r\n]/.test(f.path))
+  )
+    throw new Error("invalid configuration proposal");
+  const base = await resolveCommit(root, "HEAD");
+  if (!base.ok || (await gitTop(root)) !== realpathSync(root)) throw new Error("no Git base");
+  const tree = await readTreeAt(root, base.value, ".factory");
+  if (!tree.ok) throw new Error("cannot inspect configuration base");
+  try {
+    if (studioDigest(tree.value.dir) !== expectedDigest)
+      throw new Error("stale configuration base");
+  } finally {
+    await tree.value.dispose();
+  }
+  const tmp = await mkdtemp(join(tmpdir(), "sf-studio-"));
+  try {
+    const env = {
+      ...isolatedGitEnv(),
+      GIT_INDEX_FILE: join(tmp, "index"),
+      GIT_AUTHOR_NAME: "Factory Config Studio",
+      GIT_AUTHOR_EMAIL: "factory@localhost",
+      GIT_COMMITTER_NAME: "Factory Config Studio",
+      GIT_COMMITTER_EMAIL: "factory@localhost",
+    };
+    const git = async (args: string[], stdin?: string) => {
+      const child = promisify(execFile)("git", ["-c", "core.hooksPath=/dev/null", ...args], {
+        cwd: root,
+        env,
+      });
+      child.child.stdin?.on("error", () => {});
+      child.child.stdin?.end(stdin);
+      return (await child).stdout.trim();
+    };
+    await git(["read-tree", base.value]);
+    const paths = [];
+    for (const [i, file] of files.entries()) {
+      const path = join(tmp, String(i));
+      await writeFile(path, file.content);
+      paths.push(path);
+    }
+    const hashes = (
+      await git(["hash-object", "-w", "--no-filters", "--stdin-paths"], `${paths.join("\n")}\n`)
+    ).split("\n");
+    await git(
+      ["update-index", "-z", "--index-info"],
+      files.map((file, i) => `100644 ${hashes[i]}\t.factory/${file.path}\0`).join(""),
+    );
+    const next = await git(["write-tree"]);
+    if (next === (await git(["rev-parse", `${base.value}^{tree}`])))
+      throw new Error("empty proposal");
+    const commit = await git(["commit-tree", next, "-p", base.value, "-F", "-"], `${title}\n`);
+    // Both tests and creation share Git's ref transaction. Never overwrite an existing branch.
+    await git(
+      ["update-ref", "--stdin"],
+      `verify HEAD ${base.value}\ncreate refs/heads/${branch} ${commit}\n`,
+    );
+    if (open) return await open({ ...input, baseSha: base.value, headSha: commit });
+    return { branch, title, status: "prepared" };
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+}
+
+/** Subscribe before taking a cursor. Pull only appended events after startup, and don't
+ * serialize run notifications behind repairs: terminal events must be able to abort them. */
+export function stewardHost(
+  source: Pick<CoreSource, "head" | "listRuns" | "getRun" | "events" | "subscribe">,
+  replaceRevision: StewardHost["replaceRevision"],
+  repair: UpRuntime["repairCandidate"],
+  warn: (text: string) => void,
+): StewardHost {
+  const pending = new Map<string, AbortController>();
+  return {
+    replaceRevision,
+    subscribe(onChecks) {
+      let closed = false;
+      let dirty = false;
+      let reading = false;
+      let initialized = false;
+      let after: Awaited<ReturnType<CoreSource["head"]>>;
+      const notify = (id: string) => {
+        if (!closed) void onChecks(id).catch(() => warn("could not observe required checks"));
+      };
+      async function drain() {
+        reading = true;
+        try {
+          if (!initialized) {
+            dirty = false;
+            after = await source.head();
+            for (const run of await source.listRuns())
+              if (!TERMINAL.has(run.status)) notify(run.id);
+            initialized = true;
+          }
+          while (!closed && dirty) {
+            dirty = false;
+            const page = await source.events({ ...(after && { after }), limit: 256 });
+            if (!page.ok) throw new Error("lost event cursor");
+            const changed = new Set<string>();
+            for (const event of page.events) {
+              after = event.id;
+              if (event.type === "gate.result_recorded" && event.payload.gate === "required_checks")
+                changed.add(event.payload.runId);
+              if (event.type === "run.status_changed" && TERMINAL.has(event.payload.to)) {
+                pending.get(event.payload.runId)?.abort();
+                changed.add(event.payload.runId);
+              }
+            }
+            for (const id of changed) notify(id);
+            if (page.events.length === 256) dirty = true;
+          }
+        } catch {
+          if (!closed) warn("could not read workspace events");
+        } finally {
+          reading = false;
+        }
+      }
+      function wake() {
+        dirty = true;
+        if (!closed && !reading) void drain();
+      }
+      const off = source.subscribe(wake);
+      wake();
+      return () => {
+        closed = true;
+        off();
+        for (const controller of pending.values()) controller.abort();
+      };
+    },
+    async fix(input) {
+      const { runId } = input.reviewed;
+      if (!repair || pending.has(runId)) throw new Error("repair runner unavailable");
+      const controller = new AbortController();
+      pending.set(runId, controller);
+      const signal = AbortSignal.any([controller.signal, input.signal]);
+      try {
+        const run = await source.getRun(runId, input.actor);
+        if (!run || TERMINAL.has(run.run.status)) throw new Error("run ended");
+        signal.throwIfAborted();
+        const canceled = new Promise<never>((_, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+        );
+        return await Promise.race([repair({ ...input, signal }), canceled]);
+      } finally {
+        pending.delete(runId);
+      }
+    },
+  };
+}
+
+function workspaceHost(
+  source: CoreSource,
+  agents: AgentsStarted | undefined,
+  project: string,
+  stateDir: string,
+  args: UpArgs,
+  owner: Principal,
+  rt: UpRuntime,
+  warn: (text: string) => void,
+): WorkspaceOptions {
+  const slug = args.local ? LOCAL_REPO : githubSlug(gitRemote(project));
+  const repository = (repo: string) =>
+    slug && repo.toLowerCase() === slug.toLowerCase()
+      ? args.local
+        ? join(stateDir, "local-checkout.git")
+        : project
+      : undefined;
+  const replaceRevision: StewardHost["replaceRevision"] = async (input) => {
+    const root = repository(input.artifact.git.repo);
+    if (!agents || !root || input.signal?.aborted) return false;
+    const head = await resolveCommit(root, input.artifact.git.headSha);
+    if (!head.ok || head.value !== input.artifact.git.headSha) return false;
+    const changed = await replaceWorkspaceRevision(agents.engine, owner, input);
+    if (changed) await source.sync();
+    return changed;
+  };
+  return {
+    stateDir: join(
+      stateDir,
+      "workspace",
+      sha256Hex(JSON.stringify([realpathSync(project), slug, args.node, owner.id])),
+    ),
+    patch: { repository, replaceRevision },
+    steward: stewardHost(source, replaceRevision, rt.repairCandidate, warn),
+  };
 }

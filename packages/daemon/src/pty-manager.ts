@@ -22,6 +22,7 @@ import { ensurePrivateDir, readPrivateJson, writePrivateFile } from "./private-f
 import { type PtyProcess, type PtySpawner, spawnSubprocessBackend } from "./pty-backend.ts";
 import { createRingBuffer, DEFAULT_MAX_BYTES, type RingBuffer } from "./ring-buffer.ts";
 import { detectPrompt } from "./text.ts";
+import { stallWatchdog } from "./watchdog.ts";
 
 /** Output kept by sequence number, so a client that reconnects soon gets only what it missed. */
 const RECENT_CHARS = 256 * 1024;
@@ -60,6 +61,8 @@ export type PtyManagerOptions = {
   maxBytes?: number;
   /** Silence before a session counts as idle. Default 5 s. */
   idleAfterMs?: number;
+  /** Inactivity before reporting a stall. Default five minutes. */
+  stallAfterMs?: number;
   /** Silence before the last line is read as a possible prompt. Default 250 ms. */
   settleMs?: number;
   /** Time a closed session gets to exit before it's killed. Default 2 s. */
@@ -110,6 +113,7 @@ export interface PtyManager {
 
 type Session = {
   view: DaemonPtySessionView;
+  watchdog?: ReturnType<typeof stallWatchdog>;
   seq: number;
   /** Absent for an ended session whose scrollback is on disk. */
   ring?: RingBuffer;
@@ -197,6 +201,9 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
   }
   let activeSubscriptions = 0;
   const idleAfterMs = options.idleAfterMs ?? 5_000;
+  const stallAfterMs = options.stallAfterMs ?? 5 * 60_000;
+  if (!Number.isSafeInteger(stallAfterMs) || stallAfterMs < 1 || stallAfterMs > 2_147_483_647)
+    throw new Error("invalid stall timeout");
   const settleMs = options.settleMs ?? 250;
   const killGraceMs = options.killGraceMs ?? 2_000;
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -337,6 +344,7 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
   function touch(session: Session) {
     session.view.lastActivityAt = new Date(now()).toISOString();
     clearTimers(session);
+    session.watchdog?.touch();
     session.settleTimer = setTimeout(() => settle(session), settleMs);
     session.idleTimer = setTimeout(() => goIdle(session), idleAfterMs);
     session.question = false;
@@ -346,6 +354,7 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
   function settle(session: Session): boolean {
     const prompt = detectPrompt(session.ring?.tail(8) ?? "");
     if (!prompt) return false;
+    session.watchdog?.stop();
     session.question = prompt === "question";
     if (session.view.status !== "waiting_input") {
       setStatus(session, "waiting_input");
@@ -432,6 +441,8 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
 
   function onExit(session: Session, exitCode: number) {
     if (!session.process) return;
+    session.watchdog?.stop();
+    delete session.watchdog;
     clearTimeout(session.deadline);
     if (session.view.trustTier === "local_isolated_subscription") activeSubscriptions--;
     clearTimers(session);
@@ -556,6 +567,7 @@ export function createPtyManager(options: PtyManagerOptions): PtyManager {
       }
       const session = newSession(view);
       session.ring = newRing();
+      session.watchdog = stallWatchdog(view, () => session.ring?.tail(8) ?? "", stallAfterMs);
       session.process = proc;
       if (subscription) {
         activeSubscriptions++;

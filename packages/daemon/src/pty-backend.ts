@@ -8,6 +8,7 @@
 import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { constants } from "node:os";
+import { basename } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import type { DaemonTrustTier } from "@agentrail/contracts";
@@ -81,21 +82,34 @@ export function scriptCommand(
 /** A process's terminal as `ps` names it: "pts/3" on Linux, "ttys003" on macOS, "?" for none. */
 const TERMINAL = /^(?:pts\/|tty)\w+$/;
 
-type Row = { pid: number; ppid: number; tty: string };
+type Row = { pid: number; ppid: number; tty: string; pgid: number; foreground: number };
 
 /** `root` and every process below it, root first. */
 function processTree(root: number, done: (rows: Row[]) => void): void {
-  execFile("ps", ["-axo", "pid=,ppid=,tty="], { timeout: 5_000 }, (_error, stdout) => {
+  execFile("ps", ["-axo", "pid=,ppid=,tty=,pgid=,tpgid="], { timeout: 5_000 }, (_error, stdout) => {
     const rows = String(stdout ?? "")
       .split("\n")
       .map((line) => line.trim().split(/\s+/))
       .filter((cells) => cells.length >= 3)
       .map(
-        (cells): Row => ({ pid: Number(cells[0]), ppid: Number(cells[1]), tty: cells[2] ?? "" }),
+        (cells): Row => ({
+          pid: Number(cells[0]),
+          ppid: Number(cells[1]),
+          tty: cells[2] ?? "",
+          pgid: Number(cells[3]),
+          foreground: Number(cells[4]),
+        }),
       );
     const tree = rows.filter((row) => row.pid === root);
+    const children = new Map<number, Row[]>();
+    for (const row of rows) {
+      const siblings = children.get(row.ppid);
+      if (siblings) siblings.push(row);
+      else children.set(row.ppid, [row]);
+    }
     for (let i = 0; i < tree.length; i++) {
-      tree.push(...rows.filter((row) => row.ppid === tree[i]?.pid));
+      const row = tree[i];
+      if (row) tree.push(...(children.get(row.pid) ?? []));
     }
     done(tree);
   });
@@ -113,6 +127,8 @@ function signalAll(pids: readonly number[], signal: NodeJS.Signals): void {
 
 export function spawnSubprocessBackend(
   settings: {
+    /** The session command before any sandbox wrapper was added. */
+    sessionCommand?: readonly string[];
     /** Kill the wrapper group as well as the PTY process tree on forced shutdown. */
     isolated?: boolean;
     /** Hold exit notification until the isolation backend has reaped detached children. */
@@ -194,12 +210,16 @@ export function spawnSubprocessBackend(
         });
       };
 
+      // Preserve write order while we identify the foreground process for an interrupt.
+      let pendingInterrupt: string[] | undefined;
       return {
         pid,
         write(data) {
           if (exited || !child.stdin.writable) return;
           // A terminal turns Enter's carriage return into a newline; a pipe doesn't.
-          child.stdin.write(wrapped ? data : data.replaceAll("\r", "\n"));
+          const input = wrapped ? data : data.replaceAll("\r", "\n");
+          if (pendingInterrupt) pendingInterrupt.push(input);
+          else child.stdin.write(input);
         },
         resize(cols, rows) {
           if (!wrapped) return;
@@ -228,13 +248,49 @@ export function spawnSubprocessBackend(
         onExit(listener) {
           exitListeners.push(listener);
         },
-        ...(wrapped || process.platform === "win32" || !pid
-          ? {}
-          : {
-              interrupt() {
-                if (!exited) signalAll([-pid], "SIGINT");
-              },
-            }),
+        interrupt() {
+          if (exited || !pid) return;
+          if (process.platform === "win32") return void child.stdin.write("\x03");
+          // Snapshot the foreground job before Ctrl-C. Never escalate against a new job,
+          // a background job, or the interactive shell that got its terminal back.
+          const command = settings.sessionCommand ?? options.command;
+          const shell =
+            /^(?:sh|bash|zsh|dash|ksh|fish|csh|tcsh)$/.test(basename(command[0] ?? "")) &&
+            !command.includes("-c");
+          const foreground = (tree: Row[]) => {
+            if (!wrapped)
+              return tree.filter((row) => row.pgid === pid && (!shell || row.pid !== pid));
+            const leader = tree.find((row) => TERMINAL.test(row.tty));
+            return tree.filter(
+              (row) =>
+                row.tty === leader?.tty &&
+                row.pgid === row.foreground &&
+                (!shell || row.pid !== leader.pid),
+            );
+          };
+          if (pendingInterrupt) return;
+          pendingInterrupt = [];
+          processTree(pid, (tree) => {
+            if (exited) return;
+            const targets = new Map(foreground(tree).map((row) => [row.pid, row]));
+            if (wrapped) child.stdin.write("\x03");
+            else signalAll([-pid], "SIGINT");
+            for (const input of pendingInterrupt ?? []) child.stdin.write(input);
+            pendingInterrupt = undefined;
+            if (!targets.size) return;
+            setTimeout(() => {
+              if (exited) return;
+              processTree(pid, (current) => {
+                if (exited) return;
+                const remaining = foreground(current).filter((row) => {
+                  const target = targets.get(row.pid);
+                  return target?.pgid === row.pgid && target.tty === row.tty;
+                });
+                signalAll(remaining.map((row) => row.pid).reverse(), "SIGTERM");
+              });
+            }, 750).unref();
+          });
+        },
       };
     },
   };

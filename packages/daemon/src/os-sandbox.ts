@@ -216,6 +216,7 @@ function parseGitmodulesPaths(gitmodulesPath: string): string[] {
         "^submodule\\..*\\.path$",
       ],
       {
+        stdio: ["ignore", "pipe", "ignore"],
         encoding: "utf8",
         env: {
           PATH: BIN.join(":"),
@@ -427,6 +428,7 @@ export function spawnOsSandboxBackend(): PtySpawner {
         const tag = `org.agentrail.pty.${randomUUID()}`;
         const command = mac ? seatbelt(policy, tag) : bubblewrap(policy);
         const backend = spawnSubprocessBackend({
+          sessionCommand: options.command,
           isolated: true,
           ...(mac ? { beforeExit: macCleanup(tag) } : {}),
         });
