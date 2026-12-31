@@ -51,6 +51,7 @@ import {
   Icon,
   isLocked,
   type KeyPress,
+  keyOf,
   LoadError,
   liveAttempts,
   OutcomeNote,
@@ -760,16 +761,34 @@ export function streamItems(
 export const mentionAt = (text: string, caret: number): string | undefined =>
   text.slice(0, caret).match(/(?:^|\s)@([^\s@]*)$/)?.[1];
 
-const canReach = (l: ActorLane): boolean => l.targetable && l.leaseId !== null;
+/** What may stand right after a name: the end, a space, or punctuation that ends there. */
+const ENDS = /^[.,;:!?)\]}"'’”]*(?:\s|$)/u;
+const IN_A_WORD = /[\p{L}\p{N}_`./:-]$/u;
 
-const NOT_IN_A_WORD = "(?<![\\w`./:-])";
-const ANY_MENTION = new RegExp(`${NOT_IN_A_WORD}@[\\p{L}\\p{N}_-]`, "u");
-/** Exactly this name after an @: not the start of a longer one. */
-const mentionOf = (label: string): RegExp =>
-  new RegExp(
-    `${NOT_IN_A_WORD}@${label.replace(/[.*+?^${}()|[\]\\/-]/g, "\\$&")}(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])`,
-    "gu",
-  );
+/**
+ * Every @ in a text that addresses somebody, with the longest known name that stands there in full,
+ * or null. An @ inside a word, an address or backticks, or followed by a space, addresses nobody.
+ */
+export function mentionsIn(text: string, names: readonly string[]): (string | null)[] {
+  const found: (string | null)[] = [];
+  for (let at = text.indexOf("@"); at >= 0; at = text.indexOf("@", at + 1)) {
+    const rest = text.slice(at + 1);
+    if (IN_A_WORD.test(text.slice(0, at)) || rest === "" || /^\s/.test(rest)) continue;
+    let name: string | null = null;
+    for (const n of names)
+      if (n.length > (name?.length ?? 0) && rest.startsWith(n) && ENDS.test(rest.slice(n.length)))
+        name = n;
+    found.push(name);
+  }
+  return found;
+}
+
+/** Whether a participant can be told something now. On this run, only while its lease is live. */
+const canReach = (l: ActorLane, live: readonly Started[], runId: RunId): boolean =>
+  l.targetable &&
+  l.leaseId !== null &&
+  (l.runId !== runId ||
+    live.some((a) => a.leaseId === l.leaseId && stageKey(a.stage) === stageKey(l.stage)));
 
 /**
  * Who a message goes to right now, or why it can't be sent. Any @ in the text has to be the one
@@ -780,35 +799,39 @@ export function addressee(
   text: string,
   picked: ActorLane | null,
   lanes: readonly ActorLane[],
-  running: number,
+  live: readonly Started[],
+  runId: RunId,
   canMention: boolean,
 ): { to: ActorLane | "current" } | { why: string } {
   const problem = guidanceProblem(text);
   if (problem) return { why: problem };
-  if (ANY_MENTION.test(text) && !canMention)
-    return {
-      why: "Messages can't be addressed to one agent here. Remove the @, or put the name in backticks.",
-    };
-  const rest = picked ? text.replace(mentionOf(picked.label), " ") : text;
-  if (ANY_MENTION.test(rest))
-    return {
-      why:
-        rest === text
-          ? "Choose who the @ stands for from the list, remove it, or put the name in backticks."
-          : "A message goes to one agent. Remove the other @, or put the name in backticks.",
-    };
-  if (picked && rest !== text) {
+  const names = lanes.map((l) => l.label);
+  const mentions = mentionsIn(text, picked ? [...names, picked.label] : names);
+  if (mentions.length > 0) {
+    if (!canMention)
+      return {
+        why: "Messages can't be addressed to one agent here. Remove the @, or put the name in backticks.",
+      };
+    if (!picked || !mentions.includes(picked.label))
+      return {
+        why: "Choose who the @ stands for from the list, remove it, or put the name in backticks.",
+      };
+    if (mentions.some((m) => m !== picked.label))
+      return {
+        why: "A message goes to one agent. Remove the other @, or put the name in backticks.",
+      };
     const now = lanes.find((l) => l.id === picked.id);
     return now &&
-      canReach(now) &&
+      now.label === picked.label &&
       now.leaseId === picked.leaseId &&
       now.runId === picked.runId &&
-      stageKey(now.stage) === stageKey(picked.stage)
+      stageKey(now.stage) === stageKey(picked.stage) &&
+      canReach(now, live, runId)
       ? { to: now }
       : { why: `${picked.label} has moved on since you chose it. Choose it again.` };
   }
-  if (running === 0) return { why: "No agent attempt is running, so there is nobody to tell." };
-  if (running > 1)
+  if (live.length === 0) return { why: "No agent attempt is running, so there is nobody to tell." };
+  if (live.length > 1)
     return {
       why: canMention
         ? "Several attempts are running. Address one with @."
@@ -844,31 +867,34 @@ function Messenger({
 }) {
   const id = useId();
   const field = useRef<HTMLTextAreaElement>(null);
-  const keep = `${detail.run.id}|say`;
+  const run = keyOf("canvas", detail.run.id);
+  const keep = keyOf("say", detail.run.id);
   const [text, setText] = useKept(keep, "");
   const [caret, setCaret] = useState(0);
-  const [picked, setPicked] = useKept<ActorLane | null>(`${keep}|picked`, null);
+  const [picked, setPicked] = useKept<ActorLane | null>(keyOf("picked", detail.run.id), null);
   const [at, setAt] = useState(0);
   const [closed, setClosed] = useState(false);
   const clear = (sent: string) => setText((now) => (now === sent ? "" : now));
-  const { busy, blocked, outcome, send, settle } = useSend(onAct, detail.run.id, keep);
-  const mention = useHandoff(state, keep, (sent) => {
+  const { busy, blocked, outcome, send, settle } = useSend(onAct, detail.run.id, run, keep);
+  const mention = useHandoff(state, run, "mention", (sent) => {
     clear(sent);
     setPicked(() => null);
   });
   const guard = useContext(ShellGuardContext);
 
+  const running = liveAttempts(detail);
   const query = mentionAt(text, caret)?.toLowerCase();
   const found =
     onMention && query !== undefined && !closed
-      ? lanes.filter((l) => canReach(l) && l.label.toLowerCase().includes(query))
+      ? lanes.filter(
+          (l) => canReach(l, running, detail.run.id) && l.label.toLowerCase().includes(query),
+        )
       : [];
   const marked = Math.min(at, found.length - 1);
-  const running = liveAttempts(detail);
-  const to = addressee(text, picked, lanes, running.length, onMention !== undefined);
+  const to = addressee(text, picked, lanes, running, detail.run.id, onMention !== undefined);
   const address = useAddressed(keep, targetKey(running), text);
   const held =
-    holdReason(guard, state, mention.phase === "refused") ??
+    holdReason(guard, state, mention.refused) ??
     hold ??
     (state.pending && !mention.waiting ? "Waiting for the last request to finish." : null);
   const changed = "to" in to && to.to === "current" && address.changed;
@@ -894,12 +920,10 @@ function Messenger({
     });
   };
   const submit = async () => {
-    if (why !== null || waiting || blocked || !("to" in to)) return;
+    if (why !== null || waiting || blocked || mention.blocked || !("to" in to)) return;
     const request = { kind: "guide", message: text, live: "next_turn" } as const;
     if (to.to !== "current") {
-      if (!onMention) return;
-      mention.start(text);
-      onMention(to.to, request);
+      if (onMention && mention.start(text)) onMention(to.to, request);
       return;
     }
     if (await send(request, "Accepted. The agent gets it when its turn ends.")) clear(text);
@@ -996,21 +1020,26 @@ function Messenger({
           </Button>
         )}
         {mention.phase === "sent" && (
-          <Button size="sm" variant="ghost" onClick={mention.release}>
+          <Button size="sm" variant="ghost" onClick={mention.stopWaiting}>
             Don't wait
           </Button>
         )}
         <Button
           size="sm"
           loading={waiting}
-          disabled={why !== null || blocked}
+          disabled={why !== null || blocked || mention.blocked}
           aria-keyshortcuts="Enter"
           onClick={() => void submit()}
         >
           Send
         </Button>
       </div>
-      <OutcomeNote outcome={outcome} state={state} onReload={onReload} onSettle={settle} />
+      <OutcomeNote
+        outcome={mention.unsure ?? outcome}
+        state={state}
+        onReload={onReload}
+        onSettle={mention.unsure ? mention.settle : settle}
+      />
     </div>
   );
 }

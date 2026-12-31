@@ -18,6 +18,7 @@ import {
   fitCamera,
   frames,
   mentionAt,
+  mentionsIn,
   moments,
   type Props,
   RunCanvas,
@@ -319,12 +320,22 @@ describe("handoffs and decisions", () => {
 });
 
 describe("messages", () => {
+  type Live = Parameters<typeof addressee>[3];
+  const RUN = "r_a02";
+  const holds = (...all: ActorLane[]) =>
+    all.map((l) => ({
+      runId: l.runId,
+      kind: "agent",
+      stage: l.stage,
+      leaseId: l.leaseId,
+    })) as unknown as Live;
+  const one = holds(lane("planner"));
   const say = (
     text: string,
     picked: ActorLane | null,
     over: Partial<ActorLane> = {},
-    running = 1,
-  ) => addressee(text, picked, [lane("planner", over), lane("reviewer")], running, true);
+    live: Live = one,
+  ) => addressee(text, picked, [lane("planner", over), lane("reviewer")], live, RUN, true);
 
   it("finds the mention at the caret, not an address or a package", () => {
     expect(mentionAt("ask @rev", 8)).toBe("rev");
@@ -338,33 +349,69 @@ describe("messages", () => {
     expect(say("@planner go", picked)).toEqual({ to: lane("planner") });
     expect(say("@planner go", picked, { leaseId: "lease-new" })).toHaveProperty("why");
     expect(say("@planner go", picked, { targetable: false })).toHaveProperty("why");
-    expect(addressee("@planner go", picked, [], 1, true)).toHaveProperty("why");
+    expect(addressee("@planner go", picked, [], one, RUN, true)).toHaveProperty("why");
+    // The list still offers it, but the run has recorded that the lease is gone
+    expect(say("@planner go", picked, {}, [])).toHaveProperty("why");
+    expect(say("@planner go", picked, {}, holds(lane("reviewer")))).toHaveProperty("why");
+    // A participant of another run is the owner's to vouch for
+    const child = lane("child", { runId: "r_child" });
+    expect(addressee("@child go", child, [child], [], RUN, true)).toEqual({ to: child });
   });
 
   it("never sends an unresolved mention to everyone", () => {
     expect(say("@planner go", null)).toHaveProperty("why");
     expect(say("@nobody go", null)).toHaveProperty("why");
-    expect(addressee("@planner go", null, lanes, 1, false)).toHaveProperty("why");
+    expect(addressee("@planner go", null, lanes, one, RUN, false)).toHaveProperty("why");
   });
 
   it("takes no longer name for the chosen one, and no @ anywhere for nothing", () => {
     const ann = lane("Ann");
     const send = (text: string, picked: ActorLane | null = ann) =>
-      addressee(text, picked, [ann, lane("Anna")], 1, true);
+      addressee(text, picked, [ann, lane("Anna"), lane("Ann Marie")], holds(ann), RUN, true);
     expect(send("wait @Ann, please")).toEqual({ to: ann });
     expect(send("@Ann.")).toEqual({ to: ann });
     for (const text of [
       "@Anna wait",
       "@Ann-Marie wait",
       "@Ann.smith wait",
+      "@Ann Marie wait",
+      "@👩‍💻 wait",
+      "@@Ann wait",
       "@Ann and @Anna wait",
       "please @Unknown help",
       "(@Unknown) help",
     ])
       expect(send(text)).toHaveProperty("why");
     expect(send("please @Unknown help", null)).toHaveProperty("why");
+    expect(send("@👩‍💻 check", null)).toHaveProperty("why");
+    expect(send("wait @ noon", null)).toEqual({ to: "current" });
     // An address and a package in backticks are not mentions
     expect(send("mail me@example.com about `@types/node`", null)).toEqual({ to: "current" });
+  });
+
+  it("takes any label as it is written, whatever characters it has", () => {
+    for (const label of [
+      "qa-bot",
+      "a.b",
+      "C++ (fast)",
+      "50%",
+      "ünï",
+      "👩‍💻",
+      "Ann Marie",
+      "x[1]\\d",
+    ]) {
+      const who = lane("who", { label });
+      expect(addressee(`@${label} check`, who, [who], holds(who), RUN, true)).toEqual({ to: who });
+      expect(addressee(`@${label}x check`, who, [who], holds(who), RUN, true)).toHaveProperty(
+        "why",
+      );
+    }
+    expect(mentionsIn("@qa-bot, ask @qa", ["qa", "qa-bot"])).toEqual(["qa-bot", "qa"]);
+    fc.assert(
+      fc.property(fc.string(), fc.string({ minLength: 1 }), (text, label) => {
+        expect(() => mentionsIn(`${text}@${label}`, [label])).not.toThrow();
+      }),
+    );
   });
 
   it("checks run, attempt and routing again, not only the lease", () => {
@@ -373,7 +420,7 @@ describe("messages", () => {
     expect(say("@planner go", picked, { stage: { id: "planner", attempt: 2 } })).toHaveProperty(
       "why",
     );
-    expect(addressee("@planner go", picked, [picked], 1, false)).toHaveProperty("why");
+    expect(addressee("@planner go", picked, [picked], one, RUN, false)).toHaveProperty("why");
   });
 
   it("counts news after the last line read, also once old lines roll off", () => {
@@ -387,8 +434,8 @@ describe("messages", () => {
 
   it("guides the current attempt only when there is exactly one", () => {
     expect(say("go", null)).toEqual({ to: "current" });
-    expect(say("go", null, {}, 0)).toHaveProperty("why");
-    expect(say("go", null, {}, 2)).toHaveProperty("why");
+    expect(say("go", null, {}, [])).toHaveProperty("why");
+    expect(say("go", null, {}, [...one, ...one])).toHaveProperty("why");
     expect(say(" ", null)).toHaveProperty("why");
     expect(say("x".repeat(4001), null)).toHaveProperty("why");
   });

@@ -17,6 +17,8 @@ import {
   FactoryShell,
   launchOf,
   matching,
+  type Owner,
+  ownerFor,
   type Props,
   repoOfRun,
   type Scope,
@@ -28,7 +30,7 @@ import {
   withRepo,
   withText,
 } from "../src/components/factory/FactoryShell.tsx";
-import { ThreadWorkspace } from "../src/components/factory/ThreadWorkspace.tsx";
+import { createKeep, ThreadWorkspace } from "../src/components/factory/ThreadWorkspace.tsx";
 import { createDemoBackend } from "../src/data/demo/backend.ts";
 import { OWNER } from "../src/data/demo/scenarios.ts";
 import { NOW } from "./helpers.ts";
@@ -316,10 +318,40 @@ describe("a new task", () => {
   });
 });
 
+describe("whose drafts they are", () => {
+  const first: Owner = {
+    id: undefined,
+    turn: 0,
+    away: false,
+    keep: createKeep(),
+    lobby: createKeep(),
+  };
+  const ann = ownerFor(first, "ann");
+
+  it("keeps them through sign-in and while nobody is known, but out of sight", () => {
+    expect(ann).toMatchObject({ id: "ann", turn: 0, away: false });
+    expect(ann.keep).toBe(first.keep);
+    const away = ownerFor(ann, undefined);
+    expect(away.away).toBe(true);
+    expect(away.lobby).not.toBe(ann.lobby);
+    expect(ownerFor(away, undefined)).toBe(away);
+    const back = ownerFor(away, "ann");
+    expect([back.away, back.turn, back.keep === ann.keep]).toEqual([false, 0, true]);
+  });
+
+  it("gives another viewer a clean start, also after a sign-out", () => {
+    for (const from of [ann, ownerFor(ann, undefined)]) {
+      const bob = ownerFor(from, "bob");
+      expect([bob.id, bob.turn, bob.away]).toEqual(["bob", 1, false]);
+      expect(bob.keep).not.toBe(ann.keep);
+    }
+  });
+});
+
 describe("what the shell knows and its views don't", () => {
   const thread = createElement(ThreadWorkspace, {
     state: props().state,
-    scope,
+    scope: { ...scope, runId: "r_a03" },
     detail: backend.detail("r_a03", OWNER),
     messages: [],
     choices: [],
@@ -345,6 +377,7 @@ describe("what the shell knows and its views don't", () => {
     expect(under({ viewer: null })).toContain("Sign in to act on this");
     const state = { loading: false, pending: false, error: "offline", stale: false };
     expect(under({ state })).toContain("can&#x27;t be reached");
+    expect(createBlock(props({ state }))).toContain("can't be reached");
     expect(under({ state: { ...state, error: null, stale: true } })).not.toContain("Goes to");
   });
 });

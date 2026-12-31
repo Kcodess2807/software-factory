@@ -51,13 +51,16 @@ import { TextField } from "../ui/text-field.tsx";
 import { Tooltip } from "../ui/tooltip.tsx";
 import {
   choicesFor,
+  createKeep,
   ExecutionPicker,
   hasMod,
   Icon,
   type IconName,
   isMac,
+  type Keep,
   KeepDrafts,
   type KeyPress,
+  keyOf,
   LoadError,
   modeLabel,
   pressOf,
@@ -68,6 +71,7 @@ import {
   Status,
   sourceRef,
   sourcesIn,
+  useKept,
 } from "./ThreadWorkspace.tsx";
 
 export type Surface = "threads" | "needs" | "pulls" | "fleet" | "guardrails" | "setup";
@@ -196,9 +200,12 @@ export function readOnlyReason(health: HealthResponse | null): string | undefine
   return undefined;
 }
 
+const UNREACHABLE = "The factory can't be reached, so nothing can be sent.";
+
 /** Why no task can be created here at all, whatever the form says. */
 export function createBlock(p: Pick<Props, "state" | "health" | "viewer" | "scopes" | "onCreate">) {
   if (p.state.loading) return "Still loading what you can do here.";
+  if (p.state.error !== null) return UNREACHABLE;
   const closed = readOnlyReason(p.health);
   if (closed) return closed;
   if (!p.onCreate) return "This factory can't start tasks from here yet.";
@@ -395,11 +402,12 @@ function Picker({
   const marked = Math.min(at, found.length - 1);
   const row = found[marked];
   const groups = [...new Set(found.map((r) => r.group))];
-  const optionId = (r: Row) => `${id}-${rows.indexOf(r)}`;
+  const places = new Map(found.map((r, i) => [r.id, i]));
+  const optionId = (r: Row) => `${id}-${places.get(r.id)}`;
+  const active = row ? optionId(row) : undefined;
   useEffect(() => {
-    if (row)
-      document.getElementById(`${id}-${rows.indexOf(row)}`)?.scrollIntoView({ block: "nearest" });
-  }, [id, row, rows]);
+    if (active) document.getElementById(active)?.scrollIntoView({ block: "nearest" });
+  }, [active]);
   return (
     <div className="sf-fsh__picker">
       <TextField
@@ -409,7 +417,7 @@ function Picker({
         aria-expanded={found.length > 0}
         aria-controls={`${id}-list`}
         aria-autocomplete="list"
-        aria-activedescendant={row ? optionId(row) : undefined}
+        aria-activedescendant={active}
         autoComplete="off"
         placeholder={placeholder}
         prefix={<Icon name="search" />}
@@ -448,7 +456,7 @@ function Picker({
                   role="option"
                   aria-selected={r === row}
                   className="sf-fsh__row"
-                  onPointerMove={() => r !== row && setAt(found.indexOf(r))}
+                  onPointerMove={() => r !== row && setAt(places.get(r.id) ?? 0)}
                   onClick={() => onPick(r.id)}
                 >
                   <span>
@@ -477,7 +485,8 @@ type Creating =
   | { at: "sending" }
   | { at: "refused"; text: string }
   /** Nobody knows whether the task exists. `checked`: the person has reloaded since. */
-  | { at: "unknown"; checked: boolean };
+  | { at: "unknown"; text: string; checked: boolean };
+const NOT_CREATING: Creating = { at: "idle" };
 
 function NewTask({
   shell,
@@ -689,7 +698,7 @@ function NewTask({
           <div className="sf-fx-note sf-s" data-s="fail" role="alert">
             <Icon name="warn" />
             <span>
-              The connection dropped before the factory answered, so the task may already exist.{" "}
+              {creating.text} The task may already exist.{" "}
               {creating.checked
                 ? "Look under recent threads before you create it again."
                 : "Reload to see whether it does."}
@@ -712,14 +721,39 @@ type Notice = { text: string; open?: Scope };
 const FOCUSABLE =
   'a[href], button:not(:disabled), input:not(:disabled), select, textarea, [tabindex]:not([tabindex="-1"])';
 
+/** Whose drafts are kept. While nobody is known, they are out of sight, not gone. */
+export type Owner = {
+  id: string | undefined;
+  turn: number;
+  away: boolean;
+  keep: Keep;
+  lobby: Keep;
+};
+export function ownerFor(now: Owner, viewer: string | undefined): Owner {
+  if (viewer === undefined)
+    return now.id === undefined || now.away ? now : { ...now, away: true, lobby: createKeep() };
+  if (now.id === undefined) return { ...now, id: viewer };
+  if (now.id === viewer) return now.away ? { ...now, away: false } : now;
+  return { ...now, id: viewer, turn: now.turn + 1, away: false, keep: createKeep() };
+}
+
 /** Another viewer starts clean: nobody finds, or sends, what the last one left unsent. */
 export function FactoryShell(props: Props) {
   const viewer = props.viewer?.id;
-  const [last, setLast] = useState({ viewer, turn: 0 });
-  if (viewer !== undefined && viewer !== last.viewer)
-    setLast({ viewer, turn: last.viewer === undefined ? last.turn : last.turn + 1 });
+  const [last, setLast] = useState<Owner>(() => ({
+    id: viewer,
+    turn: 0,
+    away: false,
+    keep: createKeep(),
+    lobby: createKeep(),
+  }));
+  const owner = ownerFor(last, viewer);
+  if (owner !== last) setLast(owner);
   return (
-    <KeepDrafts key={last.turn}>
+    <KeepDrafts
+      key={owner.away ? "away" : `viewer ${owner.turn}`}
+      keep={owner.away ? owner.lobby : owner.keep}
+    >
       <Frame {...props} />
     </KeepDrafts>
   );
@@ -730,33 +764,31 @@ function Frame(props: Props) {
   const id = useId();
   const [open, setOpen] = useState<Open>(null);
   const [drawer, setDrawer] = useState(false);
-  const [draft, setDraft] = useState(() => emptyDraft(scope));
-  const [creating, setCreating] = useState<Creating>({ at: "idle" });
+  // Kept with the viewer's other drafts, so an answer finds them even if this frame is gone by then
+  const [written, write] = useKept<Draft | null>(keyOf("task"), null);
+  const [creating, setCreating] = useKept<Creating>(keyOf("creating"), NOT_CREATING);
+  const [notice, setNotice] = useKept<Notice | null>(keyOf("notice"), null);
+  const untouched = useMemo(() => emptyDraft(scope), [scope]);
+  const draft = written ?? untouched;
   const [leaving, setLeaving] = useState<Scope | null>(null);
-  const [notice, setNotice] = useState<Notice | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const menu = useRef<HTMLButtonElement>(null);
   const rail = useRef<HTMLElement>(null);
   const switched = useRef(false);
-  const sending = useRef(false);
   const key = scopeKey(scope);
   useEffect(() => {
     if (switched.current && key) heading.current?.focus();
     switched.current = false;
   }, [key]);
-  // Moves on whenever the form is closed or opened, the scope changes or the shell goes away
+  // Moves on whenever the form closes or opens, the person goes anywhere, or this frame goes away
   const visit = useRef(0);
   // biome-ignore lint/correctness/useExhaustiveDependencies: each of these ends a visit
-  useEffect(
+  useLayoutEffect(
     () => () => {
       visit.current += 1;
     },
-    [key, open],
+    [key, scope.runId, current, open],
   );
-  const latest = useRef(draft);
-  useLayoutEffect(() => {
-    latest.current = draft;
-  }, [draft]);
 
   const { runs, live, unplaced } = useMemo(
     () => scopedRuns(props.runs, scope.repo, scopes),
@@ -769,7 +801,7 @@ function Frame(props: Props) {
   const reason =
     readOnlyReason(health) ??
     (viewer ? null : "Sign in to act on this.") ??
-    (state.error !== null ? "The factory can't be reached, so nothing can be sent." : null);
+    (state.error !== null ? UNREACHABLE : null);
   const guard = useMemo(() => ({ stale: state.stale, reason }), [state.stale, reason]);
   const dirty = draft.text.trim() !== "";
   const place = DESTINATIONS.find((d) => d.id === current);
@@ -788,7 +820,7 @@ function Frame(props: Props) {
   };
   const newTask = () => {
     // An untouched form follows the scope; one with text in it keeps what it was written for
-    if (!dirty) setDraft(emptyDraft(scope));
+    if (!dirty) write(() => null);
     setOpen("task");
   };
   const enter = (to: Scope) => {
@@ -797,41 +829,50 @@ function Frame(props: Props) {
     go(current, { ...to, runId: null });
   };
   const create = async (launch: Launch, submitted: Draft) => {
-    if (!props.onCreate || sending.current) return;
-    sending.current = true;
+    if (!props.onCreate) return;
+    let free = false;
+    setCreating((now) => {
+      free = now.at !== "sending";
+      return free ? { at: "sending" } : now;
+    });
+    if (!free) return;
     const from = visit.current;
-    setCreating({ at: "sending" });
-    setNotice(null);
+    setNotice(() => null);
+    const unsure = (text: string) => setCreating(() => ({ at: "unknown", text, checked: false }));
     let made: WorkItemCreated | ApiError;
     try {
       made = await props.onCreate(launch);
     } catch {
-      sending.current = false;
-      setCreating({ at: "unknown", checked: false });
-      return;
+      return unsure("The connection dropped before the factory answered.");
     }
-    sending.current = false;
-    setCreating({ at: "idle" });
-    /** The form that sent it is still open, on the same scope, for the same viewer */
+    // Only a refusal with a code is known to have created nothing
+    if (!made.ok && !made.code) return unsure(`${made.error}.`);
+    setCreating(() => NOT_CREATING);
+    /** The form that sent it is still open, in the same place, for the same viewer */
     const here = visit.current === from;
+    // Only the draft that was sent goes. One that changed since is the next task.
+    let unchanged = false;
+    const sent = made.ok;
+    write((d) => {
+      unchanged = d === submitted;
+      return unchanged && sent ? null : d;
+    });
     if (!made.ok) {
-      if (here && latest.current === submitted) setCreating({ at: "refused", text: made.error });
-      else setNotice({ text: `“${launch.item.title}” wasn't created: ${made.error}` });
+      const { error } = made;
+      if (here && unchanged) setCreating(() => ({ at: "refused", text: error }));
+      else setNotice(() => ({ text: `“${launch.item.title}” wasn't created: ${error}` }));
       return;
     }
-    // Only the draft that was sent goes. One that changed since is the next task.
-    const unchanged = latest.current === submitted;
-    setDraft((d) => (d === submitted ? emptyDraft(scope) : d));
     const to = { ...launch.scope, runId: made.runId };
     const text = made.duplicate
       ? "An open task with this title already has a run, so no second one was started."
       : `“${launch.item.title}” was created.`;
     if (here && unchanged) {
-      setNotice(made.duplicate ? { text } : null);
+      setNotice(() => (made.duplicate ? { text } : null));
       setOpen(null);
       setDrawer(false);
       onNavigate("threads", to);
-    } else setNotice({ text: `${text} It is in ${to.repo}.`, open: to });
+    } else setNotice(() => ({ text: `${text} It is in ${to.repo}.`, open: to }));
   };
 
   const onShellKey = (e: KeyboardEvent) => {
@@ -1142,7 +1183,7 @@ function Frame(props: Props) {
                   variant="secondary"
                   onClick={() => {
                     const to = notice.open;
-                    setNotice(null);
+                    setNotice(() => null);
                     if (to) go("threads", to);
                   }}
                 >
@@ -1153,7 +1194,7 @@ function Frame(props: Props) {
                 size="sm"
                 label="Dismiss"
                 icon={<Icon name="close" size={12} />}
-                onClick={() => setNotice(null)}
+                onClick={() => setNotice(() => null)}
               />
             </div>
           )}
@@ -1275,12 +1316,12 @@ function Frame(props: Props) {
           blocked={blocked}
           creating={creating}
           onDraft={(change) => {
-            setDraft(change);
-            setCreating((c) => (c.at === "refused" ? { at: "idle" } : c));
+            write((d) => change(d ?? untouched));
+            setCreating((c) => (c.at === "refused" ? NOT_CREATING : c));
           }}
           onCreate={(launch) => void create(launch, draft)}
           onReload={() => {
-            setCreating((c) => (c.at === "unknown" ? { at: "unknown", checked: true } : c));
+            setCreating((c) => (c.at === "unknown" ? { ...c, checked: true } : c));
             onReload();
           }}
           onClose={() => setOpen(null)}

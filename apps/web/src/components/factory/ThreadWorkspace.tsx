@@ -130,11 +130,15 @@ export const holdReason = (
 
 /* Unsent work outlives the view it was typed in: it is kept by key above the views, for as long as
    the shell stands. A request that is still on its way writes its answer to the same place. */
-type Keep = {
+export type Keep = {
   read: <T>(key: string, initial: T) => T;
   write: <T>(key: string, initial: T, change: (now: T) => T) => void;
+  forget: (key: string) => void;
   subscribe: (changed: () => void) => () => void;
 };
+/** A kept value's key. The kind comes first, so no id from outside can name another kind. */
+export const keyOf = (kind: string, ...parts: string[]): string => JSON.stringify([kind, ...parts]);
+
 export function createKeep(): Keep {
   const kept = new Map<string, unknown>();
   const listeners = new Set<() => void>();
@@ -149,6 +153,10 @@ export function createKeep(): Keep {
       else kept.set(key, next);
       for (const changed of listeners) changed();
     },
+    forget: (key) => {
+      if (!kept.delete(key)) return;
+      for (const changed of listeners) changed();
+    },
     subscribe: (changed) => {
       listeners.add(changed);
       return () => listeners.delete(changed);
@@ -158,10 +166,10 @@ export function createKeep(): Keep {
 const KeepContext = createContext<Keep | null>(null);
 
 /** Keeps drafts for everything under it, or passes on the shell's keep when there is one. */
-export function KeepDrafts({ children }: { children: ReactNode }) {
+export function KeepDrafts({ keep, children }: { keep?: Keep; children: ReactNode }) {
   const shared = useContext(KeepContext);
   const [own] = useState(createKeep);
-  return <KeepContext.Provider value={shared ?? own}>{children}</KeepContext.Provider>;
+  return <KeepContext.Provider value={keep ?? shared ?? own}>{children}</KeepContext.Provider>;
 }
 
 /** State that is kept by key. `initial` has to be the same value every time. */
@@ -176,6 +184,11 @@ export function useKept<T>(key: string, initial: T): [T, (change: (now: T) => T)
     [keep, key, initial],
   );
   return [value, write];
+}
+
+export function useForget(): (key: string) => void {
+  const shared = useContext(KeepContext);
+  return useCallback((key: string) => shared?.forget(key), [shared]);
 }
 
 /** One stage attempt, everywhere: retries, loop iterations and branches never share a key. */
@@ -197,35 +210,44 @@ export const shortHash = (hash: string): string => hash.replace(/^sha256:/, "").
 type Started = Extract<RunDetailResponse["events"][number], { type: "stage.started" }>["payload"];
 
 /**
- * The agent attempts that hold a lease now. A finished attempt, or one whose lease expired, was
- * given back or is in dispute, can't be told anything until a new lease is granted for it.
+ * The agent attempts that can be told something now, as the coordinator counts them: started, not
+ * finished, and under a lease that was granted and not ended, disputed or taken over by a person.
  */
-export function liveAttempts(detail: Pick<RunDetailResponse, "run" | "events">): Started[] {
+export function liveAttempts(
+  detail: Pick<RunDetailResponse, "run" | "events" | "sandbox">,
+): Started[] {
   if (detail.run.status !== "running") return [];
-  const live = new Map<string, { attempt: Started; held: boolean }>();
-  const slot = (s: StageInstance) => `${s.id}|${s.branch ?? ""}`;
-  const drop = (leaseId: string) => {
-    for (const l of live.values()) if (l.attempt.leaseId === leaseId) l.held = false;
-  };
+  const newest = new Map<string, Started>();
+  const finished = new Set<string>();
+  const leases = new Map<string, string>();
+  const over = new Set<string>();
   for (const e of detail.events) {
     if (e.type === "stage.started") {
       if (e.payload.kind === "agent")
-        live.set(slot(e.payload.stage), { attempt: e.payload, held: true });
-    } else if (e.type === "stage.completed") {
-      const l = live.get(slot(e.payload.stage));
-      if (l && stageKey(l.attempt.stage) === stageKey(e.payload.stage))
-        live.delete(slot(e.payload.stage));
-    } else if (e.type === "lease.granted") {
-      const l = live.get(slot(e.payload.stage));
-      if (l && stageKey(l.attempt.stage) === stageKey(e.payload.stage))
-        live.set(slot(e.payload.stage), {
-          attempt: { ...l.attempt, leaseId: e.payload.leaseId },
-          held: true,
-        });
-    } else if (e.type === "lease.expired" || e.type === "lease.released") drop(e.payload.leaseId);
-    else if (e.type === "lease.conflict_detected") e.payload.leaseIds.forEach(drop);
+        newest.set(`${e.payload.stage.id}|${e.payload.stage.branch ?? ""}`, e.payload);
+    } else if (e.type === "stage.completed") finished.add(stageKey(e.payload.stage));
+    else if (e.type === "lease.granted") leases.set(stageKey(e.payload.stage), e.payload.leaseId);
+    else if (e.type === "lease.expired" || e.type === "lease.released") over.add(e.payload.leaseId);
+    else if (e.type === "lease.conflict_detected")
+      for (const id of e.payload.leaseIds) over.add(id);
   }
-  return [...live.values()].filter((l) => l.held).map((l) => l.attempt);
+  if (detail.sandbox?.control) over.add(detail.sandbox.control.leaseId);
+  return [...newest.values()].flatMap((p) => {
+    const leaseId = leases.get(stageKey(p.stage)) ?? p.leaseId;
+    return leaseId === undefined || over.has(leaseId) || finished.has(stageKey(p.stage))
+      ? []
+      : [{ ...p, leaseId }];
+  });
+}
+
+/** The stage a blocked run stands at, and its kind when the run says it. */
+export function blockedAt(
+  detail: Pick<RunDetailResponse, "run" | "events">,
+): { stage: StageInstance; kind: string | undefined } | undefined {
+  const last = detail.events.findLast((e) => e.type === "run.status_changed");
+  if (last?.type !== "run.status_changed" || last.payload.to !== "blocked") return undefined;
+  const { stage } = last.payload;
+  return stage && { stage, kind: detail.run.stages.find((s) => s.id === stage.id)?.kind };
 }
 
 /** What each recorded attempt came to. A retry never speaks for the attempt before it. */
@@ -1006,25 +1028,46 @@ type Sending = { busy: boolean; outcome: Outcome | null };
 const QUIET: Sending = { busy: false, outcome: null };
 
 /**
- * Sends one action at a time for the draft kept under `key`. The answer goes to that draft's own
- * run, whatever is on screen by then. A dropped connection is reported as unknown, and nothing
- * more is sent until the person has looked and says so.
+ * One request per run at a time. An owner's pending state says nothing about what is pending, so it
+ * can only be read as an answer while there is a single request it can be about.
  */
-export function useSend(onAct: Act, runId: RunId, key: string) {
-  const [{ busy, outcome }, set] = useKept<Sending>(`${key}|send`, QUIET);
+function useClaim(run: string, what: string) {
+  const [holder, set] = useKept(keyOf("flight", run), "");
+  const drop = useCallback(() => set((now) => (now === what ? "" : now)), [set, what]);
+  return {
+    elsewhere: holder !== "" && holder !== what,
+    take: (): boolean => {
+      let taken = false;
+      set((now) => {
+        taken = now === "";
+        return taken ? what : now;
+      });
+      return taken;
+    },
+    drop,
+  };
+}
+
+/**
+ * Sends one action at a time for the draft kept under `key`. The answer goes to that draft's own
+ * run, whatever is on screen by then. Only a refusal with a code is known to have changed nothing.
+ * Any other failure may hide a request that arrived, so nothing more is sent until the person has
+ * looked and says so.
+ */
+export function useSend(onAct: Act, runId: RunId, run: string, key: string) {
+  const [{ busy, outcome }, set] = useKept<Sending>(keyOf("send", key), QUIET);
+  const claim = useClaim(run, keyOf("send", key));
   const send = async (request: RunActionRequest, accepted: string): Promise<boolean> => {
-    let free = false;
-    set((now) => {
-      free = !now.busy && !now.outcome?.unknown;
-      return free ? { busy: true, outcome: null } : now;
-    });
-    if (!free) return false;
+    if (outcome?.unknown || !claim.take()) return false;
+    set(() => ({ busy: true, outcome: null }));
     let next: Outcome;
     try {
       const r = await onAct(runId, request);
       next = r.ok
         ? { ok: true, text: accepted }
-        : { ok: false, text: r.code ? refusalMessage(r.code, r.error) : r.error };
+        : r.code
+          ? { ok: false, text: refusalMessage(r.code, r.error) }
+          : { ok: false, unknown: true, text: `${r.error}. This may have arrived all the same.` };
     } catch {
       next = {
         ok: false,
@@ -1033,13 +1076,14 @@ export function useSend(onAct: Act, runId: RunId, key: string) {
       };
     }
     set(() => ({ busy: false, outcome: next }));
+    claim.drop();
     return next.ok;
   };
   return {
     busy,
     outcome,
     /** Something is on its way, or nobody knows whether it arrived */
-    blocked: busy || outcome?.unknown === true,
+    blocked: busy || claim.elsewhere || outcome?.unknown === true,
     send,
     settle: () => set(() => QUIET),
   };
@@ -1102,37 +1146,77 @@ export function OutcomeNote({
  * A request handed over through a callback that returns nothing. The owner answers through its
  * view state: it goes pending, then ends with an error or without one.
  */
-export type Handoff = "idle" | "sent" | "pending" | "accepted" | "refused";
-export const nextHandoff = (now: Handoff, state: Pick<ViewState, "pending" | "error">): Handoff => {
-  if (now === "refused" && state.error === null) return "idle";
-  if (now !== "sent" && now !== "pending") return now;
-  if (state.pending) return "pending";
-  if (state.error !== null) return "refused";
-  return now === "pending" ? "accepted" : now;
+export type Handoff = {
+  phase: "idle" | "sent" | "pending" | "accepted" | "refused" | "unsure";
+  text: string;
+  /** What it was refused with */
+  error: string | null;
 };
-type Handed = { phase: Handoff; text: string };
-const NOTHING: Handed = { phase: "idle", text: "" };
+const NOTHING: Handoff = { phase: "idle", text: "", error: null };
+const isWaiting = (h: Handoff): boolean => h.phase === "sent" || h.phase === "pending";
 
-export function useHandoff(state: ViewState, key: string, onAccepted: (text: string) => void) {
-  const [{ phase, text }, set] = useKept<Handed>(`${key}|handoff`, NOTHING);
-  const { pending, error } = state;
+export const nextHandoff = (
+  now: Handoff,
+  { loading, pending, error }: Pick<ViewState, "loading" | "pending" | "error">,
+): Handoff => {
+  // A refusal is over once the owner says something else, a failed refresh included
+  if (now.phase === "refused") return loading || error !== now.error ? NOTHING : now;
+  if (!isWaiting(now)) return now;
+  if (pending) return now.phase === "pending" ? now : { ...now, phase: "pending" };
+  if (error !== null) return { ...now, phase: "refused", error };
+  return now.phase === "pending" ? { ...now, phase: "accepted" } : now;
+};
+
+/**
+ * Follows one such request from start to end. An answer counts only if this view watched for it
+ * all along: a request that was still open when the view closed is unsure from then on, whatever
+ * the owner's state says when the view is back.
+ */
+export function useHandoff(
+  state: ViewState,
+  run: string,
+  what: string,
+  onAccepted: (text: string) => void,
+) {
+  const [now, set] = useKept<Handoff>(keyOf("handoff", run, what), NOTHING);
+  const { elsewhere, take, drop } = useClaim(run, keyOf("handoff", what));
+  const { loading, pending, error } = state;
   useEffect(() => {
-    set((now) => {
-      const next = nextHandoff(now.phase, { pending, error });
-      return next === now.phase ? now : { ...now, phase: next };
-    });
-  }, [set, pending, error]);
+    set((h) => nextHandoff(h, { loading, pending, error }));
+  }, [set, loading, pending, error]);
   useEffect(() => {
-    if (phase !== "accepted") return;
+    if (!isWaiting(now)) drop();
+    if (now.phase !== "accepted") return;
     set(() => NOTHING);
-    onAccepted(text);
+    onAccepted(now.text);
   });
+  useEffect(
+    () => () => {
+      set((h) => (isWaiting(h) ? { ...h, phase: "unsure" } : h));
+      drop();
+    },
+    [set, drop],
+  );
+  const refused = now.phase === "refused" && !loading && error === now.error;
+  const unsure: Outcome | null =
+    now.phase === "unsure"
+      ? { ok: false, unknown: true, text: "Nobody confirmed this one, so it may have arrived." }
+      : null;
   return {
-    phase,
-    waiting: phase === "sent" || phase === "pending",
-    start: (handed: string) => set(() => ({ phase: "sent", text: handed })),
-    /** The person decides not to wait for an answer that never came */
-    release: () => set((now) => (now.phase === "sent" ? NOTHING : now)),
+    phase: now.phase,
+    waiting: isWaiting(now),
+    /** Its own answer is the error on screen, so it may be tried again */
+    refused,
+    unsure,
+    blocked: isWaiting(now) || elsewhere || unsure !== null,
+    start: (text: string): boolean => {
+      if (isWaiting(now) || unsure || !take()) return false;
+      set(() => ({ phase: "sent", text, error: null }));
+      return true;
+    },
+    /** The person doesn't wait any longer. It may still have arrived. */
+    stopWaiting: () => set((h) => (h.phase === "sent" ? { ...h, phase: "unsure" } : h)),
+    settle: () => set((h) => (h.phase === "unsure" ? NOTHING : h)),
   };
 }
 
@@ -1151,7 +1235,7 @@ const isTyping = (el: EventTarget | null): boolean =>
 function DecisionCard({
   question,
   runId,
-  keep,
+  run,
   state,
   canAnswer,
   locked,
@@ -1161,8 +1245,8 @@ function DecisionCard({
 }: {
   question: QuestionView;
   runId: RunId;
-  /** Where this question's unsent answer is kept */
-  keep: string;
+  /** The key of the run, for what is kept about it */
+  run: string;
   state: ViewState;
   canAnswer: boolean;
   locked: boolean;
@@ -1171,9 +1255,10 @@ function DecisionCard({
   focusRef: RefObject<HTMLFieldSetElement | null>;
 }) {
   const id = useId();
+  const keep = keyOf("answer", run, question.questionId);
   const [answer, write] = useKept(keep, "");
   const setAnswer = (text: string) => write(() => text);
-  const { busy, blocked, outcome, send, settle } = useSend(onAct, runId, keep);
+  const { busy, blocked, outcome, send, settle } = useSend(onAct, runId, run, keep);
   const options = question.options ?? [];
   // An accepted answer stays as it is until the run shows it and this card goes away
   const off = !canAnswer || locked || blocked || outcome?.ok === true;
@@ -1263,7 +1348,7 @@ export const targetKey = (attempts: readonly Started[]): string =>
  * seen who gets it now.
  */
 export function useAddressed(key: string, target: string, text: string) {
-  const [begun, set] = useKept(`${key}|to`, "");
+  const [begun, set] = useKept(keyOf("to", key), "");
   return {
     changed: text !== "" && begun !== "" && begun !== target,
     confirm: () => set(() => target),
@@ -1275,7 +1360,7 @@ export function useAddressed(key: string, target: string, text: string) {
 
 function Composer({
   detail,
-  keep,
+  run: runKey,
   state,
   canGuide,
   sources,
@@ -1285,8 +1370,8 @@ function Composer({
   onReload,
 }: {
   detail: RunDetailResponse;
-  /** Where this run's unsent messages are kept */
-  keep: string;
+  /** The key of the run, for what is kept about it */
+  run: string;
   state: ViewState;
   canGuide: boolean;
   sources: readonly Source[];
@@ -1298,10 +1383,15 @@ function Composer({
   const guard = useContext(ShellGuardContext);
   const [asking, setAsking] = useState(false);
   // A question is never one keystroke away from being guidance, so each has a draft of its own
-  const [guidance, writeGuidance] = useKept(`${keep}|act`, "");
-  const [question, writeQuestion] = useKept(`${keep}|ask`, "");
-  const { busy, blocked, outcome, send, settle } = useSend(onAct, detail.run.id, `${keep}|act`);
-  const asked = useHandoff(state, `${keep}|ask`, (text) =>
+  const [guidance, writeGuidance] = useKept(keyOf("act", runKey), "");
+  const [question, writeQuestion] = useKept(keyOf("ask", runKey), "");
+  const { busy, blocked, outcome, send, settle } = useSend(
+    onAct,
+    detail.run.id,
+    runKey,
+    keyOf("act", runKey),
+  );
+  const asked = useHandoff(state, runKey, "ask", (text) =>
     writeQuestion((now) => (now === text ? "" : now)),
   );
   // Two pastes can arrive before the owner has re-rendered, so remember what was asked for last
@@ -1313,21 +1403,29 @@ function Composer({
   const { run } = detail;
   const mode: ComposerMode = asking ? "ask" : run.status === "blocked" ? "blocked" : "live";
   const targets = liveAttempts(detail);
+  const stop = blockedAt(detail);
+  // Only an agent's stage that failed a check takes guidance. Where the kind isn't told, try.
+  const guidable =
+    run.blocked?.reason === "gate_failed" && (stop?.kind === undefined || stop.kind === "agent");
   const names = targets.map((t) => stageName(t.stage)).join(", ");
   const target =
     mode === "blocked"
-      ? "the blocked run"
+      ? stop
+        ? `the blocked run, at ${stageName(stop.stage)}`
+        : "the blocked run"
       : targets.length > 1
         ? `all ${targets.length} running attempts: ${names}`
         : names;
   const to = useAddressed(
-    `${keep}|act`,
-    mode === "blocked" ? "blocked" : targetKey(targets),
+    keyOf("act", runKey),
+    mode === "blocked"
+      ? keyOf("blocked", stop ? stageKey(stop.stage) : "")
+      : keyOf("live", targetKey(targets)),
     guidance,
   );
   const text = asking ? question : guidance;
   const hold =
-    holdReason(guard, state, asking && asked.phase === "refused") ??
+    holdReason(guard, state, asking && asked.refused) ??
     (state.pending && !asked.waiting ? "Waiting for the last request to finish." : null);
   const why =
     hold ??
@@ -1337,8 +1435,8 @@ function Composer({
         : "Chat isn't available right now. Your question is kept."
       : !canGuide
         ? "Only the run's requester or a maintainer can guide it."
-        : mode === "blocked" && run.blocked?.reason !== "gate_failed"
-          ? "Guidance can't unblock this. It only helps a run that failed a check."
+        : mode === "blocked" && !guidable
+          ? "Guidance can't unblock this. It only helps where an agent's work failed a check."
           : mode === "live" && targets.length === 0
             ? "No agent attempt is running, so there is nothing to guide."
             : to.changed
@@ -1359,9 +1457,7 @@ function Composer({
   const submit = async (intent: ComposerIntent | "resume") => {
     if (off) return;
     if (intent === "ask") {
-      if (!asking || !onAsk || asked.waiting) return;
-      asked.start(question);
-      onAsk(question);
+      if (asking && onAsk && asked.start(question)) onAsk(question);
       return;
     }
     if (asking || blocked) return;
@@ -1440,7 +1536,7 @@ function Composer({
           </Button>
         )}
         {asking && asked.phase === "sent" && (
-          <Button size="sm" variant="ghost" onClick={asked.release}>
+          <Button size="sm" variant="ghost" onClick={asked.stopWaiting}>
             Don't wait
           </Button>
         )}
@@ -1448,7 +1544,7 @@ function Composer({
           <Button
             size="sm"
             loading={asked.waiting}
-            disabled={off}
+            disabled={off || asked.blocked}
             onClick={() => void submit("ask")}
           >
             Ask
@@ -1491,7 +1587,16 @@ function Composer({
           </>
         )}
       </div>
-      <OutcomeNote outcome={outcome} state={state} onReload={onReload} onSettle={settle} />
+      {asking ? (
+        <OutcomeNote
+          outcome={asked.unsure}
+          state={state}
+          onReload={onReload}
+          onSettle={asked.settle}
+        />
+      ) : (
+        <OutcomeNote outcome={outcome} state={state} onReload={onReload} onSettle={settle} />
+      )}
     </div>
   );
 }
@@ -1683,6 +1788,8 @@ export type PlanDraft = {
   comments: readonly PlanComment[];
   rename: Typing;
   remark: Typing;
+  /** A new step that is typed but not added */
+  adding: string;
   /** The owner accepted it, and the version that carries it hasn't arrived yet */
   saved: boolean;
 };
@@ -1693,36 +1800,42 @@ export const beginPlan = (hash: Sha256, steps: readonly Step[]): PlanDraft => ({
   comments: [],
   rename: null,
   remark: null,
+  adding: "",
   saved: false,
 });
 /** A draft with nothing in it doesn't hold on to its version. */
 export const isDirtyPlan = (d: PlanDraft | null): d is PlanDraft =>
   d !== null &&
-  (d.steps !== d.from || d.comments.length > 0 || d.rename !== null || d.remark !== null);
+  (d.steps !== d.from ||
+    d.comments.length > 0 ||
+    d.rename !== null ||
+    d.remark !== null ||
+    d.adding !== "");
 
 function PlanPanel({
   state,
-  keep,
+  run: runKey,
   detail,
   plan,
   steps,
   locked,
   onSave,
+  onReload,
 }: {
   state: ViewState;
-  /** Where this run's unsaved plan is kept */
-  keep: string;
+  /** The key of the run, for what is kept about it */
+  run: string;
   detail: RunDetailResponse;
   plan: ArtifactView | null;
   steps: readonly Step[];
   locked: string | null;
   onSave: Props["onSavePlan"];
+  onReload: () => void;
 }) {
-  const [kept, write] = useKept<PlanDraft | null>(`${keep}|plan`, null);
-  const [added, setAdded] = useState("");
+  const [kept, write] = useKept<PlanDraft | null>(keyOf("plan", runKey), null);
   const [said, setSaid] = useState("");
   const dragging = useRef<string | null>(null);
-  const saving = useHandoff(state, `${keep}|plan`, () => write((d) => d && { ...d, saved: true }));
+  const saving = useHandoff(state, runKey, "plan", () => write((d) => d && { ...d, saved: true }));
 
   const current =
     plan?.type === "text/spec" &&
@@ -1731,7 +1844,12 @@ function PlanPanel({
       ? plan
       : null;
   const draft = isDirtyPlan(kept) ? kept : null;
-  const { comments, rename, remark } = draft ?? { comments: [], rename: null, remark: null };
+  const { comments, rename, remark, adding } = draft ?? {
+    comments: [],
+    rename: null,
+    remark: null,
+    adding: "",
+  };
   const shown = draft ? reconcile(draft.steps, steps) : steps;
   const replaced = draft !== null && draft.hash !== current?.hash;
   const landed =
@@ -1751,7 +1869,8 @@ function PlanPanel({
         ? "This plan was replaced, so it can't be edited."
         : null
       : null;
-  const editing = Boolean(onSave && current) && locked === null && !replaced && !saving.waiting;
+  const editing =
+    Boolean(onSave && current) && locked === null && !replaced && !saving.waiting && !saving.unsure;
   /** Every change belongs to the version it was made on, from the first keystroke on. */
   const change = (next: (d: PlanDraft) => PlanDraft) => {
     if (!editing || !current) return;
@@ -1769,7 +1888,7 @@ function PlanPanel({
     edit((s) => moveStep(s, step.id, to), `${step.label} is now step ${to + 1}`);
   };
   const add = () => {
-    const label = added.trim();
+    const label = adding.trim();
     if (!label) return;
     let n = 1;
     while (shown.some((s) => s.id === `new-${n}`)) n += 1;
@@ -1781,12 +1900,23 @@ function PlanPanel({
       plannedMs: null,
       intervals: [],
     };
-    edit((s) => [...s, step], `Added ${label}`);
-    setAdded("");
+    change((d) => ({ ...d, steps: [...reconcile(d.steps, steps), step], adding: "" }));
+    setSaid(`Added ${label}`);
   };
   const waiting = state.pending || saving.waiting || draft?.saved === true;
-  const hold = holdReason(useContext(ShellGuardContext), state, saving.phase === "refused");
-  const unfinished = rename !== null || remark !== null;
+  const hold = holdReason(useContext(ShellGuardContext), state, saving.refused);
+  const unfinished = rename !== null || remark !== null || adding.trim() !== "";
+  // What is being typed about a step that has started or is gone has no field to finish it in
+  const stranded = [
+    rename && !shown.some((s) => s.id === rename.id && isEditable(s))
+      ? { what: "rename" as const, ...rename }
+      : null,
+    remark && !shown.some((s) => s.id === remark.id)
+      ? { what: "remark" as const, ...remark }
+      : null,
+  ].filter((t) => t !== null);
+  const labelOf = (id: string) =>
+    [...shown, ...(draft?.from ?? [])].find((s) => s.id === id)?.label ?? "a step that is gone";
   const states = attemptStates(detail);
   const rail = new Map(detail.run.stages.map((s) => [s.id, s]));
   const agents = new Map(
@@ -1851,11 +1981,11 @@ function PlanPanel({
                     ))}
                   </ol>
                 </div>
-                {[rename, remark].map(
-                  (t) =>
-                    t && (
-                      <p key={`${t.id}:${t.text}`}>
-                        Not finished: <q>{t.text}</q>
+                {[rename?.text, remark?.text, adding].map(
+                  (text) =>
+                    text && (
+                      <p key={text}>
+                        Not finished: <q>{text}</q>
                       </p>
                     ),
                 )}
@@ -2077,14 +2207,35 @@ function PlanPanel({
                 size="sm"
                 aria-label="New step"
                 placeholder="Add a step"
-                value={added}
-                onChange={(e) => setAdded(e.target.value)}
+                value={adding}
+                onChange={(e) => {
+                  const text = e.target.value;
+                  change((d) => ({ ...d, adding: text }));
+                }}
               />
-              <Button type="submit" size="sm" variant="secondary" disabled={!added.trim()}>
+              <Button type="submit" size="sm" variant="secondary" disabled={!adding.trim()}>
                 Add
               </Button>
             </form>
           )}
+          {!replaced &&
+            stranded.map((t) => (
+              <p key={t.what} className="sf-fx-note sf-s" data-s="waiting">
+                <Icon name="warn" />
+                <span>
+                  {t.what === "rename" ? "The new name for" : "Your comment on"} {labelOf(t.id)} can
+                  no longer be finished: <q>{t.text}</q>
+                </span>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!editing}
+                  onClick={() => change((d) => ({ ...d, [t.what]: null }))}
+                >
+                  Drop it
+                </Button>
+              </p>
+            ))}
           {readOnly && <p className="sf-muted">{readOnly}</p>}
           {locked !== null && <p className="sf-muted">{locked} Your edits are kept.</p>}
           {clash && (
@@ -2105,19 +2256,30 @@ function PlanPanel({
                       : (hold ?? "Not saved. Saving replaces the version you reviewed.")}
               </p>
               {saving.phase === "sent" && (
-                <Button size="sm" variant="ghost" onClick={saving.release}>
+                <Button size="sm" variant="ghost" onClick={saving.stopWaiting}>
                   Don't wait
                 </Button>
               )}
-              <Button size="sm" variant="ghost" disabled={waiting} onClick={discard}>
+              {draft.saved && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => write((d) => d && { ...d, saved: false })}
+                >
+                  Edit again
+                </Button>
+              )}
+              <Button size="sm" variant="ghost" disabled={saving.waiting} onClick={discard}>
                 Discard
               </Button>
               <Button
                 size="sm"
                 loading={state.pending}
-                disabled={!editing || waiting || clash || unfinished || hold !== null}
+                disabled={
+                  !editing || waiting || saving.blocked || clash || unfinished || hold !== null
+                }
                 onClick={() => {
-                  saving.start("");
+                  if (!saving.start("")) return;
                   onSave(detail.run.id, draft.hash, [...shown], [...draft.comments]);
                 }}
               >
@@ -2125,7 +2287,13 @@ function PlanPanel({
               </Button>
             </div>
           )}
-          {state.error !== null && saving.phase === "refused" && (
+          <OutcomeNote
+            outcome={saving.unsure}
+            state={state}
+            onReload={onReload}
+            onSettle={saving.settle}
+          />
+          {saving.refused && (
             <p className="sf-fx-note sf-s" data-s="fail" role="alert">
               <Icon name="warn" /> The plan wasn't saved. {state.error}
             </p>
@@ -2196,9 +2364,12 @@ export function contextView(m: ContextMeter): ContextView | undefined {
 
 function ContextWindow({
   meter,
+  ended,
   started,
 }: {
   meter: ContextMeter | null;
+  /** The attempt it measured is over, so it tells how full it was */
+  ended: boolean;
   started: Started | undefined;
 }) {
   const view = meter ? contextView(meter) : undefined;
@@ -2216,7 +2387,11 @@ function ContextWindow({
   const text = `${n(meter.used)} of ${n(meter.capacity)} tokens, ${view.percent}%`;
   return (
     <Card as="section" aria-label="Context window">
-      <CardHeader title="Context Window" titleAs="h2" description={stageName(meter.stage)} />
+      <CardHeader
+        title="Context Window"
+        titleAs="h2"
+        description={`${stageName(meter.stage)}${ended ? " · ended" : ""}`}
+      />
       <CardContent>
         {/* biome-ignore lint/a11y/useSemanticElements: the exact text and the cells are its content */}
         <div
@@ -2302,10 +2477,9 @@ function useOffscreen(ref: RefObject<HTMLElement | null>, watch: string | undefi
 
 export function ThreadWorkspace(props: Props) {
   const { state, scope, messages, choices, choice, sources, plan, steps, context } = props;
-  // A snapshot of another run is not this thread, however recently it arrived
-  const elsewhere =
-    props.detail !== null && scope.runId !== null && props.detail.run.id !== scope.runId;
-  const detail = elsewhere ? null : props.detail;
+  // Only the run in scope is this thread, however recently another one arrived
+  const detail = props.detail?.run.id === scope.runId ? props.detail : null;
+  const elsewhere = props.detail !== null && detail === null && scope.runId !== null;
   const { onChoice, onSources, onNewTask, onReload } = props;
   const id = useId();
   const guard = useContext(ShellGuardContext);
@@ -2322,6 +2496,23 @@ export function ThreadWorkspace(props: Props) {
     [fold, messages, runId],
   );
   const entries = useMemo(() => conversation(detail, log.lines), [detail, log]);
+  const runKey = keyOf("run", scope.repo, scope.worktree?.path ?? "", runId ?? "");
+  // The record of an answer takes the place of what was kept about giving it
+  const forget = useForget();
+  const answered = useMemo(
+    () =>
+      (detail?.events ?? []).flatMap((e) =>
+        e.type === "run.input_received" ? [e.payload.questionId] : [],
+      ),
+    [detail],
+  );
+  useEffect(() => {
+    for (const id of answered) {
+      const answer = keyOf("answer", runKey, id);
+      forget(answer);
+      forget(keyOf("send", answer));
+    }
+  }, [answered, runKey, forget]);
   const openGates = useTabLink("gates");
   const pendingCard = useRef<HTMLFieldSetElement>(null);
   const scrolled = useRef({ thread: 0, plan: 0 });
@@ -2381,21 +2572,17 @@ export function ThreadWorkspace(props: Props) {
     (e) => e.type === "stage.started" && e.payload.kind === "agent",
   );
   const latest = last?.type === "stage.started" ? last.payload : undefined;
-  // A meter of an attempt that has ended says nothing about the one that runs now
-  const measured =
-    context &&
-    [latest, ...liveAttempts(detail)].some(
-      (a) => a && stageKey(a.stage) === stageKey(context.stage),
-    )
-      ? context
-      : null;
+  // While something runs, a meter of anything else would be read as its own
+  const running = liveAttempts(detail);
+  const isMeasured = (a: Started) => context && stageKey(a.stage) === stageKey(context.stage);
+  const over = running.length === 0 && latest !== undefined;
+  const measured = running.some(isMeasured) || (over && isMeasured(latest)) ? context : null;
   const choose = (next: Mode) => {
     setMode(next);
     const offered = choicesFor(choices, scope.repo, next).filter((c) => c.unavailable === null);
     if (offered.length === 1 && offered[0]) onChoice(offered[0]);
   };
   const urls = sources.map((s) => s.url);
-  const runKey = [scope.repo, scope.worktree?.path ?? "", run.id].join("|");
 
   const thread = (
     <>
@@ -2513,7 +2700,7 @@ export function ThreadWorkspace(props: Props) {
           key={`${runKey}|${question.questionId}`}
           question={question}
           runId={run.id}
-          keep={`${runKey}|${question.questionId}`}
+          run={runKey}
           state={state}
           canAnswer={props.canAnswer}
           locked={hold !== null}
@@ -2540,7 +2727,7 @@ export function ThreadWorkspace(props: Props) {
           <Composer
             key={runKey}
             detail={detail}
-            keep={runKey}
+            run={runKey}
             state={state}
             canGuide={props.canGuide}
             sources={sources}
@@ -2558,14 +2745,15 @@ export function ThreadWorkspace(props: Props) {
       <PlanPanel
         key={runKey}
         state={state}
-        keep={runKey}
+        run={runKey}
         detail={detail}
         plan={plan}
         steps={steps}
         locked={locked ? STALE_TEXT : guard.reason}
         onSave={props.onSavePlan}
+        onReload={onReload}
       />
-      <ContextWindow meter={measured} started={latest} />
+      <ContextWindow meter={measured} ended={over} started={latest} />
     </>
   );
   const panel = (which: "thread" | "plan") => ({

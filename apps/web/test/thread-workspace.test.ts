@@ -10,16 +10,19 @@ import { describe, expect, it } from "vitest";
 import {
   attemptStates,
   beginPlan,
+  blockedAt,
   type ContextMeter,
   clashes,
   composerKey,
   contextView,
   conversation,
   createKeep,
+  type Handoff,
   holdReason,
   isDirtyPlan,
   isEditable,
   isLocked,
+  keyOf,
   liveAttempts,
   moveStep,
   nextHandoff,
@@ -385,6 +388,17 @@ describe("the session", () => {
     expect(after(released, granted).map((a) => a.leaseId)).toEqual(["lease_new"]);
   });
 
+  it("counts an attempt only under a lease, and not while a person has taken it over", () => {
+    const start = { stage: { id: "later", attempt: 1 }, kind: "agent" };
+    const all = after(lease("stage.started", start));
+    expect(all.map((a) => a.stage.id)).toEqual(["implement"]);
+    const granted = lease("lease.granted", { leaseId: "l_later", stage: start.stage });
+    expect(after(lease("stage.started", start), granted)).toHaveLength(2);
+    const control = { leaseId: held, controlId: "c", state: "held" };
+    const taken = { ...live, sandbox: { leaseId: held, commandControl: true, control } } as never;
+    expect(liveAttempts(taken)).toEqual([]);
+  });
+
   it("tells a draft's recipient apart by attempt and by lease", () => {
     const [now] = liveAttempts(live);
     if (!now) throw new Error("no attempt");
@@ -429,18 +443,37 @@ describe("what may be sent, and when", () => {
   });
 
   it("follows a request that was handed over until the owner has answered it", () => {
-    const [quiet, busy, bad] = [
-      { pending: false, error: null },
-      { pending: true, error: null },
-      { pending: false, error: "no" },
-    ];
-    expect(nextHandoff("idle", busy)).toBe("idle");
-    expect(nextHandoff("sent", quiet)).toBe("sent");
-    expect(nextHandoff("sent", busy)).toBe("pending");
-    expect(nextHandoff("pending", quiet)).toBe("accepted");
-    expect(nextHandoff("pending", bad)).toBe("refused");
-    expect(nextHandoff("sent", bad)).toBe("refused");
-    expect(nextHandoff("refused", quiet)).toBe("idle");
+    const quiet = { loading: false, pending: false, error: null };
+    const busy = { ...quiet, pending: true };
+    const bad = { ...quiet, error: "no" };
+    const at = (phase: Handoff["phase"], error: string | null = null): Handoff => ({
+      phase,
+      text: "t",
+      error,
+    });
+    const phase = (from: Handoff, state: typeof bad | typeof quiet) =>
+      nextHandoff(from, state).phase;
+    expect(phase(at("idle"), busy)).toBe("idle");
+    expect(phase(at("sent"), quiet)).toBe("sent");
+    expect(phase(at("sent"), busy)).toBe("pending");
+    expect(phase(at("pending"), quiet)).toBe("accepted");
+    expect(nextHandoff(at("pending"), bad)).toEqual(at("refused", "no"));
+    expect(phase(at("sent"), bad)).toBe("refused");
+    // Nothing that happens later makes an unwatched request a confirmed one
+    for (const state of [quiet, busy, bad]) expect(phase(at("unsure"), state)).toBe("unsure");
+  });
+
+  it("ends a refusal with the next thing the owner says", () => {
+    const refused: Handoff = { phase: "refused", text: "t", error: "no" };
+    const said = { loading: false, pending: false, error: "no" as string | null };
+    expect(nextHandoff(refused, said)).toBe(refused);
+    for (const next of [{ error: "offline" }, { error: null }, { loading: true }])
+      expect(nextHandoff(refused, { ...said, ...next }).phase).toBe("idle");
+  });
+
+  it("gives every kind of draft keys that no id can reach", () => {
+    expect(keyOf("answer", "run", "act")).not.toBe(keyOf("act", "run"));
+    expect(keyOf("a", "b|c")).not.toBe(keyOf("a", "b", "c"));
   });
 
   it("keeps drafts by key, tells who listens, and forgets what went back to nothing", () => {
@@ -456,6 +489,12 @@ describe("what may be sent, and when", () => {
     stop();
     keep.write("a", "", () => "again");
     expect(told).toBe(2);
+  });
+
+  it("shows no thread at all while no run is in scope", () => {
+    const out = html({ scope: { repo: "acme/web", worktree: null, runId: null } });
+    expect(out).toContain("No thread is open");
+    expect(out).not.toContain("dark theme");
   });
 
   it("offers nothing for another run than the one in scope", () => {
@@ -484,6 +523,19 @@ describe("what may be sent, and when", () => {
     } as RunDetailResponse;
     expect(html({ detail: budget })).toContain("can&#x27;t unblock this");
     expect(html({ detail: blocked })).not.toContain("can&#x27;t unblock this");
+    expect(html({ detail: blocked })).toContain("Guide and resume");
+    // A check that failed after the merge has no agent to guide
+    const stage = { id: "verify_live", attempt: 1 };
+    const stopped = {
+      type: "run.status_changed",
+      id: "e_stop",
+      occurredAt: new Date(NOW).toISOString(),
+      actor: { kind: "system" },
+      payload: { from: "verifying_live", to: "blocked", reason: "gate_failed", stage },
+    };
+    const late = { ...blocked, events: [...blocked.events, stopped] } as never;
+    expect(blockedAt(late)).toEqual({ stage, kind: "verify_live" });
+    expect(html({ detail: late })).toContain("can&#x27;t unblock this");
   });
 
   it("passes on a choice only while it is offered for the mode on screen", () => {
@@ -558,6 +610,7 @@ describe("plan edits", () => {
     expect(isDirtyPlan({ ...fresh, rename: { id: "2", text: "" } })).toBe(true);
     expect(isDirtyPlan({ ...fresh, remark: { id: "2", text: "" } })).toBe(true);
     expect(isDirtyPlan({ ...fresh, steps: [...steps] })).toBe(true);
+    expect(isDirtyPlan({ ...fresh, adding: "T" })).toBe(true);
   });
 
   it("shows a step that started during the edit as it now is", () => {
@@ -623,6 +676,33 @@ describe("the context window", () => {
   it("shows no meter of an attempt that isn't the current one", () => {
     const old = meter({ stage: { id: "triage", attempt: 1 } });
     expect(html({ context: old })).not.toContain('role="meter"');
+    // Nothing runs any more, so the last attempt's meter stays, as what it is
+    const done = detailOf("r_a08");
+    const last = done.events.findLast(
+      (e) => e.type === "stage.started" && e.payload.kind === "agent",
+    );
+    if (last?.type !== "stage.started") throw new Error("no agent attempt");
+    const out = html({ detail: done, context: meter({ stage: last.payload.stage }) });
+    expect(out).toContain('role="meter"');
+    expect(out).toContain("· ended");
+    // Beside a running branch, a finished attempt has no meter, though it started last
+    const more = (type: string, payload: object) => ({
+      type,
+      id: `${type}x`,
+      occurredAt: new Date(NOW).toISOString(),
+      actor: { kind: "system" },
+      payload: { stage: { id: "late", attempt: 1 }, ...payload },
+    });
+    const beside = {
+      ...live,
+      events: [
+        ...live.events,
+        more("stage.started", { kind: "agent", leaseId: "lx" }),
+        more("stage.completed", { outcome: "succeeded" }),
+      ],
+    } as never;
+    const late = meter({ stage: { id: "late", attempt: 1 } });
+    expect(html({ detail: beside, context: late })).not.toContain('role="meter"');
   });
 
   it("has no meter without a meaningful capacity", () => {
