@@ -251,6 +251,8 @@ export function superviseEngine(options: SupervisorOptions) {
       const r = parseReady(line);
       if (!r) return;
       ready = true;
+      // Only initial setup can fall back. A crash must restart the same agent engine.
+      fallback = undefined;
       cancelStartTimeout();
       port = r.port;
       emit("running", {
@@ -261,7 +263,9 @@ export function superviseEngine(options: SupervisorOptions) {
     });
     const err = lines((line) => {
       log(`[engine:err] ${line}`);
-      if (!ready && line.trim()) reason = line.trim();
+      // Keep the final CLI diagnostic, not a YAML excerpt or caret printed below it.
+      const message = line.trim();
+      if (!ready && (!reason || message.startsWith("factory up:"))) reason = message;
       if (PORT_TAKEN.test(line)) portTaken = true;
       if (!ready && startedWith === "ready-json" && NEW_FLAG_UNKNOWN.test(line)) flagRefused = true;
     });

@@ -161,9 +161,12 @@ it("falls back once on Solo initialization failure and keeps the workspace super
     },
   });
   sup.start();
-  children[0]?.printErr("invalid project configuration\n");
+  children[0]?.printErr("factory up: max_cost_usd is set without a fallback price\n");
+  children[0]?.printErr(
+    "factory up: cannot read .factory/factory.yaml: invalid sequence\n\ntest: [a,b\n\n^\n",
+  );
   children[0]?.exit(1);
-  expect(failures).toEqual(["invalid project configuration"]);
+  expect(failures).toEqual(["factory up: cannot read .factory/factory.yaml: invalid sequence"]);
   expect(children[1]?.args).toEqual(["up", "--port", "0", ...NEW, "--state-dir", "/state"]);
   children[1]?.print(READY(5123));
   expect(last().state).toBe("running");
@@ -171,6 +174,29 @@ it("falls back once on Solo initialization failure and keeps the workspace super
   clock.advance(1000);
   expect(children[2]?.args).not.toContain("--agents");
   expect(failures).toHaveLength(1);
+});
+
+it("keeps retrying with agents if a restart fails after Solo was ready", () => {
+  const failures: string[] = [];
+  const { sup, children, clock, last } = setup({
+    args: ["--agents", "--local"],
+    startupFallback: {
+      args: ["--state-dir", "/state"],
+      cwd: "/support",
+      onFailure: (reason) => failures.push(reason),
+    },
+  });
+  sup.start();
+  children[0]?.print(READY(5123));
+  children[0]?.exit(1);
+  clock.advance(1000);
+  children[1]?.exit(1);
+  expect(last()).toMatchObject({ state: "restarting", retryInMs: 2000 });
+  clock.advance(2000);
+  expect(children[2]?.args).toEqual(["up", "--port", "5123", ...NEW, "--agents", "--local"]);
+  children[2]?.print(READY(5123));
+  expect(last().state).toBe("running");
+  expect(failures).toEqual([]);
 });
 
 describe("parseReady", () => {
