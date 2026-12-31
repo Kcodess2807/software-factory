@@ -91,7 +91,7 @@ describe("factory validate: agents", () => {
     expect(r.problems[0]?.hint).toBe(
       'Create .factory/agents/coder.md, or set the stage\'s `agent:` to one that exists: "implement", "plan", "triage".',
     );
-    expect(r.problems[0]?.pointer).toBe("/spec/stages/0/agent");
+    expect(r.problems[0]?.pointer).toBe("/spec/stages/3/agent");
 
     const sim = await simulate(repo);
     expect(sim.code).toBe(1);
@@ -195,8 +195,17 @@ describe("factory validate: agents", () => {
 
   it("compiles the workflows: a broken extends is reported the way compile reports it", async () => {
     const repo = await initialized();
-    edit(repo, "workflows/dev.issue-to-pr.yaml", (t) =>
-      t.replace("extends: dev.issue-to-pr@1", "extends: dev.issue-to-pr@9"),
+    edit(repo, "workflows/dev.issue-to-pr.yaml", () =>
+      [
+        "apiVersion: factory/v1beta1",
+        "kind: WorkflowTemplate",
+        "metadata:",
+        "  name: dev.issue-to-pr",
+        "  version: 2",
+        "extends: dev.issue-to-pr@9",
+        "spec: {}",
+        "",
+      ].join("\n"),
     );
     const r = await validate(repo);
     expect(r.code).toBe(1);

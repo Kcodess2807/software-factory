@@ -255,10 +255,16 @@ approvals:
         ].join("")}`,
       ),
     );
+    // Also provide a v1 copy of dev.issue-to-pr so version-pinned source matching is exercised.
+    const v2Path = join(repo.dir, ".factory", "workflows", "dev.issue-to-pr.yaml");
+    writeFileSync(
+      join(repo.dir, ".factory", "workflows", "dev.issue-to-pr-v1.yaml"),
+      readFileSync(v2Path, "utf8").replace("version: 2", "version: 1"),
+    );
     const o = await simulateJson(repo, "--title", "x");
     expect(o.workflow).toMatchObject({ name: "dev.issue-to-pr", version: 2 });
     expect(o.workItem.repo).toBe("acme/issues");
-    // The built-in version 1: only the source pinned to it matches.
+    // Version 1: only the source pinned to it matches.
     const v1 = await simulateJson(repo, "--title", "x", "--workflow", "dev.issue-to-pr@1");
     expect(v1.workflow).toMatchObject({ name: "dev.issue-to-pr", version: 1 });
     expect(v1.workItem.repo).toBe("acme/old");

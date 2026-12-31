@@ -131,10 +131,16 @@ describe("factory doctor", () => {
     const workflow = join(repo.dir, ".factory", "workflows", "dev.issue-to-pr.yaml");
     writeFileSync(
       workflow,
-      readFileSync(workflow, "utf8").replace(
-        "extends: dev.issue-to-pr@1",
+      [
+        "apiVersion: factory/v1beta1",
+        "kind: WorkflowTemplate",
+        "metadata:",
+        "  name: dev.issue-to-pr",
+        "  version: 2",
         "extends: dev.issue-to-pr@9",
-      ),
+        "spec: {}",
+        "",
+      ].join("\n"),
     );
     const outcome = await doctor(repo.dir, ["--json"]);
     expect(outcome.code).toBe(1);
