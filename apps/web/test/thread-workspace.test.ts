@@ -8,6 +8,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import {
+  acceptedPlan,
+  asSent,
   attemptStates,
   beginPlan,
   blockedAt,
@@ -665,12 +667,47 @@ describe("plan edits", () => {
     ];
     let steps: readonly Step[] = renamed;
     for (const edit of edits) {
-      steps = changeSteps(steps, live, edit);
+      steps = changeSteps({ from, steps }, live, edit);
       expect(lateNames({ from, steps }, live).map((s) => s.label)).toEqual(["Deploy staging"]);
     }
     expect(steps.map((s) => s.id)).toEqual(["1", "3", "new-1"]);
     // The run still decides what can move: nothing passes the step that started
-    expect(changeSteps(renamed, live, (all) => moveStep(all, "2", 0))).toEqual(renamed);
+    expect(changeSteps({ from, steps: renamed }, live, (all) => moveStep(all, "2", 0))).toEqual(
+      renamed,
+    );
+  });
+
+  it("has nothing left to send twice once a plan was accepted", () => {
+    const comment = { text: "Why this order?", quote: "Step 2" };
+    const only = { ...beginPlan(HASH as never, steps), comments: [comment] };
+    // Nothing was added meanwhile, so what is sent is the draft itself, comments and all
+    expect(asSent(only, steps)).toBe(only);
+    const grown = asSent(only, [...steps, started("late")]);
+    expect(grown.steps.at(-1)?.id).toBe("late");
+    expect(acceptedPlan(grown)).toBeNull();
+    expect(acceptedPlan(only)).toBeNull();
+    const moved = { ...only, steps: moveStep(steps, "3", 1) };
+    const left = acceptedPlan(moved);
+    expect(left).toMatchObject({ hash: HASH, comments: [], saved: true });
+    expect(left?.steps).toBe(moved.steps);
+    expect(isDirtyPlan(left)).toBe(true);
+  });
+
+  it("takes in a retry that appears during the edit without blaming the person", () => {
+    const from = [started("1"), step("2"), step("3")];
+    const retry = { ...started("retry"), label: "Step 1, again" };
+    const live = [started("1"), retry, step("2"), step("3")];
+    const moved = moveStep(from, "3", 1);
+    const shown = reconcile(moved, live, from);
+    expect(shown.map((s) => s.id)).toEqual(["1", "retry", "3", "2"]);
+    expect(clashes(shown, live)).toBe(false);
+    const next = changeSteps({ from, steps: moved }, live, (all) => [...all, step("new-1")]);
+    expect(next.map((s) => s.id)).toEqual(["1", "retry", "3", "2", "new-1"]);
+    expect(lateNames({ from, steps: next }, live)).toEqual([]);
+    // A step the person did remove stays removed
+    const removed = from.filter((s) => s.id !== "2");
+    expect(reconcile(removed, live, from).map((s) => s.id)).toEqual(["1", "retry", "3"]);
+    expect(reconcile([], [retry], []).map((s) => s.id)).toEqual(["retry"]);
   });
 
   it("draws a step whatever its id is called", () => {

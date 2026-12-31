@@ -1676,13 +1676,28 @@ export function moveStep(steps: readonly Step[], id: string, to: number): readon
 const canPass = (neighbour: Step | undefined): boolean =>
   neighbour !== undefined && isEditable(neighbour);
 
-/** The steps being edited, with every step that started meanwhile as it now is. */
-export function reconcile(edited: readonly Step[], live: readonly Step[]): Step[] {
+/**
+ * The steps being edited as the run stands now. A step that has started is shown as the run has it,
+ * and one the run has added since, such as a retry, stands where the run put it. Only a step the
+ * person had in front of them can have been removed by them.
+ */
+export function reconcile(
+  edited: readonly Step[],
+  live: readonly Step[],
+  from: readonly Step[] = edited,
+): Step[] {
   const now = new Map(live.map((s) => [s.id, s]));
-  return edited.map((s) => {
+  const steps = edited.map((s) => {
     const l = now.get(s.id);
     return l && !isEditable(l) ? l : s;
   });
+  const known = new Set([...from, ...edited].map((s) => s.id));
+  live.forEach((l, i) => {
+    if (known.has(l.id)) return;
+    const before = live.slice(0, i).findLast((b) => steps.some((s) => s.id === b.id));
+    steps.splice(before ? steps.findIndex((s) => s.id === before.id) + 1 : 0, 0, l);
+  });
+  return steps;
 }
 
 /**
@@ -1690,12 +1705,14 @@ export function reconcile(edited: readonly Step[], live: readonly Step[]): Step[
  * that has started is judged by the run, but what the person wrote about it stays as they wrote it.
  */
 export function changeSteps(
-  edited: readonly Step[],
+  d: Pick<PlanDraft, "from" | "steps">,
   live: readonly Step[],
   change: (steps: readonly Step[]) => readonly Step[],
 ): Step[] {
-  const written = new Map(edited.map((s) => [s.id, s]));
-  return change(reconcile(edited, live)).map((s) => (isEditable(s) ? s : (written.get(s.id) ?? s)));
+  const written = new Map(d.steps.map((s) => [s.id, s]));
+  return change(reconcile(d.steps, live, d.from)).map((s) =>
+    isEditable(s) ? s : (written.get(s.id) ?? s),
+  );
 }
 
 /** New names for steps that have started since, which the run will never carry. */
@@ -1704,7 +1721,8 @@ export function lateNames(d: Pick<PlanDraft, "from" | "steps">, live: readonly S
   const now = new Map(live.map((s) => [s.id, s]));
   return d.steps.filter((s) => {
     const l = now.get(s.id);
-    return l && !isEditable(l) && s.label !== before.get(s.id) && s.label !== l.label;
+    const was = before.get(s.id);
+    return l && !isEditable(l) && was !== undefined && s.label !== was && s.label !== l.label;
   });
 }
 
@@ -1919,6 +1937,21 @@ export const isDirtyPlan = (d: PlanDraft | null): d is PlanDraft =>
     d.remarks.size > 0 ||
     d.adding !== "");
 
+/** The draft with what the run has added since the last edit, so it is what goes out. */
+export const asSent = (d: PlanDraft, live: readonly Step[]): PlanDraft => {
+  const steps = changeSteps(d, live, (all) => all);
+  if (steps.length === d.steps.length) return d;
+  // Steps the person hasn't touched stay untouched, however many the run has added
+  return { ...d, steps, from: d.steps === d.from ? steps : d.from };
+};
+
+/**
+ * What is left of a draft once the owner has accepted it. Its comments are delivered, so nothing
+ * can send them again. Changed steps wait for the version that carries them.
+ */
+export const acceptedPlan = (d: PlanDraft): PlanDraft | null =>
+  d.steps === d.from ? null : { ...d, comments: [], saved: true };
+
 function PlanPanel({
   state,
   run: runKey,
@@ -1942,9 +1975,10 @@ function PlanPanel({
   const [kept, write] = useKept<PlanDraft | null>(keyOf("plan", runKey), null);
   const [said, setSaid] = useState("");
   const dragging = useRef<string | null>(null);
-  const saving = useHandoff(state, detail.run.id, keyOf("plan", runKey), (sent) =>
-    write((d) => (d && d === sent ? { ...d, saved: true } : d)),
-  );
+  const saving = useHandoff(state, detail.run.id, keyOf("plan", runKey), (sent) => {
+    write((d) => (d && d === sent ? acceptedPlan(d) : d));
+    setSaid("The plan was accepted");
+  });
 
   const current =
     plan?.type === "text/spec" &&
@@ -1954,7 +1988,10 @@ function PlanPanel({
       : null;
   const draft = isDirtyPlan(kept) ? kept : null;
   const { comments, renames, remarks, adding } = draft ?? NOTHING_TYPED;
-  const shown = draft ? reconcile(draft.steps, steps) : steps;
+  // Against another version, nothing of the run's belongs among the person's own steps
+  const shown = draft
+    ? reconcile(draft.steps, steps, draft.hash === current?.hash ? draft.from : steps)
+    : steps;
   const replaced = draft !== null && draft.hash !== current?.hash;
   const landed =
     replaced &&
@@ -1974,7 +2011,12 @@ function PlanPanel({
         : null
       : null;
   const editing =
-    Boolean(onSave && current) && locked === null && !replaced && !saving.waiting && !saving.unsure;
+    Boolean(onSave && current) &&
+    locked === null &&
+    !replaced &&
+    !saving.waiting &&
+    !saving.unsure &&
+    !draft?.saved;
   /** Every change belongs to the version it was made on, from the first keystroke on. */
   const change = (next: (d: PlanDraft) => PlanDraft) => {
     if (!editing || !current) return;
@@ -1984,7 +2026,7 @@ function PlanPanel({
     }));
   };
   const edit = (next: (steps: readonly Step[]) => readonly Step[], what: string) => {
-    change((d) => ({ ...d, steps: changeSteps(d.steps, steps, next) }));
+    change((d) => ({ ...d, steps: changeSteps(d, steps, next) }));
     setSaid(what);
   };
   const move = (step: Step, to: number) => {
@@ -2006,7 +2048,7 @@ function PlanPanel({
     };
     change((d) => ({
       ...d,
-      steps: changeSteps(d.steps, steps, (all) => [...all, step]),
+      steps: changeSteps(d, steps, (all) => [...all, step]),
       adding: "",
     }));
     setSaid(`Added ${label}`);
@@ -2081,8 +2123,16 @@ function PlanPanel({
                   Your edits are kept below but can't be saved over it.
                 </p>
                 <div className="sf-tw__compare">
+                  <span>Before</span>
+                  <span>Your edits</span>
+                  <span>Now</span>
                   <ol aria-label="The version you edited">
                     {draft.from.map((s) => (
+                      <li key={s.id}>{s.label}</li>
+                    ))}
+                  </ol>
+                  <ol aria-label="Your edits">
+                    {draft.steps.map((s) => (
                       <li key={s.id}>{s.label}</li>
                     ))}
                   </ol>
@@ -2446,7 +2496,9 @@ function PlanPanel({
                   hold !== null
                 }
                 onClick={() => {
-                  if (!saving.start(draft)) return;
+                  const sent = asSent(draft, steps);
+                  if (!saving.start(sent)) return;
+                  write(() => sent);
                   onSave(detail.run.id, draft.hash, [...shown], [...draft.comments]);
                 }}
               >

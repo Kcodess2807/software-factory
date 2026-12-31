@@ -736,9 +736,14 @@ button.sf-tw__grip {
 }
 .sf-tw__compare {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px 12px;
   color: var(--sf-ink);
+  overflow-wrap: anywhere;
+}
+.sf-tw__compare > span {
+  color: var(--sf-muted);
+  font-size: 12px;
 }
 .sf-tw__compare ol {
   margin: 0 0 8px;
