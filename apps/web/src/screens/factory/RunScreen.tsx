@@ -20,7 +20,7 @@ import {
   type WorkspaceTab,
   WorkspaceTabs,
 } from "../../components/factory/index.tsx";
-import { sourceRef, sourcesIn } from "../../components/factory/ThreadWorkspace.tsx";
+import { LoadError, sourceRef, sourcesIn } from "../../components/factory/ThreadWorkspace.tsx";
 import { EmptyState } from "../../components/ui/empty-state.tsx";
 import { Loading, Skeleton } from "../../components/ui/skeleton.tsx";
 import type { FactoryClient } from "../../data/client.ts";
@@ -29,7 +29,7 @@ import { useHosted } from "../../hosted/context.tsx";
 import { safeHref } from "../../model/links.ts";
 import { desktopBridge } from "../../workspace/desktop.ts";
 import { useFactoryData, useLoaded, viewState, watchRun } from "./data.tsx";
-import { useDiffComments, useReviewProps, useViewed } from "./review.tsx";
+import { ArtifactText, useDiffComments, useReviewProps, useViewed } from "./review.tsx";
 import {
   activityOf,
   type Change,
@@ -40,6 +40,7 @@ import {
   lanesOf,
   missingScannerIn,
   planOf,
+  shownChange,
   stepsOf,
   transfersOf,
 } from "./run.ts";
@@ -190,7 +191,7 @@ function RunViews({ runId }: { runId: string }) {
   const { client, reads, scope, onAct, newTask, reload: reloadLists } = useFactoryData();
   const hosted = useHosted();
   const navigate = useNavigate();
-  const { view = "thread", review } = useSearch({ from: "/runs/$runId" });
+  const { view = "thread", review, artifact } = useSearch({ from: "/runs/$runId" });
   const loaded = useLoaded(
     `run:${runId}`,
     () => reads.run(runId),
@@ -234,8 +235,8 @@ function RunViews({ runId }: { runId: string }) {
   const approval = detail?.approvals?.find((a) => a.approvalId === review) ?? null;
   const reviewing = useReviewProps(detail, approval, state, reload);
 
-  // Showing the change is what opening this version means
-  const shown = view === "diff" ? change?.revision.hash : undefined;
+  // Its lines are on screen now. Nothing else counts as having read this version.
+  const shown = shownChange(view === "diff", change, hunks);
   useEffect(() => {
     if (shown) markViewed(shown);
   });
@@ -313,7 +314,8 @@ function RunViews({ runId }: { runId: string }) {
       ? {
           diff: (
             <div className="sf-fv__stack">
-              {hunks.data?.length === 0 && (
+              {hunks.error !== null && <LoadError text={hunks.error} onReload={hunks.reload} />}
+              {hunks.error === null && hunks.data?.length === 0 && (
                 <NoText url={change.artifact.pullRequest?.url} number={pull?.number} />
               )}
               <PatchDiffPane
@@ -441,6 +443,14 @@ function RunViews({ runId }: { runId: string }) {
           onClose={() => search(view === "thread" ? {} : { view })}
         />
       )}
+      {artifact && (
+        <ArtifactText
+          runId={runId}
+          hash={artifact}
+          name={detail.artifacts?.find((a) => a.hash === artifact)?.name ?? "Artifact"}
+          onClose={() => search({})}
+        />
+      )}
     </>
   );
 }
@@ -451,7 +461,8 @@ function NoText({ url, number }: { url: string | undefined; number: number | und
   return (
     <p className="sf-fx-note sf-s" data-s="neutral" role="status">
       <span>
-        This factory doesn't send the lines of the change, only its files.
+        This factory doesn't send the lines of the change, only its files, so opening it here
+        doesn't count as reading it.
         {href
           ? " Read them on the pull request."
           : " There is no pull request to read them on yet."}

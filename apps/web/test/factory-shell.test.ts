@@ -11,6 +11,7 @@ import {
   byGroup,
   type Choice,
   createBlock,
+  DESTINATION_PATHS,
   DESTINATIONS,
   draftChoice,
   emptyDraft,
@@ -97,6 +98,30 @@ describe("the frame", () => {
     expect(out.split('aria-current="page"')).toHaveLength(2);
     const router = readFileSync(new URL("../src/router.tsx", import.meta.url), "utf8");
     for (const d of DESTINATIONS) expect(router).toContain(`"${d.href}"`);
+  });
+
+  it("links each destination to exactly the page a click on it opens", () => {
+    const out = html();
+    const links = [
+      ...out.matchAll(/<a href="([^"]+)"[^>]*>(?:<svg.*?<\/svg>)<span>([^<]+)<\/span>/g),
+    ].map(([, href, label]) => [label?.replaceAll("&amp;", "&"), href]);
+    expect(links).toEqual([
+      ["Threads", "/threads"],
+      ["Needs you", "/inbox"],
+      ["Pull requests", "/prs"],
+      ["Fleet & Schedules", "/fleet"],
+      ["Guardrails & Evals", "/guardrails"],
+      ["Setup, Prompts & Usage", "/setup"],
+    ]);
+    expect(DESTINATIONS.map((d) => d.href)).toEqual(
+      DESTINATIONS.map((d) => DESTINATION_PATHS[d.id]),
+    );
+    // A click goes through the same table, so the two can't drift apart
+    const layout = readFileSync(
+      new URL("../src/screens/factory/FactoryLayout.tsx", import.meta.url),
+      "utf8",
+    );
+    expect(layout).toContain("navigate({ to: DESTINATION_PATHS[surface] })");
   });
 
   it("renders the routed screen, names its keys and connects the menu to the drawer", () => {

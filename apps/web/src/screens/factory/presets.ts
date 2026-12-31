@@ -110,6 +110,18 @@ const read = (content: string): Document | null => {
 const write = (doc: Document): string => doc.toString({ lineWidth: 0 });
 const PULLS = "github.pull_request";
 
+/**
+ * The version of each workflow that new runs get, which is the highest. A repository's file and the
+ * template it extends are both compiled under one name, and only the file can be edited.
+ */
+function newestOf(workflows: WorkflowsResponse): WorkflowsResponse {
+  const newest = new Map<string, WorkflowsResponse[number]>();
+  for (const w of workflows)
+    if (w.version > (newest.get(w.name)?.version ?? Number.NEGATIVE_INFINITY))
+      newest.set(w.name, w);
+  return [...newest.values()];
+}
+
 /** The files a level changes, or why it can't be written for this repository. */
 export function presetFiles(
   level: Level,
@@ -132,7 +144,7 @@ export function presetFiles(
   }
   const autonomy = AUTONOMY[level];
   // Only a workflow in which an agent works and a person decides has anything to give up
-  const about = workflows.filter(
+  const about = newestOf(workflows).filter(
     (w) => w.stages.some((s) => s.kind === "agent") && w.stages.some((s) => s.approval),
   );
   if (about.length === 0)
@@ -144,7 +156,6 @@ export function presetFiles(
       return doc?.get("kind") === "WorkflowTemplate" ? [{ path: f.path, doc }] : [];
     });
   const files = about.map((w): File => {
-    // The highest version of a name is the one that runs
     const own = docs
       .filter(({ doc }) => doc.getIn(["metadata", "name"]) === w.name)
       .sort(
@@ -155,7 +166,8 @@ export function presetFiles(
     if (own) {
       own.doc.setIn(["spec", "autonomy"], own.doc.createNode(autonomy));
       // Runs that are under way stay on the version they started with
-      own.doc.setIn(["metadata", "version"], Number(own.doc.getIn(["metadata", "version"])) + 1);
+      const version = Number(own.doc.getIn(["metadata", "version"]));
+      own.doc.setIn(["metadata", "version"], Math.max(version, w.version) + 1);
       return { path: own.path, content: write(own.doc) };
     }
     const overlay = {
@@ -165,7 +177,10 @@ export function presetFiles(
       extends: `${w.name}@${w.version}`,
       spec: { autonomy },
     };
-    return { path: `workflows/${w.name}.yaml`, content: stringify(overlay, { lineWidth: 0 }) };
+    // Another workflow may already live under this one's name
+    const taken = saved.some((f) => f.path === `workflows/${w.name}.yaml`);
+    const file = taken ? `${w.name}-v${w.version + 1}` : w.name;
+    return { path: `workflows/${file}.yaml`, content: stringify(overlay, { lineWidth: 0 }) };
   });
   return { ok: true, files };
 }

@@ -20,6 +20,7 @@ import type {
   Transfer,
 } from "../../components/factory/index.tsx";
 import { liveAttempts, stageKey, stageName } from "../../components/factory/ThreadWorkspace.tsx";
+import type { BlobState } from "../../data/react.tsx";
 import { parseUnifiedDiff } from "../../model/diff-annotations.ts";
 import type { FileChange } from "../../model/types.ts";
 
@@ -312,3 +313,38 @@ export const reviewedOf = (
 /** Newest first. */
 export const byRecent = (runs: readonly RunSummary[]): RunSummary[] =>
   [...runs].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+type Read<T> = { data: T | undefined; error: string | null };
+/**
+ * The version whose lines are on screen, or null. A diff that is still loading, that failed or that
+ * the server doesn't send was not read, whatever was clicked to get there.
+ */
+export const shownChange = (
+  open: boolean,
+  change: Change | null,
+  hunks: Read<readonly Hunk[]>,
+): string | null =>
+  open &&
+  change &&
+  hunks.error === null &&
+  hunks.data?.some((h) => h.rows.some((r) => r.kind === "add" || r.kind === "del"))
+    ? change.revision.hash
+    : null;
+
+/** The same for a stored text. For a moment the text of the version before is still there. */
+export const shownText = (
+  open: boolean,
+  hash: string | undefined,
+  blob: BlobState,
+): string | null =>
+  open && blob.status === "ready" && blob.blob.hash === hash && blob.blob.text.trim() !== ""
+    ? hash
+    : null;
+
+/** Where an artifact can be read. */
+export const placeOf = (artifact: ArtifactView | undefined): "plan" | "diff" | "text" =>
+  artifact?.type === "text/spec"
+    ? "plan"
+    : !artifact || artifact.git || artifact.type === "text/diff"
+      ? "diff"
+      : "text";

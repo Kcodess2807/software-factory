@@ -2,7 +2,7 @@
  * Artifact, rendered by type (thin in the prototype): a code diff with a DiffTimeline, an IaC plan,
  * an SRE hypothesis board with citation chips, a perf yardstick, or a spec question. A pull request
  * shows its coordinates, diff stat and files (API v0 carries no diff bodies).
- * Opening this tab counts as opening the diff of this exact version.
+ * Showing the lines of the diff here counts as opening the diff of this exact version.
  */
 import { Link } from "@tanstack/react-router";
 import { useEffect } from "react";
@@ -18,9 +18,10 @@ import type { RunDetail } from "@/model/types";
 export function ArtifactTab({ run }: { run: RunDetail }) {
   const { client } = useFactory();
   const hash = run.artifact?.hash;
+  const readable = run.files.some((f) => f.diff);
   useEffect(() => {
-    if (hash && run.files.length > 0) client.recordDiffViewed(run.id, hash);
-  }, [client, run.id, hash, run.files.length]);
+    if (hash && readable) void client.recordDiffViewed(run.id, hash);
+  }, [client, run.id, hash, readable]);
 
   return (
     <div className="sf-stack">

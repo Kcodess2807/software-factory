@@ -10,6 +10,7 @@ import type {
 } from "@agentrail/contracts";
 import { Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { DESTINATION_PATHS } from "../../components/factory/FactoryShell.tsx";
 import {
   type Choice,
   type Draft,
@@ -42,7 +43,6 @@ import { type FactoryData, FactoryDataContext, useLoaded, viewState, watchAll } 
 import { type Reads, readsOf, sendAction } from "./reads.ts";
 import {
   type FactoryFile,
-  HOME,
   isSlug,
   readFactoryFile,
   reposOf,
@@ -229,7 +229,7 @@ export function FactoryLayout() {
         void navigate({ to: "/runs/$runId", params: { runId: to.runId } });
       else if (to.runId && surface === "needs")
         void navigate({ to: "/inbox", search: { run: to.runId } });
-      else void navigate({ to: HOME[surface] });
+      else void navigate({ to: DESTINATION_PATHS[surface] });
     },
     [navigate],
   );

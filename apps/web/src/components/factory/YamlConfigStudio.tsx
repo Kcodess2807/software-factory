@@ -150,14 +150,26 @@ export function configPathProblem(path: string): string | null {
   return null;
 }
 
-/** `base` is the saved text the edit began on. Null: there was no such file. */
-export type Buffer = { path: string; base: string | null; content: string };
+/**
+ * `base` is the saved text the edit began on. Null: there was no such file. `baseDigest` is the
+ * version of all of `.factory/` it was read from, null on a server that names none. Both stay as
+ * they are while the file is edited: validating or reloading looks at newer files, but the edit
+ * was still made on these. Only settling a difference moves them.
+ */
+export type Buffer = {
+  path: string;
+  base: string | null;
+  baseDigest: string | null;
+  content: string;
+};
 export type Conflict = {
+  /** The version the differences were found in */
+  digest: string | null;
   /** Files somebody else saved in the meantime, with what is saved now */
   files: readonly { path: string; saved: string | null }[];
 };
 export type Said = { tone: Tone; text: string; url?: string };
-type Checked = { print: string; saved: string | null; result: ConfigValidateResponse };
+type Checked = { print: string; result: ConfigValidateResponse };
 type Rehearsed = { print: string; result: ConfigRehearseResponse };
 export type StudioState = {
   tree: ConfigTreeWithRevision | null;
@@ -190,6 +202,9 @@ export const dirtyFiles = (buffers: readonly Buffer[]): Draft =>
 /** What a result was made for. The same print means the same files with the same text. */
 export const printOf = (files: Draft): string =>
   JSON.stringify([...files].sort((a, b) => a.path.localeCompare(b.path)));
+/** The same for a rehearsal or a routing test, which also depends on what was asked. */
+export const stampOf = (files: Draft, request: object | null): string =>
+  JSON.stringify([printOf(files), request]);
 const bytesOf = (request: unknown): number =>
   new TextEncoder().encode(JSON.stringify(request)).length;
 
@@ -249,6 +264,7 @@ export function createConfigSession(client: ConfigStudioClient) {
     }
     set({ busy: null });
   }
+  const digestOf = (tree: ConfigTreeWithRevision): string | null => tree.revision?.saved ?? null;
   async function readTree(): Promise<ConfigTreeWithRevision | null> {
     const r = await client.tree();
     if (r.ok) {
@@ -278,7 +294,9 @@ export function createConfigSession(client: ConfigStudioClient) {
       buffers: state.buffers.map((b) => {
         const text = now.get(b.path);
         const sent = files.find((f) => f.path === b.path)?.content;
-        return text !== undefined && text !== null && text === sent ? { ...b, base: text } : b;
+        return text !== undefined && text !== null && text === sent
+          ? { ...b, base: text, baseDigest: digestOf(tree) }
+          : b;
       }),
     });
     const isWritten = (f: Draft[number]) => now.get(f.path) === f.content;
@@ -288,7 +306,7 @@ export function createConfigSession(client: ConfigStudioClient) {
     };
   }
   /** Which drafts no longer stand on what is saved. Null: it couldn't be found out. */
-  async function drifted(files: Draft): Promise<Conflict["files"] | null> {
+  async function drifted(files: Draft): Promise<Conflict | null> {
     const tree = await readTree();
     if (!tree) return null;
     const out: { path: string; saved: string | null }[] = [];
@@ -298,20 +316,26 @@ export function createConfigSession(client: ConfigStudioClient) {
       if (saved !== state.buffers.find((b) => b.path === f.path)?.base)
         out.push({ path: f.path, saved });
     }
-    return out;
+    return { digest: digestOf(tree), files: out };
   }
   async function conflicted(files: Draft) {
     const found = await drifted(files);
+    const moved = new Set(found?.files.map((f) => f.path));
+    const sent = new Set(files.map((f) => f.path));
     set({
       checked: null,
-      conflict: found && found.length > 0 ? { files: found } : null,
+      conflict: found && moved.size > 0 ? found : null,
+      // A draft whose own file is still what it began on stands on the newer version just as well
+      buffers: state.buffers.map((b) =>
+        found && sent.has(b.path) && !moved.has(b.path) ? { ...b, baseDigest: found.digest } : b,
+      ),
       said: {
         tone: "stale",
         text: !found
           ? "The saved files changed, so nothing was saved. Your edits are kept. Reload to compare them."
-          : found.length > 0
+          : moved.size > 0
             ? "Somebody saved these files after you opened them, so nothing was saved. Your edits are kept."
-            : "Another file in .factory/ changed since you validated, so nothing was saved. Your edits are kept. Validate again.",
+            : "Another file in .factory/ changed since you began, so nothing was saved. Your edits are kept. Validate again.",
       },
     });
   }
@@ -323,17 +347,48 @@ export function createConfigSession(client: ConfigStudioClient) {
       listeners.add(changed);
       return () => void listeners.delete(changed);
     },
-    load: () => run("tree", async () => void (await readTree())),
+    /** Reads the saved files again. Open files without an edit follow them; edited ones stay. */
+    load: () =>
+      run("tree", async () => {
+        const tree = await readTree();
+        if (!tree) return;
+        const clean = state.buffers.filter((b) => !isDirty(b));
+        const saved = await Promise.all(clean.map((b) => savedText(b.path, tree)));
+        const now = new Map(clean.map((b, i) => [b, saved[i]]));
+        set({
+          buffers: state.buffers.flatMap((b) => {
+            const text = now.get(b);
+            // Edited in the meantime, or unreadable: it stays on what it was read from
+            if (text === undefined) return [b];
+            const { path } = b;
+            return text === null
+              ? []
+              : [{ path, base: text, baseDigest: digestOf(tree), content: text }];
+          }),
+        });
+      }),
     open: (path: string) => {
-      if (state.buffers.some((b) => b.path === path)) {
+      const buffer = state.buffers.find((b) => b.path === path);
+      if (buffer && isDirty(buffer)) {
         set({ open: path });
         return Promise.resolve();
       }
       return run("file", async () => {
+        // The version is read before the text: a save in between makes the version too old, which
+        // the server refuses, and never too new
+        const tree = await readTree();
+        if (!tree) return;
         const r = await client.readFile(path);
         if (!r.ok) return set({ error: r.error });
         const { content } = r.value;
-        set({ open: path, buffers: [...state.buffers, { path, base: content, content }] });
+        const read = { path, base: content, baseDigest: digestOf(tree), content };
+        const now = state.buffers.find((b) => b.path === path);
+        set({
+          open: path,
+          buffers: !now
+            ? [...state.buffers, read]
+            : state.buffers.map((b) => (b === now && !isDirty(b) ? read : b)),
+        });
       });
     },
     edit: (path: string, content: string) =>
@@ -344,7 +399,7 @@ export function createConfigSession(client: ConfigStudioClient) {
     discard: (path: string) => {
       const rest = state.conflict?.files.filter((f) => f.path !== path) ?? [];
       set({
-        conflict: rest.length > 0 ? { files: rest } : null,
+        conflict: state.conflict && rest.length > 0 ? { ...state.conflict, files: rest } : null,
         open: state.open === path ? null : state.open,
         buffers: state.buffers.filter((b) => b.path !== path),
       });
@@ -361,6 +416,7 @@ export function createConfigSession(client: ConfigStudioClient) {
           path,
           content,
           base: bases[i] ?? null,
+          baseDigest: digestOf(tree),
         }));
         const names = new Set(next.map((b) => b.path));
         set({
@@ -379,16 +435,12 @@ export function createConfigSession(client: ConfigStudioClient) {
         const request: ConfigValidateRequest = { files, checkTeamPolicy: true };
         if (bytesOf(request) > MAX_REQUEST_BYTES)
           return set({ error: "These files are too large to check in one request." });
-        // The version is read first: a save in between is caught when the change is applied
-        const tree = await readTree();
-        if (!tree) return;
         const r = await client.validate(request);
         if (!r.ok) return set({ error: r.error });
         set({
           said: null,
           checked: {
             print: printOf(files),
-            saved: tree.revision?.saved ?? null,
             result: r.value,
           },
         });
@@ -398,7 +450,7 @@ export function createConfigSession(client: ConfigStudioClient) {
         const files = dirtyFiles(state.buffers);
         const r = await client.rehearse({ ...sample, ...(files.length > 0 ? { files } : {}) });
         if (!r.ok) return set({ error: r.error });
-        set({ rehearsed: { print: printOf(files), result: r.value } });
+        set({ rehearsed: { print: stampOf(files, sample), result: r.value } });
       }),
     route: (request: Omit<ConfigTestFilterRequest, "overrides">) =>
       run("route", async () => {
@@ -408,21 +460,24 @@ export function createConfigSession(client: ConfigStudioClient) {
           ...(overrides.length > 0 ? { overrides } : {}),
         });
         if (!r.ok) return set({ error: r.error });
-        set({ routed: { print: printOf(overrides), result: r.value } });
+        set({ routed: { print: stampOf(overrides, request), result: r.value } });
       }),
     /** Settles one file that changed underneath. The result has to be validated again. */
     resolve: (path: string, keep: "mine" | "saved") => {
       const file = state.conflict?.files.find((f) => f.path === path);
       if (!file) return;
+      const baseDigest = state.conflict?.digest ?? null;
       const rest = state.conflict?.files.filter((f) => f.path !== path) ?? [];
       set({
         checked: null,
-        conflict: rest.length > 0 ? { files: rest } : null,
+        conflict: rest.length > 0 ? { digest: baseDigest, files: rest } : null,
         said: rest.length > 0 ? state.said : null,
         buffers: state.buffers.flatMap((b) => {
           if (b.path !== path) return [b];
-          if (keep === "mine") return [{ ...b, base: file.saved }];
-          return file.saved === null ? [] : [{ path, base: file.saved, content: file.saved }];
+          if (keep === "mine") return [{ ...b, base: file.saved, baseDigest }];
+          return file.saved === null
+            ? []
+            : [{ path, base: file.saved, baseDigest, content: file.saved }];
         }),
       });
     },
@@ -434,11 +489,13 @@ export function createConfigSession(client: ConfigStudioClient) {
       }
       return run("save", async () => {
         const files = dirtyFiles(state.buffers);
-        const reviewed = state.checked?.saved ?? null;
+        // What the edits were made on, never what is newest: that is the server's to compare
+        const [began, ...others] = new Set(state.buffers.filter(isDirty).map((b) => b.baseDigest));
+        if (others.length > 0) return conflicted(files);
         const request: ConfigApplyRequest = {
           files,
           mode,
-          ...(isSha256(reviewed) ? { expectedDigest: reviewed } : {}),
+          ...(isSha256(began) ? { expectedDigest: began } : {}),
           ...(proposal && mode === "pr"
             ? { branch: proposal.branch, prTitle: proposal.title, prBody: proposal.body }
             : {}),
@@ -448,7 +505,7 @@ export function createConfigSession(client: ConfigStudioClient) {
         if (!request.expectedDigest) {
           // An older server compares nothing, so look at least once before writing
           const found = await drifted(files);
-          if (!found || found.length > 0) return conflicted(files);
+          if (!found || found.files.length > 0) return conflicted(files);
         }
         const r = await client.apply(request);
         if (!r.ok && r.status === 409) return conflicted(files);
@@ -1300,33 +1357,35 @@ type Sample = {
   scenario: string;
 };
 const NO_SAMPLE: Sample = { title: "", body: "", labels: [], workflow: "", scenario: "" };
+/** The rehearsal the form asks for as it stands. */
+export const sampleOf = (form: Sample, repo: string): Omit<ConfigRehearseRequest, "files"> => ({
+  title: form.title.trim(),
+  ...(form.body.trim() ? { body: form.body } : {}),
+  ...(form.labels.length > 0 ? { labels: form.labels } : {}),
+  ...(repo ? { repo } : {}),
+  ...(form.workflow ? { workflow: form.workflow } : {}),
+  ...(form.scenario.trim() ? { scenario: form.scenario } : {}),
+});
 
 function Rehearse({
   props,
   session,
   s,
-  print,
+  files,
 }: {
   props: Props;
   session: ConfigSession;
   s: StudioState;
-  print: string;
+  files: Draft;
 }) {
   const [form, setForm] = useKept<Sample>(keyOf("sample", props.repo), NO_SAMPLE);
   const edit = (change: Partial<Sample>) => setForm((f) => ({ ...f, ...change }));
   const off = s.busy !== null || !form.title.trim();
+  const sample = sampleOf(form, props.repo);
   const start = () => {
-    if (off) return;
-    void session.rehearse({
-      title: form.title.trim(),
-      ...(form.body.trim() ? { body: form.body } : {}),
-      ...(form.labels.length > 0 ? { labels: form.labels } : {}),
-      ...(props.repo ? { repo: props.repo } : {}),
-      ...(form.workflow ? { workflow: form.workflow } : {}),
-      ...(form.scenario.trim() ? { scenario: form.scenario } : {}),
-    });
+    if (!off) void session.rehearse(sample);
   };
-  const old = s.rehearsed !== null && s.rehearsed.print !== print;
+  const old = s.rehearsed !== null && s.rehearsed.print !== stampOf(files, sample);
   return (
     <Card as="section" aria-label="Rehearse">
       <CardHeader
@@ -1405,7 +1464,7 @@ function Rehearse({
           <div data-stale={old || undefined} className="sf-fv__stack">
             {old && (
               <p className="sf-fx-note sf-s" data-s="stale" role="status">
-                <Icon name="warn" /> The files changed since this was rehearsed.
+                <Icon name="warn" /> The files or the task changed since this was rehearsed.
               </p>
             )}
             <Diagnostics
@@ -1428,17 +1487,33 @@ function Rehearse({
 type Route = { source: string; payload: string; labels: string[]; risk: string };
 const NO_ROUTE: Route = { source: "github.issue_labeled", payload: "{}", labels: [], risk: "" };
 const RISKS = ["low", "medium", "high"] as const;
+/** The test the form asks for as it stands, or null while the event can't be read. */
+export function routeOf(form: Route): Omit<ConfigTestFilterRequest, "overrides"> | null {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(form.payload);
+  } catch {
+    return null;
+  }
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
+  const risk = RISKS.find((r) => r === form.risk);
+  return {
+    source: form.source,
+    payload: payload as Record<string, unknown>,
+    workItem: { labels: form.labels, ...(risk ? { riskTier: risk } : {}) },
+  };
+}
 
 function Routing({
   props,
   session,
   s,
-  print,
+  files,
 }: {
   props: Props;
   session: ConfigSession;
   s: StudioState;
-  print: string;
+  files: Draft;
 }) {
   const [form, setForm] = useKept<Route>(keyOf("route", props.repo), NO_ROUTE);
   const [problem, setProblem] = useState<string | null>(null);
@@ -1446,24 +1521,12 @@ function Routing({
   const sources = [
     ...new Set([NO_ROUTE.source, ...props.workflows.flatMap((w) => w.intake.map((i) => i.source))]),
   ];
+  const request = routeOf(form);
   const start = () => {
-    let payload: unknown;
-    try {
-      payload = JSON.parse(form.payload);
-    } catch {
-      payload = null;
-    }
-    if (typeof payload !== "object" || payload === null || Array.isArray(payload))
-      return setProblem("The event has to be a JSON object.");
-    setProblem(null);
-    const risk = RISKS.find((r) => r === form.risk);
-    void session.route({
-      source: form.source,
-      payload: payload as Record<string, unknown>,
-      workItem: { labels: form.labels, ...(risk ? { riskTier: risk } : {}) },
-    });
+    setProblem(request ? null : "The event has to be a JSON object.");
+    if (request) void session.route(request);
   };
-  const old = s.routed !== null && s.routed.print !== print;
+  const old = s.routed !== null && s.routed.print !== stampOf(files, request);
   return (
     <Card as="section" aria-label="Test routing">
       <CardHeader
@@ -1516,7 +1579,7 @@ function Routing({
           <div className="sf-fv__stack" data-stale={old || undefined}>
             {old && (
               <p className="sf-fx-note sf-s" data-s="stale" role="status">
-                <Icon name="warn" /> The files changed since this was tested.
+                <Icon name="warn" /> The files or the event changed since this was tested.
               </p>
             )}
             <ul className="sf-fv__plain" aria-label="Intake">
@@ -1940,8 +2003,8 @@ function Files({
           )}
         </CardContent>
       </Card>
-      <Rehearse props={props} session={session} s={s} print={print} />
-      <Routing props={props} session={session} s={s} print={print} />
+      <Rehearse props={props} session={session} s={s} files={files} />
+      <Routing props={props} session={session} s={s} files={files} />
       <Presets
         presets={props.presets}
         off={offline}

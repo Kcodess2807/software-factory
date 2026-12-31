@@ -7,6 +7,7 @@ import * as fc from "fast-check";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { createKeep, KeepDrafts, keyOf } from "../src/components/factory/ThreadWorkspace.tsx";
 import {
   assemblePrompt,
   type Conflict,
@@ -20,6 +21,8 @@ import {
   promptTask,
   readIncludeList,
   readPrompt,
+  routeOf,
+  sampleOf,
   saveBlock,
   YamlConfigStudio,
 } from "../src/components/factory/YamlConfigStudio.tsx";
@@ -153,6 +156,7 @@ describe("saving", () => {
     await session.save("atomic", MODES);
     expect(server.saved.get("a.yaml")).toBe("theirs");
     expect(session.get().conflict).toEqual({
+      digest: sha(2),
       files: [{ path: "a.yaml", saved: "theirs" }],
     } satisfies Conflict);
     expect(session.get().buffers[0]?.content).toBe("mine");
@@ -166,6 +170,54 @@ describe("saving", () => {
     expect(server.saved.get("a.yaml")).toBe("mine");
   });
 
+  it("finds a save that landed before the validation, not only after it", async () => {
+    for (const look of ["validate", "reload"] as const) {
+      const server = fakeServer({ "a.yaml": "one" });
+      const session = await editing(server, "a.yaml", "mine");
+      server.outside("a.yaml", "theirs");
+      // Each of these reads the newer version. The edit was still made on the older one.
+      if (look === "reload") await session.load();
+      await session.validate();
+      expect(session.get().buffers[0]).toMatchObject({ base: "one", baseDigest: sha(1) });
+      await session.save("atomic", MODES);
+      expect(server.applied.at(-1)?.expectedDigest).toBe(sha(1));
+      expect(server.saved.get("a.yaml")).toBe("theirs");
+      expect(session.get().conflict?.files).toEqual([{ path: "a.yaml", saved: "theirs" }]);
+      await session.validate();
+      await session.save("atomic", MODES);
+      expect(server.saved.get("a.yaml")).toBe("theirs");
+
+      session.resolve("a.yaml", "mine");
+      await session.validate();
+      await session.save("atomic", MODES);
+      expect(server.saved.get("a.yaml")).toBe("mine");
+    }
+  });
+
+  it("never lets a file opened later vouch for one opened earlier", async () => {
+    const server = fakeServer({ "a.yaml": "one", "b.yaml": "b" });
+    const session = await editing(server, "a.yaml", "mine");
+    server.outside("a.yaml", "theirs");
+    await session.open("b.yaml");
+    session.edit("b.yaml", "bb");
+    await session.validate();
+    await session.save("atomic", MODES);
+    expect(server.applied).toHaveLength(0);
+    expect(session.get().conflict?.files.map((f) => f.path)).toEqual(["a.yaml"]);
+  });
+
+  it("reloads open files without an edit and leaves the edited ones", async () => {
+    const server = fakeServer({ "a.yaml": "one", "b.yaml": "b" });
+    const session = await editing(server, "a.yaml", "mine");
+    await session.open("b.yaml");
+    server.outside("b.yaml", "newer");
+    await session.load();
+    expect(session.get().buffers).toEqual([
+      { path: "a.yaml", base: "one", baseDigest: sha(1), content: "mine" },
+      { path: "b.yaml", base: "newer", baseDigest: sha(2), content: "newer" },
+    ]);
+  });
+
   it("asks for a new validation when only another file changed", async () => {
     const server = fakeServer({ "a.yaml": "one", "b.yaml": "b" });
     const session = await editing(server, "a.yaml", "two");
@@ -175,6 +227,10 @@ describe("saving", () => {
     expect(session.get().conflict).toBeNull();
     expect(session.get().said?.text).toContain("Validate again");
     expect(session.get().buffers[0]?.content).toBe("two");
+    // Its own file never moved, so nothing is left to settle
+    await session.validate();
+    await session.save("atomic", MODES);
+    expect(server.saved.get("a.yaml")).toBe("two");
   });
 
   it("looks before it writes on a server that compares nothing", async () => {
@@ -381,6 +437,69 @@ const props = (over: Partial<Props> = {}): Props => ({
 });
 const html = (over: Partial<Props> = {}) =>
   renderToStaticMarkup(createElement(YamlConfigStudio, props(over)));
+
+describe("results of a form that changed since", () => {
+  const sample = { title: "T", body: "", labels: ["ci"], workflow: "dev@1", scenario: "a: 1" };
+  const route = { source: "github.issue_labeled", payload: '{"a":1}', labels: ["ci"], risk: "low" };
+  const server = fakeServer({ "a.yaml": "one" });
+  async function markup(change: { sample?: object; route?: object; text?: string; repo?: string }) {
+    const session = createConfigSession(server.client);
+    await session.load();
+    await session.rehearse(sampleOf(sample, "acme/web"));
+    const asked = routeOf(route);
+    if (!asked) throw new Error("the event can't be read");
+    await session.route(asked);
+    if (change.text !== undefined) {
+      await session.open("a.yaml");
+      session.edit("a.yaml", change.text);
+    }
+    const keep = createKeep();
+    const repo = change.repo ?? "acme/web";
+    keep.write<unknown>(keyOf("config", repo), null, () => session);
+    keep.write<unknown>(keyOf("sample", repo), null, () => ({ ...sample, ...change.sample }));
+    keep.write<unknown>(keyOf("route", repo), null, () => ({ ...route, ...change.route }));
+    const out = renderToStaticMarkup(
+      createElement(
+        KeepDrafts,
+        { keep } as Parameters<typeof KeepDrafts>[0],
+        createElement(YamlConfigStudio, props({ tab: "yaml", client: server.client, repo })),
+      ),
+    );
+    return {
+      rehearsal: out.includes("The files or the task changed since this was rehearsed."),
+      routing: out.includes("The files or the event changed since this was tested."),
+    };
+  }
+
+  it("stands while nothing changed", async () => {
+    expect(await markup({})).toEqual({ rehearsal: false, routing: false });
+  });
+  it("is out of date after any change to the task", async () => {
+    for (const change of [
+      { title: "U" },
+      { body: "more" },
+      { labels: [] },
+      { workflow: "dev@2" },
+      { scenario: "a: 2" },
+    ])
+      expect(await markup({ sample: change })).toEqual({ rehearsal: true, routing: false });
+    expect((await markup({ repo: "acme/api" })).rehearsal).toBe(true);
+  });
+  it("is out of date after any change to the event, one that can't be read included", async () => {
+    for (const change of [
+      { source: "schedule.cron" },
+      { payload: '{"a":2}' },
+      { payload: "{" },
+      { labels: ["ci", "bug"] },
+      { risk: "high" },
+      { risk: "" },
+    ])
+      expect(await markup({ route: change })).toEqual({ rehearsal: false, routing: true });
+  });
+  it("is out of date after a change to the files", async () => {
+    expect(await markup({ text: "two" })).toEqual({ rehearsal: true, routing: true });
+  });
+});
 
 describe("the markup", () => {
   it("points a missing scanner at the pinned script and installs nothing itself", () => {

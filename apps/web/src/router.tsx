@@ -188,7 +188,7 @@ const runsRoute = createRoute({
 });
 
 /**
- * One run. `view` is one of its five views and `review` an approval open over it. `tab` opens the
+ * One run. `view` is one of its five views, and `review` an approval or `artifact` a text over it. `tab` opens the
  * older detail page, which links from the desktop app, notifications and bookmarks name.
  */
 const runRoute = createRoute({
@@ -196,14 +196,18 @@ const runRoute = createRoute({
   path: "/runs/$runId",
   validateSearch: (
     s: Record<string, unknown>,
-  ): { tab?: RunTab; view?: WorkspaceTab; review?: string } => {
+  ): { tab?: RunTab; view?: WorkspaceTab; review?: string; artifact?: string } => {
     const tab = oneOf(RUN_TABS, s.tab);
     if (tab) return { tab };
     const view = oneOf(
       WORKSPACE_TABS.map((t) => t.id),
       s.view,
     );
-    return { ...(view ? { view } : {}), ...(isId(s.review) ? { review: s.review } : {}) };
+    return {
+      ...(view ? { view } : {}),
+      ...(isId(s.review) ? { review: s.review } : {}),
+      ...(isId(s.artifact) ? { artifact: s.artifact } : {}),
+    };
   },
   component: RunScreen,
 });

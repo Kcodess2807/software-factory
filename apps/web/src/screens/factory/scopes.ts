@@ -89,16 +89,6 @@ export function reposOf(runs: RunsResponse, configured: readonly string[]): stri
   return [...new Set([...named.map(([repo]) => repo), ...configured])];
 }
 
-export type SurfacePath = "/threads" | "/inbox" | "/prs" | "/fleet" | "/guardrails" | "/setup";
-export const HOME: Record<Surface, SurfacePath> = {
-  threads: "/threads",
-  needs: "/inbox",
-  pulls: "/prs",
-  fleet: "/fleet",
-  guardrails: "/guardrails",
-  setup: "/setup",
-};
-
 const PLACES: readonly [Surface, RegExp][] = [
   ["needs", /^\/(?:inbox|findings|notifications)(?:\/|$)/],
   ["pulls", /^\/(?:prs|pulls)(?:\/|$)/],

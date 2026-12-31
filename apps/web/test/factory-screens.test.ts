@@ -14,6 +14,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
+import { DESTINATIONS } from "../src/components/factory/FactoryShell.tsx";
 import type { FactoryClient } from "../src/data/client.ts";
 import { FULL_CAPABILITIES } from "../src/data/client.ts";
 import type * as Shared from "../src/data/config-rehearse.ts";
@@ -31,18 +32,16 @@ import { readsOf, sendAction } from "../src/screens/factory/reads.ts";
 import {
   changeOf,
   hunksOf,
+  hunksOfFiles,
   lanesOf,
   missingScannerIn,
+  placeOf,
   reviewedOf,
+  shownChange,
+  shownText,
   stepsOf,
 } from "../src/screens/factory/run.ts";
-import {
-  HOME,
-  readFactoryFile,
-  reposOf,
-  scopesOf,
-  surfaceOf,
-} from "../src/screens/factory/scopes.ts";
+import { readFactoryFile, reposOf, scopesOf, surfaceOf } from "../src/screens/factory/scopes.ts";
 import { askGit } from "../src/workspace/desktop.ts";
 import { demoHost } from "../src/workspace/host.ts";
 import { launchMode, sessionTrust } from "../src/workspace/model.ts";
@@ -89,7 +88,10 @@ describe("routes", () => {
       "/org/audit",
     ])
       expect(paths).toContain(path);
-    for (const home of Object.values(HOME)) expect(paths).toContain(home);
+    for (const d of DESTINATIONS) {
+      expect(paths).toContain(d.href);
+      expect(surfaceOf(d.href, true)).toBe(d.id);
+    }
   });
 
   it("uses one router and the theme there already is", () => {
@@ -322,6 +324,55 @@ describe("one run", () => {
     expect(reviewed.bindsTo).not.toBe(approval.bindsTo);
   });
 
+  it("counts a change as read only while its lines are on screen", () => {
+    const change = changeOf(detailOf("r_a05"));
+    const hunks = hunksOfFiles([
+      { path: "a.ts", added: 1, removed: 0, diff: "@@ -1 +1,2 @@\n x\n+y\n" },
+    ]);
+    const shown = { data: hunks, error: null };
+    expect(shownChange(true, change, shown)).toBe(change?.revision.hash);
+    // Closed, still loading, failed, failed on a refresh, and a server that sends no lines
+    expect(shownChange(false, change, shown)).toBeNull();
+    expect(shownChange(true, change, { data: undefined, error: null })).toBeNull();
+    expect(shownChange(true, change, { data: undefined, error: "HTTP 500" })).toBeNull();
+    expect(shownChange(true, change, { data: hunks, error: "HTTP 500" })).toBeNull();
+    expect(shownChange(true, change, { data: [], error: null })).toBeNull();
+  });
+
+  it("counts a stored text as read only once that text itself has loaded", () => {
+    const ready = (hash: string, text = "# Plan") => ({
+      status: "ready" as const,
+      blob: { hash, mediaType: "text/markdown", text },
+    });
+    expect(shownText(true, "h2", ready("h2"))).toBe("h2");
+    expect(shownText(true, "h2", { status: "loading" })).toBeNull();
+    expect(shownText(true, "h2", { status: "failed", error: "gone" })).toBeNull();
+    // The new version's hash is there a moment before its text
+    expect(shownText(true, "h2", ready("h1"))).toBeNull();
+    expect(shownText(true, "h2", ready("h2", " "))).toBeNull();
+    expect(shownText(false, "h2", ready("h2"))).toBeNull();
+  });
+
+  it("opens an artifact without recording that it was read", () => {
+    const artifact = changeOf(detailOf("r_a05"))?.artifact;
+    if (!artifact) throw new Error("no change");
+    const { git: _, ...bare } = artifact;
+    expect(placeOf(artifact)).toBe("diff");
+    expect(placeOf({ ...bare, type: "text/spec" })).toBe("plan");
+    expect(placeOf({ ...bare, type: "sre/handoff" })).toBe("text");
+    const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+    const review = source("../src/screens/factory/review.tsx");
+    const click = review.slice(review.indexOf("onViewArtifact: ("), review.indexOf("onAct,\n"));
+    expect(click).toContain("placeOf");
+    expect(click).not.toMatch(/markViewed|recordDiffViewed|\bview\(/);
+    for (const [path, guard] of [
+      ["../src/screens/factory/RunScreen.tsx", 'shownChange(view === "diff", change, hunks)'],
+      ["../src/screens/PlanReviewScreen.tsx", 'shownText(view === "plan", plan?.hash, text)'],
+      ["../src/screens/run/ArtifactTab.tsx", "run.files.some((f) => f.diff)"],
+    ] as const)
+      expect(source(path)).toContain(guard);
+  });
+
   it("numbers hunks through all files, as the server does, and locks what is indivisible", () => {
     const hunks = hunksOf(
       [
@@ -456,6 +507,40 @@ describe("generated files", () => {
       // High risk always waits for a person
       expect(doc.spec.autonomy.scope.tiers).not.toContain("high");
     }
+  });
+
+  it("writes each file once when a template and the file extending it are both compiled", () => {
+    // This repository's own configuration, compiled as the server reports it
+    const path = "workflows/dev.issue-to-pr.yaml";
+    const saved = {
+      path,
+      content: readFileSync(new URL(`../../../.factory/${path}`, import.meta.url), "utf8"),
+    };
+    const [base] = workflows;
+    if (!base) throw new Error("no workflow");
+    const compiled = (version: number) => ({ ...base, name: "dev.issue-to-pr", version });
+    for (const order of [
+      [compiled(1), compiled(2)],
+      [compiled(2), compiled(1)],
+    ])
+      for (const level of [1, 2, 3, 4, 5] as const) {
+        const made = presetFiles(level, [saved], order);
+        if (!made.ok) throw new Error(made.error);
+        expect(made.files.map((f) => f.path)).toEqual([path]);
+        expect(parse(made.files[0]?.content ?? "").metadata.version).toBe(3);
+        const fresh = presetFiles(level, [], order);
+        expect(fresh.ok && fresh.files).toHaveLength(1);
+        expect(fresh.ok && parse(fresh.files[0]?.content ?? "").extends).toBe("dev.issue-to-pr@2");
+      }
+  });
+
+  it("never replaces another workflow's file that has the name", () => {
+    const other = {
+      path: "workflows/dev.yaml",
+      content: own.content.replace("name: dev", "name: x"),
+    };
+    const made = presetFiles(3, [other], workflows);
+    expect(made.ok && made.files.map((f) => f.path)).toEqual(["workflows/dev-v4.yaml"]);
   });
 
   it("extends a workflow that has no file, and says when a level doesn't apply", () => {

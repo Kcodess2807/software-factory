@@ -7,16 +7,21 @@ import type {
   RunDetailResponse,
 } from "@agentrail/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   ApprovalHashDrawerProps,
   Reviewed,
   ViewState,
 } from "../../components/factory/index.tsx";
 import { keyOf, useKept } from "../../components/factory/ThreadWorkspace.tsx";
+import { CodeBlock } from "../../components/ui/code-block.tsx";
+import { Dialog } from "../../components/ui/dialog.tsx";
+import { EmptyState } from "../../components/ui/empty-state.tsx";
+import { Loading, Skeleton } from "../../components/ui/skeleton.tsx";
 import type { Result } from "../../data/client.ts";
+import { useBlob } from "../../data/react.tsx";
 import { useFactoryData, useLoaded } from "./data.tsx";
-import { reviewedOf } from "./run.ts";
+import { placeOf, reviewedOf, shownText } from "./run.ts";
 import { isSlug } from "./scopes.ts";
 
 const NO_COMMENTS: readonly DiffLineComment[] = [];
@@ -26,7 +31,10 @@ const NO_HASHES: readonly string[] = [];
 export const useDiffComments = (runId: string) =>
   useKept<readonly DiffLineComment[]>(keyOf("diff-comments", runId), NO_COMMENTS);
 
-/** The versions this person has opened, as the server or this tab recorded them. */
+/**
+ * The versions this person has read, as the server or this tab recorded them, and how to add one.
+ * Add one only when its content is on screen (`shownChange`, `shownText`), never for a click.
+ */
 export function useViewed(runId: string): [ReadonlySet<string>, (hash: string) => void] {
   const { client } = useFactoryData();
   const recorded = useLoaded(`viewed:${runId}`, () =>
@@ -51,11 +59,11 @@ export function useReviewed(
   detail: RunDetailResponse | null,
   approval: ApprovalView | null,
   loading: boolean,
-): { reviewed: Reviewed | null; reset: () => void; view: (hash: string) => void } {
+): { reviewed: Reviewed | null; reset: () => void } {
   const [turn, setTurn] = useState(0);
   const [taken, take] = useState<{ key: string; reviewed: Omit<Reviewed, "viewed"> } | null>(null);
   const runId = detail?.run.id ?? "";
-  const [viewed, view] = useViewed(runId);
+  const [viewed] = useViewed(runId);
   const key = approval ? `${runId}|${approval.approvalId}|${turn}` : null;
   if (key && detail && approval && !loading && taken?.key !== key)
     take({ key, reviewed: reviewedOf(detail, approval) });
@@ -74,7 +82,6 @@ export function useReviewed(
       viewed: Boolean(shown?.length) && Boolean(shown?.every((b) => viewed.has(b.hash))),
     },
     reset: () => setTurn((n) => n + 1),
-    view,
   };
 }
 
@@ -105,8 +112,8 @@ export function useReviewProps(
   const navigate = useNavigate();
   const runId = detail?.run.id ?? "";
   const [diffComments] = useDiffComments(runId);
-  const { reviewed, reset, view } = useReviewed(detail, approval, state.loading);
-  const openRun = (id: string, search: { view?: "diff" } = {}) =>
+  const { reviewed, reset } = useReviewed(detail, approval, state.loading);
+  const openRun = (id: string, search: { view?: "diff"; artifact?: string } = {}) =>
     void navigate({ to: "/runs/$runId", params: { runId: id }, search });
   return {
     state,
@@ -122,10 +129,9 @@ export function useReviewProps(
     onConnect: (_, connection) =>
       void navigate({ to: "/connections", search: { connect: connection } }),
     onViewArtifact: (binding: Binding) => {
-      view(binding.hash);
-      const type = detail?.artifacts?.find((a) => a.hash === binding.hash)?.type;
-      if (type === "text/spec") void navigate({ to: "/runs/$runId/plan", params: { runId } });
-      else openRun(runId, { view: "diff" });
+      const place = placeOf(detail?.artifacts?.find((a) => a.hash === binding.hash));
+      if (place === "plan") void navigate({ to: "/runs/$runId/plan", params: { runId } });
+      else openRun(runId, place === "diff" ? { view: "diff" } : { artifact: binding.hash });
     },
     onAct,
     onReload: () => {
@@ -161,4 +167,44 @@ export function useAway(): {
         }
       : {}),
   };
+}
+
+/** An artifact that is neither a plan nor a change, as the text it was stored as. */
+export function ArtifactText({
+  runId,
+  hash,
+  name,
+  onClose,
+}: {
+  runId: string;
+  hash: string;
+  name: string;
+  onClose: () => void;
+}) {
+  const blob = useBlob(hash);
+  const [, markViewed] = useViewed(runId);
+  const shown = shownText(true, hash, blob);
+  useEffect(() => {
+    if (shown) markViewed(shown);
+  });
+  return (
+    <Dialog
+      open
+      className="sf-fsh__dialog"
+      width={820}
+      title={name}
+      description={hash}
+      onOpenChange={(open) => !open && onClose()}
+    >
+      {blob.status === "ready" ? (
+        <CodeBlock code={blob.blob.text} wrap maxHeight="60vh" />
+      ) : blob.status === "failed" ? (
+        <EmptyState title="It can't be shown" text={blob.error} />
+      ) : (
+        <Loading label={`Loading ${name}`}>
+          <Skeleton height={200} />
+        </Loading>
+      )}
+    </Dialog>
+  );
 }
