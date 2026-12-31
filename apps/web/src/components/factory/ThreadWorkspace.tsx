@@ -1685,6 +1685,19 @@ export function reconcile(edited: readonly Step[], live: readonly Step[]): Step[
   });
 }
 
+/**
+ * Changes the plan as the run stands now, and writes down only what the change was about. A step
+ * that has started is judged by the run, but what the person wrote about it stays as they wrote it.
+ */
+export function changeSteps(
+  edited: readonly Step[],
+  live: readonly Step[],
+  change: (steps: readonly Step[]) => readonly Step[],
+): Step[] {
+  const written = new Map(edited.map((s) => [s.id, s]));
+  return change(reconcile(edited, live)).map((s) => (isEditable(s) ? s : (written.get(s.id) ?? s)));
+}
+
 /** New names for steps that have started since, which the run will never carry. */
 export function lateNames(d: Pick<PlanDraft, "from" | "steps">, live: readonly Step[]): Step[] {
   const before = new Map(d.from.map((s) => [s.id, s.label]));
@@ -1971,7 +1984,7 @@ function PlanPanel({
     }));
   };
   const edit = (next: (steps: readonly Step[]) => readonly Step[], what: string) => {
-    change((d) => ({ ...d, steps: next(reconcile(d.steps, steps)) }));
+    change((d) => ({ ...d, steps: changeSteps(d.steps, steps, next) }));
     setSaid(what);
   };
   const move = (step: Step, to: number) => {
@@ -1991,7 +2004,11 @@ function PlanPanel({
       plannedMs: null,
       intervals: [],
     };
-    change((d) => ({ ...d, steps: [...reconcile(d.steps, steps), step], adding: "" }));
+    change((d) => ({
+      ...d,
+      steps: changeSteps(d.steps, steps, (all) => [...all, step]),
+      adding: "",
+    }));
     setSaid(`Added ${label}`);
   };
   const waiting = state.pending || saving.waiting || draft?.saved === true;
@@ -2404,11 +2421,6 @@ function PlanPanel({
                         ? "Finish or cancel what you are typing before you save."
                         : (hold ?? "Not saved. Saving replaces the version you reviewed.")}
               </p>
-              {saving.phase === "sent" && (
-                <Button size="sm" variant="ghost" onClick={saving.stopWaiting}>
-                  Don't wait
-                </Button>
-              )}
               {draft.saved && (
                 <Button
                   size="sm"
@@ -2439,6 +2451,14 @@ function PlanPanel({
                 }}
               >
                 Save plan
+              </Button>
+            </div>
+          )}
+          {saving.phase === "sent" && (
+            <div className="sf-fx-row">
+              <p className="sf-muted">A saved plan hasn't been confirmed yet.</p>
+              <Button size="sm" variant="ghost" onClick={saving.stopWaiting}>
+                Don't wait
               </Button>
             </div>
           )}

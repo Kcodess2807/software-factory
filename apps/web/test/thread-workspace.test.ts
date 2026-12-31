@@ -12,6 +12,7 @@ import {
   beginPlan,
   blockedAt,
   type ContextMeter,
+  changeSteps,
   clashes,
   composerKey,
   contextView,
@@ -650,6 +651,26 @@ describe("plan edits", () => {
     // The run took the same name, so nothing was lost
     const same = live.map((s) => ({ ...s, label: renamed[Number(s.id) - 1]?.label ?? s.label }));
     expect(lateNames({ from, steps: renamed }, same)).toEqual([]);
+  });
+
+  it("keeps reporting a late name through every other edit", () => {
+    const from = [step("1", { label: "Deploy" }), step("2"), step("3")];
+    const renamed = [step("1", { label: "Deploy staging" }), step("2"), step("3")];
+    const live = [{ ...started("1"), label: "Deploy" }, step("2"), step("3")];
+    const edits: ((all: readonly Step[]) => readonly Step[])[] = [
+      (all) => [...all, step("new-1")],
+      (all) => moveStep(all, "3", 1),
+      (all) => all.filter((s) => s.id !== "2"),
+      (all) => all.map((s) => (s.id === "2" ? { ...s, label: "Other" } : s)),
+    ];
+    let steps: readonly Step[] = renamed;
+    for (const edit of edits) {
+      steps = changeSteps(steps, live, edit);
+      expect(lateNames({ from, steps }, live).map((s) => s.label)).toEqual(["Deploy staging"]);
+    }
+    expect(steps.map((s) => s.id)).toEqual(["1", "3", "new-1"]);
+    // The run still decides what can move: nothing passes the step that started
+    expect(changeSteps(renamed, live, (all) => moveStep(all, "2", 0))).toEqual(renamed);
   });
 
   it("draws a step whatever its id is called", () => {
