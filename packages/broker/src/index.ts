@@ -51,7 +51,7 @@ export {
   publicJwks,
   SIGNING_ALG,
 } from "./keys.ts";
-export { type BrokerLease, leaseCap } from "./lease.ts";
+export { type BrokerLease, leaseCap, type StageBinding } from "./lease.ts";
 export type { OAuthError, OAuthErrorCode } from "./oauth.ts";
 export {
   ACCESS_TOKEN_TYPE,
@@ -70,7 +70,13 @@ export type {
   RunTokenErrorCode,
   VerifyRunTokenOptions,
 } from "./run-token.ts";
-export { claimsProblem, mintRunToken, RUN_TOKEN_TYP, verifyRunToken } from "./run-token.ts";
+export {
+  claimsProblem,
+  mintRunToken,
+  RUN_TOKEN_TYP,
+  readScope,
+  verifyRunToken,
+} from "./run-token.ts";
 export type {
   LeaseRenewal,
   RunRecord,

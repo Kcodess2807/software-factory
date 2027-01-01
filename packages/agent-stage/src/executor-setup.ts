@@ -11,7 +11,7 @@ import type { HarnessFactory } from "./executor-types.ts";
 import { REPO_DIR } from "./git.ts";
 import { defaultHarnessModel } from "./harnesses.ts";
 import { planOutputs } from "./outputs.ts";
-import { permissionPolicy } from "./permissions.ts";
+import { permissionPolicy, stageAccess } from "./permissions.ts";
 import {
   initialPrompt,
   MAX_INPUT_CHARS,
@@ -129,6 +129,16 @@ export async function run(this: Attempt): Promise<AgentStageOutcome> {
   );
   if (this.reason) return this.stopped();
   if (!prepared.ok) return this.failed(prepared.error);
+  if (stageAccess(request) === "read_only") {
+    // Keep fetches on the scoped proxy. Never let Git fall back to its fetch URL for pushes.
+    const disabled = await this.git?.(["remote", "set-url", "--push", "origin", "/dev/null"]);
+    if (disabled?.code !== 0)
+      return this.failed({
+        code: "git_failed",
+        message: "cannot disable git push",
+        retryable: false,
+      });
+  }
   const setup = await this.runSetup(sandbox, prepared.value);
   if (this.reason) return this.stopped();
   if (!setup.ok) return this.failed(setup.error);
@@ -175,7 +185,14 @@ export async function run(this: Attempt): Promise<AgentStageOutcome> {
   const spec = this.sessionSpec(prepared.value, configured.value, kind, modelProxyUrl);
   if (!spec.ok) return this.failed(spec.error);
   this.setStep("start harness session");
-  const started = await this.startSession(driver.value, spec.value);
+  const started = await this.startSession(driver.value, {
+    ...spec.value,
+    permissions: permissionPolicy(
+      request.agent.meta,
+      stageAccess(request),
+      request.profile?.spec.mcp,
+    ),
+  });
   if (this.reason) return this.stopped();
   if (!started.ok) return this.failed(started.error);
 
@@ -252,7 +269,7 @@ export function plan(this: Attempt): Step<{ factory: HarnessFactory; provider: C
   if (
     request.harness === "goose" &&
     outputs.value.some((o) => o.kind !== "change") &&
-    !gooseCanWrite(permissionPolicy(request.agent.meta, request.permissions))
+    !gooseCanWrite(permissionPolicy(request.agent.meta, stageAccess(request)))
   ) {
     return fail(
       "invalid_request",
@@ -285,7 +302,7 @@ export function plan(this: Attempt): Step<{ factory: HarnessFactory; provider: C
     if (!request.pushRef.startsWith(prefix) || request.pushRef.length === prefix.length) {
       return fail("invalid_request", `pushRef ${request.pushRef} is not under ${prefix}`, false);
     }
-    if (request.permissions !== "workspace_write") {
+    if (stageAccess(request) !== "workspace_write") {
       return fail("invalid_request", "a read-only stage can't have a pushRef", false);
     }
   }
@@ -422,6 +439,8 @@ export async function createSandbox(
     labels: {
       "io.agentrail.run": request.runId,
       "io.agentrail.stage": request.stage.id,
+      "io.agentrail.repo": request.repo.slug,
+      "io.agentrail.access": stageAccess(request),
       "io.agentrail.attempt": String(request.stage.attempt),
     },
   });

@@ -1,7 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { type AgentStageDeps, bindMcpSandbox, gatewayMcpServers } from "@agentrail/agent-stage";
+import {
+  type AgentStageDeps,
+  bindMcpSandbox,
+  gatewayMcpServers,
+  stageAccess,
+} from "@agentrail/agent-stage";
 import {
   type AllowedServer,
   type Broker,
@@ -16,6 +21,7 @@ import {
   keyResolver,
   mintRunToken,
   publicJwks,
+  readScope,
   requiredConnections,
   type SigningKey,
   serve,
@@ -27,6 +33,7 @@ import type { Fence } from "@agentrail/core";
 import {
   type GatewayDeployment,
   type GatewayHostPin,
+  type GatewayPiiPolicy,
   listGatewayTools,
   RetryableGatewayStartError,
   superviseGateway,
@@ -74,6 +81,7 @@ export type McpUpstream = UpstreamResource & {
 };
 
 export type McpWireOptions = {
+  pii?: GatewayPiiPolicy;
   stateDir: string;
   team: string;
   /** The team coordinator's stable node ID. For solo mode use the state directory identity. */
@@ -106,6 +114,9 @@ export type McpWireOptions = {
   /** Epoch milliseconds, as in the dispatcher. */
   now?: () => number;
 };
+
+type McpAttemptRequest = Pick<AgentStageRequest, "runId" | "profile"> &
+  Partial<Pick<AgentStageRequest, "stage" | "permissions" | "outputs" | "repo">>;
 
 export type McpAttemptLease = {
   id: string;
@@ -319,6 +330,7 @@ export async function wireMcp(options: McpWireOptions) {
         deployment: {
           port: 8080,
           ...targets,
+          ...(options.pii && { pii: options.pii }),
           coordinator: {
             issuer: RUN_ISSUER,
             audience: AUDIENCE,
@@ -391,11 +403,16 @@ export async function wireMcp(options: McpWireOptions) {
         );
       }),
     ]);
-    tlsFront = await openMcpTlsFront(temporary, hostPort, async (token, drain) => {
-      if (!enterLane) return () => {};
-      const binding = [...bindings.values()].find((b) => b.token === token);
-      return binding ? enterLane(binding.leaseId, "mcp_gateway", drain) : undefined;
-    });
+    tlsFront = await openMcpTlsFront(
+      temporary,
+      hostPort,
+      async (token, drain) => {
+        if (!enterLane) return () => {};
+        const binding = [...bindings.values()].find((b) => b.token === token);
+        return binding ? enterLane(binding.leaseId, "mcp_gateway", drain) : undefined;
+      },
+      options.pii,
+    );
     checkGateway();
     ready = true;
     const gateway = { port: tlsFront.port, serverName: tlsFront.serverName, caPem: tlsFront.caPem };
@@ -489,7 +506,7 @@ export async function wireMcp(options: McpWireOptions) {
       connectionHandler({ ...connectionHost, authorize: options.connections.authorize });
 
     async function openAttempt(
-      request: Pick<AgentStageRequest, "runId" | "profile">,
+      request: McpAttemptRequest,
       fence: McpAttemptLease,
       signal?: AbortSignal,
       currentExpiry?: () => Promise<number>,
@@ -497,6 +514,7 @@ export async function wireMcp(options: McpWireOptions) {
       const grants = request.profile?.spec.mcp;
       if (!grants?.length) return undefined;
       checkGateway(signal);
+      const access = stageAccess(request);
       const subject = typeof actor === "function" ? actor(request) : actor;
       const allowed: Record<string, AllowedServer> = Object.create(null);
       for (const { server, tools } of grants) {
@@ -504,7 +522,11 @@ export async function wireMcp(options: McpWireOptions) {
         const deployed = selected.get(server);
         if (!upstream || !deployed || allowed[server] || tools.some((tool) => !deployed.has(tool)))
           throw new Error("MCP profile exceeds the gateway deployment");
-        allowed[server] = { resource: upstream.resource, scopes: upstream.scopes, tools };
+        allowed[server] = {
+          resource: upstream.resource,
+          scopes: access === "read_only" ? upstream.scopes.filter(readScope) : upstream.scopes,
+          tools,
+        };
       }
       const personal = await requesterSubject(
         request.runId,
@@ -519,6 +541,14 @@ export async function wireMcp(options: McpWireOptions) {
       const startedAt = Math.min(Math.floor(fence.grantedAt / 1_000), cap - 601);
       const lease = {
         id: fence.id,
+        runId: request.runId,
+        stageAccess: access,
+        ...(request.stage &&
+          request.repo && {
+            stageId: request.stage.id,
+            attempt: request.stage.attempt,
+            repo: request.repo.slug,
+          }),
         startedAt,
         expiresAt: Math.min(cap, Math.floor(fence.expiresAt / 1_000)),
         timeLimitSeconds: cap - startedAt - 600,
@@ -573,7 +603,20 @@ export async function wireMcp(options: McpWireOptions) {
       }
       const binding = { host: authority, name: `mcp:${randomUUID()}` };
       bindings.set(binding.name, { binding, token, runId: request.runId, leaseId: lease.id });
-      const bindSandbox = (spec: SandboxSpec) => bindMcpSandbox(spec, binding);
+      const bindSandbox = (spec: SandboxSpec) => {
+        if (lease.stageId !== undefined || spec.labels?.["io.agentrail.run"] !== undefined) {
+          if (
+            !lease.stageId ||
+            spec.labels?.["io.agentrail.run"] !== lease.runId ||
+            spec.labels["io.agentrail.stage"] !== lease.stageId ||
+            spec.labels["io.agentrail.attempt"] !== String(lease.attempt) ||
+            spec.labels["io.agentrail.repo"] !== lease.repo ||
+            spec.labels["io.agentrail.access"] !== lease.stageAccess
+          )
+            throw new SandboxError("invalid", "MCP lease does not belong to this stage");
+        }
+        return bindMcpSandbox(spec, binding);
+      };
       return {
         mcpServers,
         bindSandbox,
@@ -842,7 +885,7 @@ function withoutAuthorize(input: {
 
 /** A worker's lease as the dispatcher recorded it, when the lease's access is opened. */
 export type RemoteMcpLease = {
-  request: Pick<AgentStageRequest, "runId" | "profile">;
+  request: McpAttemptRequest;
   leaseId: string;
   /** Epoch ms: when the dispatcher granted it, its deadline now, and its hard cap. */
   grantedAt: number;
@@ -872,10 +915,20 @@ export function remoteMcpAccess(
     if (!opened) return undefined;
     try {
       const authority = new URL(opened.mcpServers.gateway ?? "http://invalid").host;
-      // The token is held only behind its binding: ask for it as this host's egress gateway would.
+      const { request } = lease;
       const bound = opened.bindSandbox({
         ttlMs: 1_000,
         network: { mode: "allowlist", allow: [authority] },
+        ...(request.stage &&
+          request.repo && {
+            labels: {
+              "io.agentrail.run": request.runId,
+              "io.agentrail.stage": request.stage.id,
+              "io.agentrail.attempt": String(request.stage.attempt),
+              "io.agentrail.repo": request.repo.slug,
+              "io.agentrail.access": stageAccess(request),
+            },
+          }),
       });
       const binding = bound.secretBindings?.find(({ host }) => host === authority);
       const token = binding && (await mcp.resolveSecret(binding));

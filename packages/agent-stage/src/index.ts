@@ -44,7 +44,7 @@ export {
   QUESTION_FILE,
   type QuestionOutput,
 } from "./outputs.ts";
-export { ASK_TOOL, permissionPolicy, READ_ONLY_TOOLS } from "./permissions.ts";
+export { ASK_TOOL, permissionPolicy, READ_ONLY_TOOLS, stageAccess } from "./permissions.ts";
 export {
   commitMessage,
   followUpPrompt,

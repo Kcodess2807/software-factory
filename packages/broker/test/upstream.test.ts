@@ -9,6 +9,7 @@ import {
   TRACKER,
   UPSTREAM_AS,
   WIKI,
+  WRITE_STAGE,
 } from "./support.ts";
 
 const TRACKER_GRANT = { issuer: UPSTREAM_AS, subject: BOT, resource: TRACKER };
@@ -75,6 +76,7 @@ describe("refresh tokens stay in the broker", () => {
   it("uses separate tokens for separate scopes and resources", async () => {
     const world = await createWorld();
     const run = await world.startRun({
+      ...WRITE_STAGE,
       allowed: {
         tracker: { resource: TRACKER, tools: ["x"], scopes: ["issues:read", "issues:write"] },
         wiki: { resource: WIKI, tools: ["y"], scopes: ["pages:read"] },

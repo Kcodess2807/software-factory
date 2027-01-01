@@ -334,13 +334,10 @@ describe("triage", () => {
     const [turn] = await fake.recorded();
     if (!turn) throw new Error("no turn recorded");
     const allowed = turn.args.slice(turn.args.indexOf("--allowedTools") + 1);
-    expect(allowed.slice(0, 9)).toEqual([
+    expect(allowed.slice(0, 6)).toEqual([
       "Read",
       "Glob",
       "Grep",
-      "Bash(git log *)",
-      "Bash(git show *)",
-      "Bash(git grep *)",
       "Write(./.factory-out/**)",
       "Edit(./.factory-out/**)",
       "mcp__factory__ask",
@@ -437,6 +434,30 @@ describe("triage", () => {
     expectCleanedUp();
   });
 
+  test("a non-change output narrows write permission before the session starts", async () => {
+    const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const fake = await triageHarness([
+      {
+        prompt: HEADINGS.workItem,
+        stdout: "claude/simple.jsonl",
+        run: `test "$(git remote get-url --push origin)" = /dev/null && ${writeOutput(triage, "triage.json")}`,
+      },
+    ]);
+    const executor = createAgentStageExecutor(deps(fake.factory));
+    const request = triageRequest({ permissions: "workspace_write" });
+    const refused = await executor.run(
+      { ...request, pushRef: "refs/heads/factory/r_test1/triage" },
+      hooks(),
+    );
+    expect(refused).toMatchObject({ kind: "failed", error: { code: "invalid_request" } });
+    expect(proxy.opened).toHaveLength(0);
+    kind(await executor.run(request, hooks()), "submitted");
+    expect(proxy.opened[0]?.pushRefs).toEqual([]);
+    const [turn] = await fake.recorded();
+    expect(turn?.args).toContain("--allowedTools");
+    expect(turn?.args).not.toContain("Bash(git log *)");
+  });
+
   test("fails the attempt when the agent pushes from a read-only stage", async () => {
     const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
     const fake = await fakeHarness({
@@ -446,7 +467,7 @@ describe("triage", () => {
         {
           prompt: HEADINGS.workItem,
           stdout: "claude/simple.jsonl",
-          run: `${writeOutput(triage, "triage.json")} && git commit -q --allow-empty -m sneaky && (git push -q origin HEAD:refs/heads/main || true)`,
+          run: `${writeOutput(triage, "triage.json")} && git commit -q --allow-empty -m sneaky && (git push -q "$(git remote get-url origin)" HEAD:refs/heads/main || true)`,
         },
       ],
     });
@@ -1197,7 +1218,7 @@ describe("a pull request head (#380)", () => {
       {
         prompt: "inspecting a pull request",
         stdout: "claude/simple.jsonl",
-        run: `${writeOutput(triage, "triage.json")} && { git rev-parse HEAD; git cat-file -e ${forge.baseSha} && echo base-present; git diff --name-only ${forge.baseSha}...HEAD; } > ${JSON.stringify(probe)} && git commit -q --allow-empty -m sneaky && (git push -q origin +HEAD:refs/heads/main || true)`,
+        run: `${writeOutput(triage, "triage.json")} && { git rev-parse HEAD; git cat-file -e ${forge.baseSha} && echo base-present; git diff --name-only ${forge.baseSha}...HEAD; } > ${JSON.stringify(probe)} && git commit -q --allow-empty -m sneaky && (git push -q "$(git remote get-url origin)" +HEAD:refs/heads/main || true)`,
       },
     ]);
     const outcome = kind(

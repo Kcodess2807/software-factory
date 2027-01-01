@@ -1,6 +1,7 @@
 import { X509Certificate } from "node:crypto";
 import { type McpGrant, validateRef } from "@agentrail/contracts";
 import { parseDocument, stringify } from "yaml";
+import { safeRepoIdentifier } from "./pii-redact.ts";
 
 export const GATEWAY_CONFIG_PATH = "/etc/agentgateway/config.yaml";
 export const GATEWAY_SIGNING_KEY_PATH = "/run/sf/gateway-client.pem";
@@ -19,8 +20,14 @@ export interface GatewayUpstream {
   readonly caBundlePem?: string;
 }
 
+/** Enforced at the coordinator TLS boundary, outside the container's YAML. */
+export interface GatewayPiiPolicy {
+  readonly safeRepoIdentifiers?: readonly string[];
+}
+
 /** Trusted deployment input. The coordinator supplies validated profile grants. */
 export interface GatewayDeployment {
+  readonly pii?: GatewayPiiPolicy;
   readonly port: number;
   readonly grants: readonly (Readonly<Omit<McpGrant, "tools">> & {
     readonly tools: readonly string[];
@@ -83,6 +90,9 @@ function validCaBundle(pem: string): boolean {
 
 function configFor(input: GatewayDeployment): GatewayResult<unknown, "invalid_deployment"> {
   const { port, grants, upstreams, coordinator, broker } = input;
+  const safe = input.pii?.safeRepoIdentifiers;
+  if (safe !== undefined && (!Array.isArray(safe) || !safe.every(safeRepoIdentifier)))
+    return { ok: false, error: { code: "invalid_deployment", path: "pii.safeRepoIdentifiers" } };
   const tokenEndpoint = httpUrl(broker.tokenEndpoint);
   if (
     !Number.isInteger(port) ||

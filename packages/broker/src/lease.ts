@@ -1,5 +1,16 @@
+import type { StageAccessMode } from "@agentrail/contracts";
+
+/** The coordinator's resolved authority, independent of any grant the agent requests. */
+export interface StageBinding {
+  readonly runId: string;
+  readonly stageId: string;
+  readonly attempt: number;
+  readonly repo: string;
+  readonly stageAccess: StageAccessMode;
+}
+
 /** ADR-0018. Times are epoch seconds, durations are seconds. */
-export interface BrokerLease {
+export interface BrokerLease extends Partial<StageBinding> {
   /** Opaque fence supplied by the coordinator, including its generation. */
   readonly id: string;
   /** Current lease deadline. Renewal may advance it up to the hard cap. */

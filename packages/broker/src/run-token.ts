@@ -1,6 +1,6 @@
 import { errors, type JWTPayload, jwtVerify, SignJWT } from "jose";
 import { type KeyResolver, SIGNING_ALG, type SigningKey } from "./keys.ts";
-import { type BrokerLease, leaseCap, validLeaseId } from "./lease.ts";
+import { type BrokerLease, leaseCap, type StageBinding, validLeaseId } from "./lease.ts";
 import { err, ok, type Result } from "./result.ts";
 
 /**
@@ -9,7 +9,8 @@ import { err, ok, type Result } from "./result.ts";
  * that run may do. It is the only credential an agent's traffic ever carries,
  * and it is useless anywhere but the gateway it was minted for.
  */
-export interface RunTokenClaims {
+export interface RunTokenClaims extends Partial<Omit<StageBinding, "runId">> {
+  readonly stageAccess: StageBinding["stageAccess"];
   readonly iss: string;
   /** `run:<run id>` */
   readonly sub: string;
@@ -54,7 +55,7 @@ const TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
 const SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 
-export interface MintRunTokenInput {
+export interface MintRunTokenInput extends Partial<StageBinding> {
   readonly issuer: string;
   readonly audience: string;
   readonly runId: string;
@@ -86,6 +87,14 @@ export async function mintRunToken(
   if (input.lease && (input.lease.startedAt > now || input.lease.expiresAt <= now))
     throw new TypeError("lease is not active");
   const exp = Math.min(now + input.ttlSeconds, input.lease ? leaseCap(input.lease) : Infinity);
+  const { lease } = input;
+  for (const field of ["runId", "stageId", "attempt", "repo", "stageAccess"] as const) {
+    if (lease?.[field] !== undefined && input[field] !== undefined && lease[field] !== input[field])
+      throw new TypeError("stage binding differs from lease");
+  }
+  const stageId = input.stageId ?? lease?.stageId;
+  const repo = input.repo ?? lease?.repo;
+  const attempt = input.attempt ?? lease?.attempt;
   const claims: RunTokenClaims = {
     iss: input.issuer,
     sub: `run:${input.runId}`,
@@ -96,6 +105,11 @@ export async function mintRunToken(
     ...(input.lease && { lease_id: input.lease.id }),
     jti: input.jti ?? crypto.randomUUID(),
     run_id: input.runId,
+    // A run without stage metadata (e.g. a connection probe) never acquires write access.
+    stageAccess: input.stageAccess ?? lease?.stageAccess ?? "read_only",
+    ...(stageId !== undefined && { stageId }),
+    ...(attempt !== undefined && { attempt }),
+    ...(repo !== undefined && { repo }),
     team: input.team,
     profile: input.profile,
     act: { sub: input.actor ?? `bot:${input.team}` },
@@ -117,6 +131,7 @@ export type RunTokenErrorCode =
   | "wrong_audience"
   | "expired"
   | "not_yet_valid"
+  | "stage_mismatch"
   | "bad_claims";
 
 export interface RunTokenError {
@@ -125,6 +140,8 @@ export interface RunTokenError {
 }
 
 export interface VerifyRunTokenOptions {
+  /** Trusted consumer context, including the access required for this lease (write for push). */
+  readonly expected?: StageBinding;
   readonly issuer: string;
   readonly audience: string;
   readonly keys: KeyResolver;
@@ -164,6 +181,16 @@ export async function verifyRunToken(
   }
   const problem = claimsProblem(payload);
   if (problem !== undefined) return err({ code: "bad_claims", detail: problem });
+  const expected = options.expected;
+  if (
+    expected &&
+    (expected.runId !== payload.run_id ||
+      expected.stageId !== payload.stageId ||
+      expected.repo !== payload.repo ||
+      expected.attempt !== payload.attempt ||
+      expected.stageAccess !== payload.stageAccess)
+  )
+    return err({ code: "stage_mismatch", detail: "run token does not match the stage lease" });
   return ok(payload as unknown as RunTokenClaims);
 }
 
@@ -187,6 +214,24 @@ function classify(cause: unknown): RunTokenError {
   return { code: "malformed", detail: "not a JWT" };
 }
 
+/** Unknown OAuth scopes and opaque tools need a write-capable stage. */
+export function readScope(scope: string): boolean {
+  return !mutatingName(scope) && /^(?:read|[a-z0-9_-]+[.:]read|read:[a-z0-9_-]+)$/.test(scope);
+}
+
+function mutatingName(name: string): boolean {
+  return /(?:^|[.:_-])(?:write|push|admin|delete|edit|update|create|mutate|post|merge|commit|publish)(?:$|[.:_-])/i.test(
+    name,
+  );
+}
+
+function readTool(tool: string): boolean {
+  return (
+    !mutatingName(tool) &&
+    /^(?:read|get|list|search|find|show|describe|fetch|lookup)(?:[._-][a-z0-9_-]+)?$/i.test(tool)
+  );
+}
+
 /** Returns what is wrong with the claims' shape, or undefined when they are well formed. */
 export function claimsProblem(claims: unknown): string | undefined {
   if (!isRecord(claims)) return "claims must be an object";
@@ -197,6 +242,28 @@ export function claimsProblem(claims: unknown): string | undefined {
     if (!Number.isSafeInteger(claims[name])) return `${name} must be an integer`;
   }
   if ((claims.exp as number) <= (claims.nbf as number)) return "exp must be after nbf";
+  if (claims.stageAccess !== "read_only" && claims.stageAccess !== "workspace_write")
+    return "invalid stage access";
+  if (
+    claims.stageId !== undefined &&
+    (!isNonEmptyString(claims.stageId) || !RUN_ID.test(claims.stageId))
+  )
+    return "invalid stage id";
+  if (
+    claims.stageAccess === "workspace_write" ||
+    claims.repo !== undefined ||
+    claims.attempt !== undefined
+  ) {
+    if (
+      !claims.stageId ||
+      !Number.isSafeInteger(claims.attempt) ||
+      (claims.attempt as number) < 1 ||
+      !isNonEmptyString(claims.repo) ||
+      !/^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/.test(claims.repo) ||
+      claims.repo.split("/").some((part) => part === "." || part === "..")
+    )
+      return "incomplete stage binding";
+  }
   const runId = claims.run_id as string;
   if (claims.lease_id !== undefined && !validLeaseId(claims.lease_id)) return "invalid lease id";
   if (!RUN_ID.test(runId)) return "run_id has unsupported characters";
@@ -217,6 +284,11 @@ export function claimsProblem(claims: unknown): string | undefined {
     resources.add(server.resource);
     if (!isStringArray(server.tools, TOOL_NAME)) return `allowed.${name}.tools is malformed`;
     if (!isStringArray(server.scopes, SCOPE_TOKEN)) return `allowed.${name}.scopes is malformed`;
+    if (
+      claims.stageAccess === "read_only" &&
+      (!server.tools.every(readTool) || !server.scopes.length || !server.scopes.every(readScope))
+    )
+      return "read-only stage requires read tools and explicit read scopes";
     if (server.subject !== undefined && !isNonEmptyString(server.subject))
       return `allowed.${name}.subject is malformed`;
   }

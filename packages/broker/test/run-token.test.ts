@@ -19,6 +19,7 @@ import {
   READ_ONLY,
   TRACKER,
   tamper,
+  WRITE_STAGE,
 } from "./support.ts";
 
 const NOW = 1_800_000_000;
@@ -64,6 +65,39 @@ describe("run token", () => {
     expect(result.value.aud).toBe(GATEWAY_AUDIENCE);
     expect(result.value.exp - result.value.iat).toBe(600);
     expect(result.value.allowed.tracker?.tools).toEqual(["read_issue"]);
+  });
+
+  it("requires a complete write binding and refuses overrides of a scoped lease", async () => {
+    const { key, keys } = await setup();
+    const input = baseInput();
+    const expected = { ...WRITE_STAGE, runId: input.runId };
+    const lease = { ...expected, id: "implement-1", startedAt: NOW, expiresAt: NOW + 60 };
+    const minted = await mintRunToken(key, { ...input, lease });
+    expect(minted.claims).toMatchObject({ ...WRITE_STAGE, lease_id: lease.id });
+    expect(
+      (
+        await verifyRunToken(minted.token, {
+          issuer: input.issuer,
+          audience: input.audience,
+          now: NOW,
+          keys,
+          expected,
+        })
+      ).ok,
+    ).toBe(true);
+    for (const override of [
+      { runId: "another" },
+      { repo: "other/repo" },
+      { attempt: 2 },
+      { stageId: "other" },
+      { stageAccess: "read_only" as const },
+    ])
+      await expect(mintRunToken(key, { ...input, lease, ...override })).rejects.toThrow(
+        "differs from lease",
+      );
+    await expect(mintRunToken(key, { ...input, stageAccess: "workspace_write" })).rejects.toThrow(
+      "incomplete stage binding",
+    );
   });
 
   it("is rejected the second it expires, with no leeway", async () => {
@@ -165,6 +199,19 @@ describe("run token", () => {
     const { key, verify } = await setup();
     const good = payloadOf((await mintRunToken(key, baseInput())).token);
     const broken: Record<string, unknown>[] = [
+      { ...good, stageAccess: undefined },
+      { ...good, stageAccess: "other" },
+      { ...good, stageAccess: "workspace_write" },
+      { ...good, stageId: "" },
+      { ...good, stageId: "review", repo: "team/repo", attempt: 0 },
+      {
+        ...good,
+        allowed: { tracker: { resource: TRACKER, tools: ["write_issue"], scopes: ["read"] } },
+      },
+      {
+        ...good,
+        allowed: { tracker: { resource: TRACKER, tools: ["read_issue"], scopes: ["repo:admin"] } },
+      },
       { ...good, allowed: undefined },
       { ...good, allowed: [] },
       { ...good, allowed: { tracker: { resource: TRACKER, tools: "read_issue", scopes: [] } } },
@@ -245,6 +292,7 @@ function validClaims() {
     nbf: NOW,
     jti: "j",
     run_id: "r_1",
+    stageAccess: "read_only",
     team: "acme",
     profile: "p",
     act: { sub: "bot:acme" },

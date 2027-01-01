@@ -1,0 +1,172 @@
+import { Transform } from "node:stream";
+import type { GatewayPiiPolicy } from "./config.ts";
+
+const MASK = "[REDACTED]";
+const SECRET_KEY =
+  /^(?:authorization|bearer|(?:x[-_])?api[-_]?key|(?:access[-_]?|refresh[-_]?|auth[-_]?|api[-_]?)?token)$/i;
+const CREDENTIAL =
+  /\b(?:bearer\s+|(?:x[-_])?api[-_]?(?:key|token)["']?\s*[:=]\s*["']?)[^\s"',;<>]+|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[a-z0-9_.-]+/gi;
+const EMAIL = /(?<![\w.+%-])[\w.!#$%&'*+/=?^`{|}~-]{1,64}@[\w-]+(?:\.[\w-]+)+/g;
+const SSN = /(?<!\d)\d{3}([- ]?)\d{2}\1\d{4}(?!\d)/g;
+// Match standard groups separately so an adjacent SSN or phone never becomes part of a card.
+const CARD = /(?<!\d)(?:\d{13,19}|\d{4}([ -])\d{4}\1\d{4}\1\d{4}|\d{4}([ -])\d{6}\2\d{5})(?!\d)/g;
+const PHONE =
+  /(?<!\d)(?:\+\d(?:[ ().-]?\d){7,14}|(?:\+?1[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4})(?!\d)/g;
+
+function luhn(number: string): boolean {
+  const digits = number.replaceAll(/\D/g, "");
+  let sum = 0;
+  for (let i = 0; i < digits.length; i++) {
+    let digit = Number(digits[digits.length - 1 - i]);
+    if (i % 2) digit *= 2;
+    sum += digit > 9 ? digit - 9 : digit;
+  }
+  return sum % 10 === 0;
+}
+
+function scrub(text: string): string {
+  return text
+    .replace(CREDENTIAL, MASK)
+    .replace(EMAIL, MASK)
+    .replace(SSN, MASK)
+    .replace(CARD, (candidate) => (luhn(candidate) ? MASK : candidate))
+    .replace(PHONE, MASK);
+}
+
+/** Only exact, non-secret owner/repository identifiers can be exempted from phone matching. */
+export function safeRepoIdentifier(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*$/i.test(value) &&
+    value.replace(CREDENTIAL, MASK).replace(SSN, MASK).replace(CARD, MASK) === value
+  );
+}
+
+export function createPiiRedactor(policy: GatewayPiiPolicy = {}) {
+  const allow = new Set(policy.safeRepoIdentifiers ?? []);
+  if (![...allow].every(safeRepoIdentifier))
+    throw new TypeError("invalid safe repository identifier");
+  const text = (value: string) => (allow.has(value) ? value : scrub(value));
+
+  function redact(value: unknown): unknown {
+    if (typeof value === "string") return text(value);
+    if (typeof value === "number") {
+      // JSON may already have rounded a card number beyond Number.MAX_SAFE_INTEGER.
+      return (Number.isInteger(value) && !Number.isSafeInteger(value)) ||
+        scrub(String(value)) !== String(value)
+        ? MASK
+        : value;
+    }
+    if (!value || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map(redact);
+    const result: Record<string, unknown> = Object.create(null);
+    for (const [key, item] of Object.entries(value)) {
+      const safeKey = text(key);
+      if (Object.hasOwn(result, safeKey)) throw new Error("ambiguous redacted keys");
+      result[safeKey] = SECRET_KEY.test(key) ? MASK : redact(item);
+    }
+    return result;
+  }
+
+  function rpc(message: unknown): unknown {
+    if (Array.isArray(message)) return message.map(rpc);
+    if (!message || typeof message !== "object") return redact(message);
+    // Keep JSON-RPC correlation IDs intact. Free-form keys and nested IDs are payload data.
+    const { id, ...body } = message as Record<string, unknown>;
+    const safe = redact(body) as Record<string, unknown>;
+    if (typeof id === "string" && text(id) !== id) throw new Error("sensitive RPC identifier");
+    if (typeof id === "string" || typeof id === "number" || id === null) safe.id = id;
+    return safe;
+  }
+
+  function json(value: string): string {
+    return JSON.stringify(rpc(JSON.parse(value)));
+  }
+
+  function event(lines: string[]): string {
+    const data: string[] = [];
+    const output: string[] = [];
+    for (const line of lines) {
+      if (line === "data" || line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+      else output.push(text(line));
+    }
+    if (data.length) {
+      const value = data.join("\n");
+      // MCP transports JSON-RPC. Plain-text keepalives must not acquire JSON quoting.
+      const safe = /^\s*[[{"]/.test(value) ? json(value) : text(value);
+      for (const line of safe.split("\n")) output.push(`data: ${line}`);
+    }
+    return `${output.join("\n")}\n\n`;
+  }
+
+  /** Reassemble UTF-8 and JSON escapes before matching. Flush each SSE event immediately. */
+  function stream(format: "json" | "sse" | "text"): Transform {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let pending = "";
+    let lines: string[] = [];
+    let afterCR = false;
+    let bytes = 0;
+    // Same per-message budget as the gateway's tools/list probe. SSE streams can stay open.
+    const checkSize = (length: number) => {
+      if (length > 1024 * 1024) throw new Error("MCP message too large");
+    };
+    function consume(chunk: string, end: boolean) {
+      if (format !== "sse") {
+        bytes += Buffer.byteLength(chunk);
+        checkSize(bytes);
+        pending += chunk;
+        if (end && pending)
+          filter.push(
+            format === "json" || /^\s*[[{"]/.test(pending) ? json(pending) : text(pending),
+          );
+        return;
+      }
+      // Scan each chunk once. A CR at a chunk boundary may be half of a CRLF.
+      if (!chunk) return;
+      if (afterCR && chunk.startsWith("\n")) chunk = chunk.slice(1);
+      afterCR = chunk.endsWith("\r");
+      let start = 0;
+      for (const match of chunk.matchAll(/\r\n|\r|\n/g)) {
+        const part = chunk.slice(start, match.index);
+        start = match.index + match[0].length;
+        const line = pending + part;
+        pending = "";
+        if (line) {
+          bytes += Buffer.byteLength(part) + 1;
+          checkSize(bytes);
+          lines.push(line);
+        } else {
+          if (lines.length) filter.push(event(lines));
+          lines = [];
+          bytes = 0;
+        }
+      }
+      const part = chunk.slice(start);
+      bytes += Buffer.byteLength(part);
+      checkSize(bytes);
+      pending += part;
+      // SSE discards unfinished events at EOF.
+    }
+    const filter = new Transform({
+      transform(chunk, _encoding, done) {
+        try {
+          consume(decoder.decode(chunk, { stream: true }), false);
+          done();
+        } catch {
+          done(new Error("invalid MCP message"));
+        }
+      },
+      flush(done) {
+        try {
+          consume(decoder.decode(), true);
+          done();
+        } catch {
+          done(new Error("invalid MCP message"));
+        }
+      },
+    });
+    return filter;
+  }
+
+  return { redact, stream };
+}

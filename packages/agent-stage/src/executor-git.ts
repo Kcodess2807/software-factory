@@ -8,6 +8,7 @@ import type {
 import { fail, messageOf, ok, type Step } from "./errors.ts";
 import type { Attempt } from "./executor-attempt.ts";
 import { commitAll, push, remoteTip } from "./git.ts";
+import { stageAccess } from "./permissions.ts";
 import { sessionUrlSecrets } from "./secrets.ts";
 import { signOffHistory } from "./sign-off.ts";
 
@@ -39,7 +40,10 @@ export async function openGitSession(
             stage: request.stage,
             repo: request.repo.slug,
             upstream: request.repo.cloneUrl,
-            pushRefs: request.pushRef ? [request.pushRef] : [],
+            pushRefs:
+              stageAccess(request) === "workspace_write" && request.pushRef
+                ? [request.pushRef]
+                : [],
             credential,
             expiresAt: this.clock() + ttlMs,
             reach,
@@ -128,6 +132,8 @@ export async function pushChange(
   const git = this.git;
   const session = this.gitSession;
   if (!git || !session || !request.pushRef) return ok(undefined);
+  if (stageAccess(request) !== "workspace_write")
+    return fail("push_refused", "a read-only stage cannot push", false);
   const identity = this.deps.botIdentity ?? DEFAULT_BOT_IDENTITY;
   const committed = await commitAll(git, {
     base: this.checkedOut?.start ?? request.repo.baseSha,
@@ -199,7 +205,7 @@ export async function pushChange(
 /** Before the box goes away mid-work (a question, a budget stop): push what the agent has. */
 export async function saveWork(this: Attempt): Promise<Step<void>> {
   if (
-    this.request.permissions !== "workspace_write" ||
+    stageAccess(this.request) !== "workspace_write" ||
     !this.request.pushRef ||
     this.halt.signal.aborted
   ) {
