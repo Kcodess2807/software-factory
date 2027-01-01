@@ -156,9 +156,14 @@ it("wires preflight, a private egress binding and per-lease exchange through one
                   },
                 });
               }
+              if (rpc.id === 42)
+                return new Response("[upstream unavailable] test@example.com", {
+                  status: 503,
+                  headers: { "content-type": "text/plain; charset=utf-8" },
+                });
               if (upstreamBody)
                 return new Response(
-                  `data: {"jsonrpc":"2.0","id":1,"result":{"text":"test@example.com 123-45-6789","padding":"${large}"}}\n\n`,
+                  `data: {"jsonrpc":"2.0","id":1,"result":{"text":"test@example.com 123-45-6789","clientSecret":"test-value","password":"test-value","padding":"${large}"}}\n\n`,
                   {
                     headers: { "content-type": "text/event-stream" },
                   },
@@ -291,6 +296,8 @@ it("wires preflight, a private egress binding and per-lease exchange through one
     expect(probeGrant).toEqual({ tracker: { resource, tools: [], scopes: ["read"] } });
     const args = {
       email: "test@example.com",
+      password: "test-value",
+      client_secret: "test-value",
       key: "Bearer test-token-example",
       card: "4111111111111111",
     };
@@ -306,11 +313,26 @@ it("wires preflight, a private egress binding and per-lease exchange through one
     );
     expect(JSON.parse(upstreamBody).params.arguments).toEqual({
       email: "[REDACTED]",
+      password: "[REDACTED]",
+      client_secret: "[REDACTED]",
       key: "[REDACTED]",
       card: "[REDACTED]",
     });
     expect(response.body.includes(large)).toBe(true);
     expect(response.body).toContain('"text":"[REDACTED] [REDACTED]"');
+    expect(response.body).toContain('"clientSecret":"[REDACTED]"');
+    expect(response.body).toContain('"password":"[REDACTED]"');
+    const unavailable = await gatewayResponse(
+      mcp.gateway,
+      token,
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 42,
+        method: "tools/call",
+        params: { name: "tracker_list_issues" },
+      }),
+    );
+    expect(unavailable).toMatchObject({ status: 503, body: "[upstream unavailable] [REDACTED]" });
     expect(acceptedBearer === `Bearer ${token}`).toBe(true);
     const layout = isolatedLayout("codex", {
       runDir: "/run/factory",

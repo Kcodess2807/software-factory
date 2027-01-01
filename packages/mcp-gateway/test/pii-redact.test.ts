@@ -53,7 +53,7 @@ async function readStream(stream: Readable) {
   return output;
 }
 
-function filter(body: string, format: "json" | "sse") {
+function filter(body: string, format: "json" | "sse" | "text") {
   const chunks = Array.from(Buffer.from(body), (byte) => Buffer.from([byte]));
   return readStream(Readable.from(chunks).pipe(pii.stream(format)));
 }
@@ -102,8 +102,44 @@ it("preserves repository identifiers and numeric data across 1,000 random record
   expect(result).toContain('"issue_id":9876543210987654321');
 });
 
+it("keeps bracket-prefixed text readable while rejecting malformed JSON", async () => {
+  for (const body of ["[upstream unavailable]", "{error}", '"unclosed']) {
+    expect(await filter(`${body} test@example.com`, "text")).toBe(`${body} ${mask}`);
+    await expect(filter(body, "json")).rejects.toThrow("invalid MCP message");
+  }
+});
+
+const credentials = ["password", "client_secret", "clientSecret", "client-secret"];
+
+it("masks credentials in tool arguments and results including inline assignments", async () => {
+  for (const key of credentials) {
+    const args = {
+      [key]: "test-value",
+      detail: `${key}=test-value`,
+      quoted: `${key}: "test value; with punctuation" after`,
+    };
+    const expected = { [key]: mask, detail: mask, quoted: `${mask} after` };
+    const request = { method: "tools/call", params: { arguments: args } };
+    const response = { result: { structuredContent: args } };
+    expect(JSON.parse(await filter(JSON.stringify(request), "json")).params.arguments).toEqual(
+      expected,
+    );
+    expect(
+      JSON.parse(await filter(JSON.stringify(response), "json")).result.structuredContent,
+    ).toEqual(expected);
+  }
+});
+
 it("preserves tools/list schemas and masks string values under sensitive keys", async () => {
-  const keys = ["token", "api_key", "authorization", "access_token", "auth_token", "secret"];
+  const keys = [
+    "token",
+    "api_key",
+    "authorization",
+    "access_token",
+    "auth_token",
+    "secret",
+    ...credentials,
+  ];
   const properties = Object.fromEntries(
     keys.map((key) => [key, { type: "string", description: "optional" }]),
   );

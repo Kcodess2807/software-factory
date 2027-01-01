@@ -8,7 +8,7 @@ import type { Attempt } from "./executor-attempt.ts";
 import { branchName } from "./executor-git.ts";
 import { redactPromptStrings } from "./executor-harness.ts";
 import type { HarnessFactory } from "./executor-types.ts";
-import { REPO_DIR } from "./git.ts";
+import { OUTPUT_DIR, REPO_DIR } from "./git.ts";
 import { defaultHarnessModel } from "./harnesses.ts";
 import { planOutputs } from "./outputs.ts";
 import { permissionPolicy, stageAccess } from "./permissions.ts";
@@ -41,6 +41,50 @@ import {
   setupStep,
 } from "./setup.ts";
 import { type FetchedSkill, fetchSkills } from "./skills.ts";
+
+// Codex's allowlist still grants workspace writes for .factory-out. Compare
+// the actual checkout, including ignored setup files, outside the driver's
+// control. Git status alone misses ignored files and changes committed locally.
+// Batch regular files and hash their raw bytes without invoking Git filters.
+const CHECKOUT_DIGEST = String.raw`
+set -e
+test ! -L ./${OUTPUT_DIR}
+manifest=$(mktemp "$TMPDIR/checkout.XXXXXXXX")
+trap 'rm -f "$manifest"' EXIT
+git rev-parse --verify HEAD > "$manifest"
+git diff --cached --quiet --no-ext-diff --no-textconv HEAD -- . ':(exclude)${OUTPUT_DIR}'
+find . \( -path ./.git -o -path ./${OUTPUT_DIR} \) -prune -o \
+  -type f -exec sh -ec '
+    for file do
+      if test -x "$file"; then printf "x%s\000" "$file"; else printf "f%s\000" "$file"; fi
+    done
+    git hash-object --no-filters -- "$@"
+  ' sh {} + -o \
+  -type l -exec sh -ec '
+    for file do
+      printf "l%s\000" "$file"
+      readlink "$file"
+      printf "\000"
+    done
+  ' sh {} + -o \
+  ! -type d -exec sh -c 'exit 1' sh {} + >> "$manifest"
+git hash-object --stdin < "$manifest"
+`;
+
+async function checkoutDigest(
+  sandbox: Sandbox,
+  env: Readonly<Record<string, string>>,
+  signal: AbortSignal,
+): Promise<Step<string>> {
+  const result = await runCommand(sandbox, ["sh", "-c", CHECKOUT_DIGEST], {
+    cwd: REPO_DIR,
+    env,
+    signal,
+  });
+  if (result.code !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})\n$/.test(result.stdout))
+    return fail("read_only_violation", "cannot verify the read-only checkout", false);
+  return ok(result.stdout);
+}
 
 export async function run(this: Attempt): Promise<AgentStageOutcome> {
   const { request, deps } = this;
@@ -184,6 +228,12 @@ export async function run(this: Attempt): Promise<AgentStageOutcome> {
   if (!configured.ok) return this.failed(configured.error);
   const spec = this.sessionSpec(prepared.value, configured.value, kind, modelProxyUrl);
   if (!spec.ok) return this.failed(spec.error);
+  const snapshot = () =>
+    this.wait("sandbox_timeout", "verify read-only checkout", () =>
+      checkoutDigest(sandbox, prepared.value, this.halt.signal),
+    );
+  const before = stageAccess(request) === "read_only" ? await snapshot() : undefined;
+  if (before && !before.ok) return this.failed(before.error);
   this.setStep("start harness session");
   const started = await this.startSession(driver.value, {
     ...spec.value,
@@ -251,7 +301,17 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
       : basePrompt;
 
   // 6–7. Turns, outputs, push.
-  return this.turns(prompt);
+  const outcome = await this.turns(prompt);
+  if (!before || outcome.kind === "failed" || outcome.kind === "canceled") return outcome;
+  const after = await snapshot();
+  if (!after.ok) return this.failedWithEvidence(after.error);
+  if (before.value !== after.value)
+    return this.failedWithEvidence({
+      code: "read_only_violation",
+      message: `a read-only stage changed files outside ${OUTPUT_DIR}`,
+      retryable: false,
+    });
+  return outcome;
 }
 
 export function plan(this: Attempt): Step<{ factory: HarnessFactory; provider: ChosenProvider }> {

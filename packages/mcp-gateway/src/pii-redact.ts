@@ -3,7 +3,7 @@ import type { GatewayPiiPolicy } from "./config.ts";
 
 const MASK = "[REDACTED]";
 const SECRET_KEY =
-  /^(?:authorization|bearer|secret|(?:x[-_])?api[-_]?key|(?:access[-_]?|refresh[-_]?|auth[-_]?|api[-_]?)?token)$/i;
+  /^(?:authorization|bearer|password|(?:client[-_]?)?secret|(?:x[-_])?api[-_]?key|(?:access[-_]?|refresh[-_]?|auth[-_]?|api[-_]?)?token)$/i;
 const TYPE_WORDS = new Set([
   "string",
   "number",
@@ -19,8 +19,11 @@ const TYPE_WORDS = new Set([
 // each embedded eyJ in the same base64url run would repeatedly scan its suffix.
 const CREDENTIAL = new RegExp(
   [
-    /\b(?:(?:x[-_])?api[-_]?(?:key|token)|(?:access[-_]?|refresh[-_]?|auth[-_]?)?token|secret)["']?\s*(?<separator>[:=])\s*(?<quote>["']?)(?<value>[^\s"',;&<>]+)/
-      .source,
+    // A quoted assignment can contain spaces and punctuation, including an escaped quote.
+    /\b(?:(?:x[-_])?api[-_]?(?:key|token)|(?:access[-_]?|refresh[-_]?|auth[-_]?)?token|password|(?:client[-_]?)?secret)["']?\s*(?<separator>[:=])\s*/
+      .source +
+      /(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|(?<quote>["']?)(?<value>[^\s"',;&<>]+))/
+        .source,
     /\bbearer[ \t]+(?=(?<bearer>[^\s"',;&<>]+))/.source,
     /\bbasic[ \t]+(?=(?<basic>[a-z0-9+/]+={0,2}))/.source,
     /\b(?:gh[pousr]_|github_pat_|sk-|sk_live_|glpat-|xox[baprs]-)[a-z0-9_.-]+|\bAKIA[A-Z0-9]{16}\b/
@@ -188,10 +191,7 @@ export function createPiiRedactor(policy: GatewayPiiPolicy = {}) {
         bytes += Buffer.byteLength(chunk);
         checkSize(bytes);
         pending += chunk;
-        if (end && pending)
-          filter.push(
-            format === "json" || /^\s*[[{"]/.test(pending) ? json(pending) : text(pending),
-          );
+        if (end && pending) filter.push(format === "json" ? json(pending) : text(pending));
         return;
       }
       // Scan each chunk once. A CR at a chunk boundary may be half of a CRLF.

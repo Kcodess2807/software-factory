@@ -4,7 +4,7 @@
  * (packages/harness/src/permission.ts).
  */
 import type { Agent, McpGrant, Permissions, StageAccessMode } from "@agentrail/contracts";
-import type { PermissionPolicy } from "@agentrail/harness";
+import { type PermissionPolicy, ruleMatches } from "@agentrail/harness";
 import { OUTPUT_DIR } from "./git.ts";
 
 /** Both the resolved permission and the output contract must authorize a change. */
@@ -59,6 +59,19 @@ function readGatewayTools(grants: readonly McpGrant[]): string[] {
     }
   }
   return names;
+}
+
+function readRules(allow: readonly string[] | undefined, grants: readonly McpGrant[]): string[] {
+  const gateway = readGatewayTools(grants);
+  if (!allow) return [...READ_ONLY_TOOLS, ...gateway];
+  // Keep the original path restriction. Only concrete, validated MCP names
+  // reach the driver, even when an agent asks for the whole gateway.
+  const files = allow.filter((rule) => /^(?:Read|Glob|Grep|LS)(?:\([^()\r\n]+\))?$/.test(rule));
+  const mcp = allow.filter((rule) => /^mcp__gateway__[\w.-]*\*?$/.test(rule));
+  return [
+    ...files,
+    ...gateway.filter((tool) => mcp.some((rule) => ruleMatches(rule, { tool, input: {} }))),
+  ];
 }
 
 const PATCH_FLAGS = ["-p", "--patch", "--stat", "--name-only", "--name-status", "-w"];
@@ -169,12 +182,7 @@ export function permissionPolicy(
   }
   const inspection =
     permissions === "read_only" && allow ? inspectionPolicy(allow, baseSha) : undefined;
-  const base =
-    permissions === "read_only"
-      ? [...READ_ONLY_TOOLS, ...readGatewayTools(grants)].filter(
-          (tool) => !allow || allow.includes(tool),
-        )
-      : (allow ?? []);
+  const base = permissions === "read_only" ? readRules(allow, grants) : (allow ?? []);
   return {
     mode: "allowlist",
     allowTools: [...new Set([...base, ...(inspection?.rules ?? []), ...outputRules()])],

@@ -524,6 +524,40 @@ describe("triage", () => {
     expect(outcome.error.message).toContain("42 updates omitted");
   });
 
+  for (const [description, change] of [
+    ["editing a tracked file", "echo changed > src/math.js"],
+    ["deleting a tracked file", "rm README.md"],
+    ["creating an ignored file", "echo ignored.txt >> .git/info/exclude && echo new > ignored.txt"],
+    ["committing a change", "echo changed > README.md && git commit -qam changed"],
+  ]) {
+    test(`rejects read-only Codex after ${description} despite a valid output`, async () => {
+      const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+      const fake = await fakeHarness({
+        dir,
+        harness: "codex",
+        sessionId: CODEX_SESSION,
+        turns: [
+          {
+            prompt: HEADINGS.workItem,
+            stdout: "codex/simple.jsonl",
+            run: `${change} && ${writeOutput(triage, "triage.json")}`,
+          },
+        ],
+      });
+      const outcome = kind(
+        await createAgentStageExecutor(
+          deps(fake.factory, {
+            priceTable: { "gpt-test-model": { inputPerMTok: 1, outputPerMTok: 8 } },
+          }),
+        ).run(triageRequest({ harness: "codex", model: "openai/gpt-test-model" }), hooks()),
+        "failed",
+      );
+      expect(outcome.error.code).toBe("read_only_violation");
+      expect(outcome.retryable).toBe(false);
+      expectCleanedUp();
+    });
+  }
+
   test("runs Codex the same way", async () => {
     const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
     const fake = await fakeHarness({

@@ -154,6 +154,35 @@ it("keeps a stage without a change output confined to reading and its own output
   }
 });
 
+it("preserves scoped reads and resolves gateway wildcards only to granted read tools", () => {
+  const files = ["Read", "Glob", "Grep", "LS"];
+  const policy = permissionPolicy(
+    {
+      name: "review",
+      description: "Review",
+      tools: {
+        allow: [...files.map((tool) => `${tool}(./src/**)`), "mcp__gateway__*", "Write(./src/**)"],
+        deny: ["Read(./src/private/**)", "mcp__gateway__tracker_get_status"],
+      },
+    },
+    "read_only",
+    [{ server: "tracker", tools: ["list_issues", "get_status", "comment_issue"] }],
+  );
+  const decision = (tool: string, path?: string) =>
+    decidePermission(policy, { tool, input: { path } }).decision;
+  for (const tool of files) {
+    expect(decision(tool, "./src/main.ts")).toBe("allow");
+    expect(decision(tool, "./other/main.ts")).toBe("deny");
+    expect(policy.allowTools).not.toContain(tool);
+  }
+  expect(decision("Read", "./src/private/file")).toBe("deny");
+  expect(decision("Write", "./src/main.ts")).toBe("deny");
+  expect(policy.allowTools).not.toContain("mcp__gateway__*");
+  expect(decision("mcp__gateway__tracker_list_issues")).toBe("allow");
+  for (const name of ["get_status", "comment_issue", "list_users"])
+    expect(decision(`mcp__gateway__tracker_${name}`)).toBe("deny");
+});
+
 it("refuses an active credential used for another run, repository, stage or attempt", async () => {
   const f = await fixture();
   for (const change of [
