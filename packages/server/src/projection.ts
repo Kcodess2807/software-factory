@@ -103,6 +103,7 @@ interface CardState {
   /** Tiers of the gates in the latest pass, from `gate.pass_started.plan` (or guessed by kind). */
   tiers: Map<string, GateTier>;
   recordedAt: Map<string, string>;
+  findingEvents: Map<string, EventId>;
   verifiedAt?: string;
   verifier?: EvidenceCard["verifier"];
   /** Outcome of the latest pass over this hash, when one completed. */
@@ -266,6 +267,7 @@ function snapshotRun(run: RunState) {
             rows: [...card.rows],
             tiers: [...card.tiers],
             recordedAt: [...card.recordedAt],
+            findingEvents: [...card.findingEvents],
           },
         ] as const,
     ),
@@ -289,6 +291,7 @@ function restoreRun(run: ReturnType<typeof snapshotRun>): RunState {
           rows: new Map(card.rows),
           tiers: new Map(card.tiers),
           recordedAt: new Map(card.recordedAt),
+          findingEvents: new Map(card.findingEvents ?? []),
         },
       ]),
     ),
@@ -374,6 +377,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         rows: new Map(),
         tiers: new Map(),
         recordedAt: new Map(),
+        findingEvents: new Map(),
         feedbackSent: false,
       };
       run.cards.set(hash, c);
@@ -833,6 +837,8 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         c.rows.set(p.gate, row);
         run.gateSpecs.set(p.gate, { kind: p.kind, enforcement: p.enforcement });
         c.recordedAt.set(p.gate, e.occurredAt);
+        if (p.findings?.length) c.findingEvents.set(p.gate, e.id);
+        else c.findingEvents.delete(p.gate);
         c.verifiedAt = e.occurredAt;
         break;
       }
@@ -1252,7 +1258,14 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
     for (const row of rows) {
       row.findings?.forEach((finding, index) => {
         finding.findingId ??= sha256Hex(
-          canonical([result.runId, c.hash, result.evidenceHash, row.name, index]),
+          canonical([
+            result.runId,
+            c.hash,
+            row.name,
+            // Snapshots from before per-gate event tracking only have the result timestamp.
+            c.findingEvents.get(row.name) ?? c.recordedAt.get(row.name),
+            index,
+          ]),
         );
       });
     }
