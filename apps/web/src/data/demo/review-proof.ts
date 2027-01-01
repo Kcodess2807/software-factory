@@ -7,7 +7,8 @@ import type {
   SaveRepoRuleRequest,
   SaveRepoRuleResponse,
 } from "@agentrail/contracts";
-import type { ReviewProof } from "../client.ts";
+import { byteDigest, type ReviewProof, sha256Bytes } from "../client.ts";
+import { canonical } from "./canonical.ts";
 import { inviteCaptures } from "./invite-captures.ts";
 
 export const inviteRun = "r_a05";
@@ -68,75 +69,81 @@ export function inviteProof(card: EvidenceCard): ReviewProof {
   const { evidenceHash } = card;
   const key = { artifactHash, evidenceHash };
   const affected = ["src/invites/send.ts", "test/invites/send.test.ts"];
-  return {
-    pyramid: {
-      evidenceHash,
-      affected,
-      rationale: [
-        { source: "verifier", text: card.readiness.headline },
-        { source: "policy", text: "Low risk · two invite paths" },
-      ],
-      facts: [
-        { ...key, kind: "tests", gate: "tests", passed: 418, failed: 0, skipped: 0, total: 418 },
-        {
-          ...key,
-          kind: "agentrail_eval",
-          gate: "invite_teammate",
-          score: 96,
-          unit: "/100",
-          target: "candidate",
-        },
-        { ...key, kind: "judge", gate: "ai_review", outcome: "pass", attempt: 1 },
-      ],
-    },
-    tour: {
-      ...key,
-      hash: "sha256:b868a9e711184a8d83921aa4c5c938bfdf7fb0fe8403b9c3af93282587603fe5",
-      stops: [
-        {
-          id: "intent",
-          kind: "intent",
-          title: card.workItem.title,
-          summary: "Accept pasted addresses with surrounding whitespace.",
-          source: "agent",
-        },
-        ...affected.map((path, i) => ({
-          id: `h${i + 1}`,
-          kind: "hunk" as const,
-          title: path,
-          summary:
-            i === 0
-              ? "Trim before validation."
-              : "Cover leading and trailing whitespace and preserve case.",
-          source: "verifier" as const,
-          target: { artifactHash, path, hunkId: `h${i + 1}` },
-        })),
-        {
-          id: "tests",
-          kind: "proof",
-          title: "Invite tests",
-          summary: "418 tests passed.",
-          source: "verifier",
-          gate: "tests",
-        },
-        {
-          id: "invite",
-          kind: "proof",
-          title: "Candidate invite",
-          summary: "The invited user appeared in Pending invites.",
-          source: "verifier",
-          gate: "invite_teammate",
-        },
-        {
-          id: "risk",
-          kind: "risk",
-          title: "Low risk",
-          summary: "The reviewer flagged email case handling.",
-          source: "verifier",
-        },
-      ],
-    },
+  const passed = new Set(
+    card.gates.filter((g) => g.state === "done" && g.result === "pass").map((g) => g.name),
+  );
+  const running = card.gates.some((g) => g.state === "running");
+  const pyramid: ReviewProof["pyramid"] = {
+    evidenceHash,
+    affected,
+    rationale: [
+      { source: "verifier", text: running ? "Checks are running." : card.readiness.headline },
+      { source: "policy", text: "Low risk · two invite paths" },
+    ],
+    facts: [
+      { ...key, kind: "tests", gate: "tests", passed: 418, failed: 0, skipped: 0, total: 418 },
+      {
+        ...key,
+        kind: "agentrail_eval",
+        gate: "invite_teammate",
+        score: 96,
+        unit: "/100",
+        target: "candidate",
+      },
+      { ...key, kind: "judge", gate: "ai_review", outcome: "pass", attempt: 1 },
+    ],
   };
+  pyramid.facts = pyramid.facts.filter((f) => passed.has(f.gate));
+  const stops: ReviewProof["tour"]["stops"] = [
+    {
+      id: "intent",
+      kind: "intent",
+      title: card.workItem.title,
+      summary: "Accept pasted addresses with surrounding whitespace.",
+      source: "agent",
+    },
+    ...affected.map((path, i) => ({
+      id: `h${i + 1}`,
+      kind: "hunk" as const,
+      title: path,
+      summary:
+        i === 0
+          ? "Trim before validation."
+          : "Cover leading and trailing whitespace and preserve case.",
+      source: "verifier" as const,
+      target: { artifactHash, path, hunkId: `h${i + 1}` },
+    })),
+    {
+      id: "tests",
+      kind: "proof",
+      title: "Invite tests",
+      summary: "418 tests passed.",
+      source: "verifier",
+      gate: "tests",
+    },
+    {
+      id: "invite",
+      kind: "proof",
+      title: "Candidate invite",
+      summary: "The invited user appeared in Pending invites.",
+      source: "verifier",
+      gate: "invite_teammate",
+    },
+    {
+      id: "risk",
+      kind: "risk",
+      title: "Low risk",
+      summary: passed.has("ai_review")
+        ? "The reviewer flagged email case handling."
+        : "Check email case handling.",
+      source: "verifier",
+    },
+  ];
+  const body = { ...key, stops: stops.filter((s) => !s.gate || passed.has(s.gate)) };
+  const hash = sha256Bytes(
+    new TextEncoder().encode(canonical({ runId: card.runId, pyramid, ...body })),
+  );
+  return { pyramid, tour: { ...body, hash } };
 }
 
 export function demoCalibration() {
@@ -244,10 +251,7 @@ export function demoCalibration() {
         response = { ok: true, mode: "pr", proposal: { targetFile, ruleText } };
       else {
         const text = `${prior?.text ?? ""}${ruleText}\n`;
-        const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-        const digest =
-          "sha256:" +
-          Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
+        const digest = await byteDigest(new TextEncoder().encode(text).buffer);
         const replay = saved.get(key);
         if (replay?.request === request) return structuredClone(replay.response);
         if (replay || rules.get(targetFile) !== prior) return { ok: false, error: "Rule changed" };

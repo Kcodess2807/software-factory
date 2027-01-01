@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -25,6 +26,7 @@ import {
   type RunDetailResponse,
   type SaveRepoRuleRequest,
   type SaveRepoRuleResponse,
+  type Sha256,
 } from "@agentrail/contracts";
 import { firstMatch, parseGlobs, parsePathsFile } from "@agentrail/gates";
 import { buildReviewProof, type ReviewProof, reviewHunks } from "@agentrail/verify";
@@ -104,11 +106,56 @@ function readRule(path: string) {
   }
 }
 const protectedFile = ".factory/policy/protected-paths.txt";
-type Receipt = { intent: string; response: SaveRepoRuleResponse };
+type Receipt =
+  | { intent: string; response: SaveRepoRuleResponse }
+  | { intent: string; before: Sha256 | null; after: Sha256 };
 
-/** Serialize with Config Studio's writer. The private lock is published with its owner
- * marker already present so a concurrent writer cannot claim an empty directory. */
-function saveRule(
+/** Share Config Studio's owner protocol. Only the writer that renames the unique
+ * dead marker may restore the backup left between the two config renames. */
+function acquireRuleLock(repo: string, guard: string, scratch: string) {
+  const marker = `owner-${process.pid}-${randomUUID()}`;
+  const claim = join(scratch, "claim");
+  mkdirSync(claim, { mode: 0o700 });
+  writeFileSync(join(claim, marker), "");
+  try {
+    const info = stat(guard);
+    if (!info) {
+      renameSync(claim, guard);
+      return true;
+    }
+    if (!info.isDirectory()) return false;
+    const names = readdirSync(guard).filter((name) => name.startsWith("owner-"));
+    const owner = names[0];
+    if (!owner || names.length !== 1 || !/^owner-[1-9][0-9]*-[a-f0-9-]{36}$/.test(owner))
+      return false;
+    const old = join(guard, owner);
+    if (!stat(old)?.isFile()) return false;
+    try {
+      process.kill(Number(owner.split("-")[1]), 0);
+      return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false;
+    }
+    const previous = join(guard, "previous");
+    const target = join(repo, ".factory");
+    renameSync(old, join(guard, marker));
+    try {
+      if (stat(previous) && !stat(target)) {
+        if (!stat(previous)?.isDirectory()) throw Error("Invalid config backup");
+        renameSync(previous, target);
+      }
+    } catch (error) {
+      // Leave the backup recoverable if the restore failed.
+      renameSync(join(guard, marker), old);
+      throw error;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function saveRule(
   repo: string,
   req: SaveRepoRuleRequest,
   proposalOnly: boolean,
@@ -116,35 +163,38 @@ function saveRule(
   key: string,
 ): { status: 200 | 400 | 409; body: SaveRepoRuleResponse } {
   const intent = digestOf(req);
-  const prior = store.read<Receipt>(key);
   const conflict = {
     status: 409,
     body: { ok: false, error: "Rule or request changed. Reload before saving." },
   } as const;
-  if (prior) return prior.intent === intent ? { status: 200, body: prior.response } : conflict;
   const unsafe = { status: 400, body: { ok: false, error: "Unsafe rule path" } } as const;
   if (!safeParents(repo)) return unsafe;
   const guard = join(repo, ".factory-write-lock");
   const scratch = mkdtempSync(join(repo, ".factory-rule-"));
   let held = false;
   try {
-    writeFileSync(join(scratch, `owner-${process.pid}-${randomUUID()}`), "");
-    if (stat(guard)) return conflict;
-    try {
-      renameSync(scratch, guard);
-      held = true;
-    } catch {
-      return conflict;
+    held = acquireRuleLock(repo, guard, scratch);
+    if (!held) return conflict;
+    const prior = store.read<Receipt>(key);
+    if (prior && prior.intent !== intent) return conflict;
+    if (prior && "response" in prior) return { status: 200, body: prior.response };
+    function finish(response: SaveRepoRuleResponse) {
+      store.write(key, { intent, response } satisfies Receipt);
+      return { status: 200, body: response } as const;
     }
     const { targetFile } = req;
     const path = join(repo, targetFile);
     if (!safeParents(repo)) return unsafe;
     const current = readRule(path);
-    if ((current === null ? null : hashBytes(current)) !== req.expectedDigest) return conflict;
+    const before = current === null ? null : hashBytes(current);
+    if (prior) {
+      if (prior.before !== req.expectedDigest || !isSha256(prior.after)) return conflict;
+      if (before === prior.after) return finish({ ok: true, mode: "direct", digest: prior.after });
+    }
+    if (before !== req.expectedDigest) return conflict;
     const ruleText = req.ruleText.trim();
     const protectedPaths = readRule(join(repo, protectedFile));
     const { globs, invalid } = parseGlobs(parsePathsFile(protectedPaths?.toString("utf8") ?? ""));
-    let response: SaveRepoRuleResponse;
     if (
       proposalOnly ||
       req.mode === "pr" ||
@@ -152,30 +202,33 @@ function saveRule(
       invalid.length ||
       firstMatch(globs, targetFile)
     ) {
-      response = { ok: true, mode: "pr", proposal: { targetFile, ruleText } };
-    } else {
-      const separator = current?.length && current.at(-1) !== 10 ? "\n" : "";
-      const next = Buffer.concat([
-        current ?? Buffer.alloc(0),
-        Buffer.from(`${separator}${ruleText}\n`),
-      ]);
-      const staged = join(guard, "rule");
-      writeFileSync(staged, next, { flag: "wx", mode: stat(path)?.mode ?? 0o644 });
-      if (!safeParents(repo)) return unsafe;
-      mkdirSync(dirname(path), { recursive: true });
-      if (!safeParents(repo)) return unsafe;
-      const latest = readRule(path);
-      if ((latest === null ? null : hashBytes(latest)) !== req.expectedDigest) return conflict;
-      renameSync(staged, path);
-      response = { ok: true, mode: "direct", digest: hashBytes(next) };
+      return finish({ ok: true, mode: "pr", proposal: { targetFile, ruleText } });
     }
-    store.write(key, { intent, response } satisfies Receipt);
-    return { status: 200, body: response };
+    const separator = current?.length && current.at(-1) !== 10 ? "\n" : "";
+    const next = Buffer.concat([
+      current ?? Buffer.alloc(0),
+      Buffer.from(`${separator}${ruleText}\n`),
+    ]);
+    const after = hashBytes(next);
+    if (prior && prior.after !== after) return conflict;
+    const staged = join(guard, `rule-${randomUUID()}`);
+    writeFileSync(staged, next, { flag: "wx", mode: stat(path)?.mode ?? 0o644 });
+    if (!safeParents(repo)) return unsafe;
+    mkdirSync(dirname(path), { recursive: true });
+    if (!safeParents(repo)) return unsafe;
+    // Persist intent before publishing. A retry can distinguish an unpublished
+    // edit from a committed edit whose final receipt could not be written.
+    if (!prior) store.write(key, { intent, before, after } satisfies Receipt);
+    const latest = readRule(path);
+    if ((latest === null ? null : hashBytes(latest)) !== req.expectedDigest) return conflict;
+    renameSync(staged, path);
+    return finish({ ok: true, mode: "direct", digest: after });
   } catch (e) {
     if (e instanceof Error && e.message === "Unsafe rule file") return unsafe;
     throw e;
   } finally {
-    rmSync(held ? guard : scratch, { recursive: true, force: true });
+    if (held) renameSync(guard, join(scratch, "finished"));
+    rmSync(scratch, { recursive: true, force: true });
   }
 }
 

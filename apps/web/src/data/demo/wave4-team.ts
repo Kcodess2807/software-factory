@@ -16,8 +16,11 @@ import type {
   TeamPolicyPut,
   TeamPolicyResponse,
 } from "@agentrail/contracts";
+import { canonical } from "./canonical.ts";
 import { fakeSha, OWNER } from "./scenarios.ts";
 import { budgetBlock } from "./wave4.ts";
+
+export { canonical };
 
 const MIN = 60_000;
 const DAY = 24 * 60 * MIN;
@@ -52,17 +55,6 @@ export const DEMO_POLICY: TeamPolicy = {
     budgets: { monthly: { max_cost_usd: 2000 } },
   },
 };
-
-/** JSON with sorted keys: two policies that say the same thing compare equal. */
-export function canonical(v: unknown): string {
-  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
-  if (typeof v === "object" && v !== null)
-    return `{${Object.keys(v)
-      .sort()
-      .map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`)
-      .join(",")}}`;
-  return JSON.stringify(v);
-}
 
 export type PolicyOutcome =
   | { ok: true; value: TeamPolicyResponse }

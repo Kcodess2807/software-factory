@@ -46,7 +46,7 @@ import {
   type LedgerState,
   reduceLedger,
 } from "@agentrail/ledger";
-import { blobLedger, foldBlobEvent } from "@agentrail/workflow";
+import { blobLedger, foldBlobEvent, retentionExpiry } from "@agentrail/workflow";
 import {
   type ApprovalState,
   approvalView,
@@ -1618,14 +1618,13 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       const state = content.read(key, { restricted, now: at, ...(refEvent && { refEvent }) });
       if (refEvent || state.state !== "live") return state;
       // A live reference in a different stream cannot revive a deleted run attachment.
-      const ref = reviewRefs
-        .get(hash)
-        ?.find(
-          ({ runId, event }) =>
-            runs.has(runId) &&
-            (restricted || !restrictedRuns.has(runId)) &&
-            content.read(key, { restricted, now: at, refEvent: event }).state === "live",
-        );
+      // The hash-level read above already checked sensitivity. Look up each event
+      // directly rather than scanning the hash's full reference list for every candidate.
+      const ref = reviewRefs.get(hash)?.find(({ runId, event }) => {
+        if (!runs.has(runId) || (!restricted && restrictedRuns.has(runId))) return false;
+        const entry = content.reference(event, key);
+        return entry && !content.tombstone(entry) && !retentionExpiry(entry, content.team(), at);
+      });
       return ref ? { ...state, reviewRunId: ref.runId } : state;
     },
     restrictedRun: (id: string) => restrictedRuns.has(id),
