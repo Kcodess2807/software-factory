@@ -483,12 +483,14 @@ it("binds only a Docker box behind the egress gateway", async () => {
   mcp.hold(lease("worker-a"), access("test-token-mcp-docker"), forever);
   const lane = mcp.lane(lease("worker-a"), running);
   const created: unknown[] = [];
+  const signals: unknown[] = [];
   const provider = (secretInjection: boolean): SandboxProvider => ({
     id: "docker",
     capabilities: () => ({ secretInjection, egressControl: true }) as never,
     list: async () => [],
-    create: async (spec) => {
+    create: async (spec, signal) => {
       created.push(spec);
+      signals.push(signal);
       return undefined as never;
     },
   });
@@ -499,10 +501,12 @@ it("binds only a Docker box behind the egress gateway", async () => {
   );
   const deps = lane.sandboxDeps({ docker: entry(provider(true)) });
   const authority = `gateway.factory.internal:${mcp.gateway.port}`;
-  await deps.sandboxes.docker?.provider.create({
-    ttlMs: 1000,
-    network: { mode: "allowlist", allow: [authority] },
-  });
+  const { signal } = new AbortController();
+  await deps.sandboxes.docker?.provider.create(
+    { ttlMs: 1000, network: { mode: "allowlist", allow: [authority] } },
+    signal,
+  );
+  expect(signals).toEqual([signal]);
   expect(created).toEqual([
     {
       ttlMs: 1000,

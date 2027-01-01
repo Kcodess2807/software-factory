@@ -180,7 +180,7 @@ export function dockerGatewaySandboxes(options: DockerGatewayOptions = {}): Agen
         id: shared.id,
         capabilities: () => shared.capabilities(),
         list: (labels) => shared.list(labels),
-        create: (spec) => shared.create(bindModelLane(spec, context.runId, name)),
+        create: (spec, signal) => shared.create(bindModelLane(spec, context.runId, name), signal),
       };
       return {
         ok: true,

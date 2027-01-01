@@ -291,7 +291,7 @@ function restoreRun(run: ReturnType<typeof snapshotRun>): RunState {
           rows: new Map(card.rows),
           tiers: new Map(card.tiers),
           recordedAt: new Map(card.recordedAt),
-          findingEvents: new Map(card.findingEvents ?? []),
+          findingEvents: new Map(card.findingEvents),
         },
       ]),
     ),
@@ -1258,14 +1258,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
     for (const row of rows) {
       row.findings?.forEach((finding, index) => {
         finding.findingId ??= sha256Hex(
-          canonical([
-            result.runId,
-            c.hash,
-            row.name,
-            // Snapshots from before per-gate event tracking only have the result timestamp.
-            c.findingEvents.get(row.name) ?? c.recordedAt.get(row.name),
-            index,
-          ]),
+          canonical([result.runId, c.hash, row.name, c.findingEvents.get(row.name), index]),
         );
       });
     }

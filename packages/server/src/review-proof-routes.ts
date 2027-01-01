@@ -232,7 +232,8 @@ export function saveRule(
   }
 }
 
-type Entry = { key: string; record: FindingFeedbackRecord };
+// `aliases` are later keys accepted for the same feedback. They stay bound to its record.
+type Entry = { key: string; aliases?: string[]; record: FindingFeedbackRecord };
 export function reviewProofRoutes(
   app: Hono<ServerEnv>,
   options: AppOptions,
@@ -328,11 +329,18 @@ export function reviewProofRoutes(
       const { idempotencyKey, ...fields } = req;
       const { findingId, artifactHash } = req;
       const recordId = digestOf([scope, findingId, artifactHash]);
-      const old = entries.find((e) => e.key === idempotencyKey || e.record.id === recordId);
+      const keyed = entries.find(
+        (e) => e.key === idempotencyKey || e.aliases?.includes(idempotencyKey),
+      );
+      const old = entries.find((e) => e.record.id === recordId);
+      if (keyed && keyed !== old) return error(c, 409, "Conflicting feedback");
       if (old) {
-        const { actor: _, id: oldId, runId: _run, at: _at, ...original } = old.record;
-        if (oldId !== recordId || digestOf(original) !== digestOf(fields))
-          return error(c, 409, "Conflicting feedback");
+        const { actor: _, id: _id, runId: _run, at: _at, ...original } = old.record;
+        if (digestOf(original) !== digestOf(fields)) return error(c, 409, "Conflicting feedback");
+        if (!keyed) {
+          old.aliases = [...(old.aliases ?? []), idempotencyKey];
+          store.write(scope, entries);
+        }
       } else {
         // Only new feedback must match the current card. A retry may outlive its finding.
         const current = detail.run.artifact;

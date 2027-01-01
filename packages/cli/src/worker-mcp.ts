@@ -425,7 +425,7 @@ export async function openWorkerMcp(options: WorkerMcpOptions): Promise<WorkerMc
                   id: provider.id,
                   capabilities: () => provider.capabilities(),
                   list: (labels) => provider.list(labels),
-                  create: (spec) => provider.create(bindSandbox(spec)),
+                  create: (spec, signal) => provider.create(bindSandbox(spec), signal),
                 },
               },
             },

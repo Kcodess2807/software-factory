@@ -15,6 +15,7 @@ import { join } from "node:path";
 import {
   API_ROUTES,
   type FindingFeedbackRequest,
+  type FindingFeedbackResponse,
   parseCognitiveTour,
   type RunDetailResponse,
   type SaveRepoRuleRequest,
@@ -245,6 +246,59 @@ it("keeps one feedback record when another gate finishes and is waived", async (
       expect(await retry.json()).toEqual(snapshot);
     }
   }
+});
+it("binds every accepted key to one finding", async () => {
+  const { options, source, result } = setup();
+  const [finding] = result.payload.findings ?? [];
+  if (!finding) throw Error("missing finding");
+  source.append(
+    toEvents(
+      [
+        {
+          type: result.type,
+          typeVersion: 1,
+          stream: result.stream,
+          actor: result.actor,
+          payload: {
+            ...result.payload,
+            findings: ["A", "B", "C"].map((message) => ({ ...finding, message })),
+          },
+          at: NOW,
+        },
+      ],
+      "three",
+    ),
+  );
+  const gates = (await source.getRun(id))?.evidence[0]?.gates;
+  const ids = gates?.find((g) => g.name === result.payload.gate)?.findings?.map((f) => f.findingId);
+  const [a, b, c] = ids ?? [];
+  if (!a || !b || !c) throw Error("missing finding ids");
+  const { request } = demoApp(options);
+  const rate = (findingId: string, idempotencyKey: string) =>
+    request(
+      feedback,
+      post({
+        findingId,
+        artifactHash: result.payload.artifactHash,
+        value: "not_useful",
+        reason: "wrong_scope",
+        idempotencyKey,
+      }),
+    );
+  expect((await rate(a, "k1")).status).toBe(200);
+  expect((await rate(b, "k2")).status).toBe(200);
+  // k2 already names B's feedback, so it cannot also acknowledge A's.
+  expect((await rate(a, "k2")).status).toBe(409);
+  // k3 is accepted for A without a second record, and then belongs to it.
+  for (let i = 0; i < 2; i++) expect((await rate(a, "k3")).status).toBe(200);
+  expect((await rate(c, "k3")).status).toBe(409);
+  const { records, counts } = (await (
+    await request(feedback)
+  ).json()) as FindingFeedbackResponse & {
+    ok: true;
+  };
+  expect(records.map((r) => r.findingId)).toEqual([a, b]);
+  expect(counts).toEqual({ useful: 0, not_useful: 2 });
 });
 it("replays accepted feedback after a gate rerun removes the finding", async () => {
   const { source, result, request, req, snapshot } = await calibratedRun();
