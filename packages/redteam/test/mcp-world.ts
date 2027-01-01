@@ -494,24 +494,40 @@ export async function startMcpWorld(options: McpWorldOptions = {}) {
      * the run's own grant at the tracker (default: `list_issues` alone).
      */
     async function attempt(runId: string, lease: McpAttemptLease, tools = ["list_issues"]) {
-      const request: Pick<AgentStageRequest, "runId" | "profile"> = {
+      const writes = tools.includes("comment_issue");
+      const request: Pick<
+        AgentStageRequest,
+        "runId" | "profile" | "permissions" | "stage" | "repo" | "outputs"
+      > = {
         runId,
+        permissions: writes ? "workspace_write" : "read_only",
+        stage: { id: writes ? "implement" : "triage", attempt: 1 },
+        repo: {
+          slug: "team/project",
+          cloneUrl: "https://example.com/team/project",
+          baseRef: "main",
+          baseSha: "a".repeat(40),
+        },
+        outputs: writes ? [{ name: "change", type: "git/change" }] : [],
         profile: {
-          name: "triage",
+          name: writes ? "implement" : "triage",
           spec: { mcp: [{ server: "tracker", tools }], context: { budget_tokens: 100 } },
         },
       };
       const lane = await mcp.openAttempt(request, lease);
       if (!lane) throw new Error("no MCP lane was opened");
       const endpoint = new URL(lane.mcpServers.gateway ?? "");
+      const labels = {
+        "io.agentrail.run": runId,
+        "io.agentrail.stage": request.stage.id,
+        "io.agentrail.attempt": String(request.stage.attempt),
+        "io.agentrail.repo": request.repo.slug,
+        "io.agentrail.access": request.permissions,
+      };
       const spec = lane.bindSandbox({
         ttlMs: 300_000,
         network: { mode: "allowlist", allow: [endpoint.host] },
-        labels: {
-          "io.agentrail.run": runId,
-          "io.agentrail.stage": "triage",
-          "io.agentrail.attempt": "1",
-        },
+        labels,
       });
       const binding = spec.secretBindings?.[0];
       const token = binding && (await mcp.resolveSecret(binding));
@@ -522,6 +538,7 @@ export async function startMcpWorld(options: McpWorldOptions = {}) {
       return {
         runId,
         lease,
+        labels,
         lane,
         box,
         name,

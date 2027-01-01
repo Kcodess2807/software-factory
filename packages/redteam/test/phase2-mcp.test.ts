@@ -447,9 +447,11 @@ suite("Phase 2 red team: MCP credentials", () => {
         const spec = a.lane.bindSandbox({
           ttlMs: 10_000,
           network: { mode: "allowlist", allow: [a.endpoint.host] },
+          labels: a.labels,
         });
         const binding = spec.secretBindings?.[0];
-        expect(binding && (await w.mcp.resolveSecret(binding))).toBeUndefined();
+        if (!binding) throw new Error("missing MCP sandbox binding");
+        expect(await w.mcp.resolveSecret(binding)).toBeUndefined();
       } finally {
         clearInterval(heartbeat);
         await a.box.destroy();

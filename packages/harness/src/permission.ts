@@ -35,6 +35,8 @@ export interface PermissionPolicy {
    */
   readonly allowTools: readonly string[];
   readonly denyTools: readonly string[];
+  /** Live approval for Bash inspection commands. Native drivers only get allowTools. */
+  readonly allowInspection?: (command: string) => boolean;
   readonly onDenied: "continue" | "fail-turn";
 }
 
@@ -67,6 +69,25 @@ export function decidePermission(
   if (denied) return { decision: "deny", reason: `matches deny rule ${denied}` };
   if (policy.mode === "sandbox-boundary") {
     return { decision: "allow", reason: "sandbox-boundary mode allows all but denied tools" };
+  }
+  if (policy.allowInspection && request.tool === "Bash") {
+    const command =
+      request.input && typeof request.input === "object" && "command" in request.input
+        ? request.input.command
+        : undefined;
+    if (typeof command !== "string" || !policy.allowInspection(command))
+      return { decision: "deny", reason: "not an allowed inspection command" };
+    // An inspection parser may accept repeated whitespace. Apply explicit denials
+    // to that equivalent command as well as the original input.
+    const normalized = command.trim().split(/\s+/).join(" ");
+    if (
+      normalized !== command &&
+      policy.denyTools.some((rule) =>
+        ruleMatches(rule, { tool: request.tool, input: { command: normalized } }),
+      )
+    )
+      return { decision: "deny", reason: "inspection matches a deny rule" };
+    return { decision: "allow", reason: "validated inspection command" };
   }
   const allowed = policy.allowTools.find((rule) => ruleMatches(rule, request));
   if (allowed) return { decision: "allow", reason: `matches allow rule ${allowed}` };

@@ -10,6 +10,7 @@ import {
   UPSTREAM_AS,
   WIKI,
   type World,
+  WRITE_STAGE,
 } from "./support.ts";
 
 let world: World;
@@ -169,6 +170,7 @@ describe("preflight", () => {
   it("refuses to start a run whose profile needs a scope the connection was never granted", async () => {
     // The wiki connection has pages:read only.
     const run = await world.mint({
+      ...WRITE_STAGE,
       allowed: {
         ...READ_ONLY,
         wiki: { resource: WIKI, tools: ["delete_page"], scopes: ["pages:read", "pages:write"] },

@@ -49,13 +49,17 @@ it("wires preflight, a private egress binding and per-lease exchange through one
   let fakeGateway: Awaited<ReturnType<typeof serve>> | undefined;
   let observed: unknown;
   let acceptedBearer: string | null = null;
+  let upstreamBody = "";
+  const mixedGrants = [{ server: "tracker", tools: ["list_issues", "update_issue"] }];
+  let probeGrant: unknown;
+  const large = "x".repeat(1536 * 1024);
   const mcp = await wireMcp({
     stateDir,
     team: "test-team",
     clientKey,
     gatewayKey,
     vault: createMemoryVault(),
-    grants,
+    grants: mixedGrants,
     upstreams: [
       {
         server: "tracker",
@@ -65,7 +69,7 @@ it("wires preflight, a private egress binding and per-lease exchange through one
         revocationEndpoint: `${issuer}/revoke`,
         revocationCascadesToRefreshToken: true,
         clientId,
-        scopes: ["read"],
+        scopes: ["read", "write"],
       },
     ],
     now: () => now * 1_000,
@@ -102,9 +106,9 @@ it("wires preflight, a private egress binding and per-lease exchange through one
                 clientId,
                 subject: actor,
                 resource,
-                scopes: ["read"],
+                scopes: ["read", "write"],
               }),
-              scope: "read",
+              scope: "read write",
             });
           return as.fetch(request);
         }
@@ -130,8 +134,40 @@ it("wires preflight, a private egress binding and per-lease exchange through one
         async start(config) {
           launch = config;
           fakeGateway = await serve(
-            (request) => {
+            async (request) => {
               acceptedBearer = request.headers.get("authorization");
+              upstreamBody = await request.text();
+              const rpc = upstreamBody && JSON.parse(upstreamBody);
+              if (rpc.method === "initialize")
+                return Response.json({ jsonrpc: "2.0", id: rpc.id, result: {} });
+              if (rpc.method === "notifications/initialized")
+                return new Response(null, { status: 202 });
+              if (rpc.method === "tools/list") {
+                const payload = acceptedBearer?.split(".")[1] ?? "";
+                const { allowed } = JSON.parse(Buffer.from(payload, "base64url").toString());
+                probeGrant = allowed;
+                return Response.json({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: {
+                    tools: allowed.tracker.tools.map((name: string) => ({
+                      name: `tracker_${name}`,
+                    })),
+                  },
+                });
+              }
+              if (rpc.id === 42)
+                return new Response("[upstream unavailable] test@example.com", {
+                  status: 503,
+                  headers: { "content-type": "text/plain; charset=utf-8" },
+                });
+              if (upstreamBody)
+                return new Response(
+                  `data: {"jsonrpc":"2.0","id":1,"result":{"text":"test@example.com 123-45-6789","clientSecret":"test-value","password":"test-value","padding":"${large}"}}\n\n`,
+                  {
+                    headers: { "content-type": "text/event-stream" },
+                  },
+                );
               return acceptedBearer
                 ? new Response("event: message\ndata: fixture\n\n", {
                     headers: {
@@ -170,7 +206,7 @@ it("wires preflight, a private egress binding and per-lease exchange through one
   try {
     expect(launch?.config.contents).toContain("maxEntries: 0");
     expect(launch?.config.contents).toContain("failureMode: failClosed");
-    expect(mcp.preflight.server("tracker")).toEqual({ resource, scopes: ["read"] });
+    expect(mcp.preflight.server("tracker")).toEqual({ resource, scopes: ["read", "write"] });
     expect(await mcp.preflight.check.check(check, signal)).toMatchObject({
       ok: true,
       value: [{ reason: "needs_connection" }],
@@ -181,6 +217,12 @@ it("wires preflight, a private egress binding and per-lease exchange through one
     );
     expect(await connection.text()).toContain('{"connected":true}');
     expect(observed).toEqual({ ok: true, value: [] });
+    const probe = await mcp.probe(
+      { server: "tracker", profile: "triage", tools: ["list_issues", "update_issue"] },
+      signal,
+    );
+    expect(probe).toMatchObject({ ok: true, tools: [{ name: "list_issues" }] });
+    expect(probeGrant).toEqual({ tracker: { resource, tools: ["list_issues"], scopes: ["read"] } });
 
     expect(
       await mcp.openAttempt({ runId }, { id: "unused", grantedAt: 0, expiresAt: 0, cap: 0 }),
@@ -191,12 +233,42 @@ it("wires preflight, a private egress binding and per-lease exchange through one
       expiresAt: 1_010_999,
       cap: 1_030_000,
     };
-    const lane = await mcp.openAttempt(attempt, lease);
+    const stage = {
+      ...attempt,
+      profile: { name: "triage", spec: { mcp: mixedGrants, context: { budget_tokens: 100 } } },
+      stage: check.stage,
+      permissions: "workspace_write" as const,
+      outputs: [],
+      repo: {
+        slug: "team/project",
+        cloneUrl: "https://example.com/team/project",
+        baseRef: "main",
+        baseSha: "a".repeat(40),
+      },
+    };
+    const lane = await mcp.openAttempt(stage, lease);
     if (!lane) throw new Error("MCP lane unavailable");
     const endpoint = new URL(lane.mcpServers.gateway ?? "");
     expect(endpoint.hostname).toBe("gateway.factory.internal");
     expect(endpoint.pathname).toBe("/mcp");
+    const labels = {
+      "io.agentrail.run": runId,
+      "io.agentrail.stage": check.stage.id,
+      "io.agentrail.attempt": "1",
+      "io.agentrail.repo": stage.repo.slug,
+      "io.agentrail.access": "read_only",
+    };
+    for (const label of Object.keys(labels)) {
+      expect(() =>
+        lane.bindSandbox({
+          ttlMs: 10_000,
+          labels: { ...labels, [label]: "other" },
+          network: { mode: "allowlist", allow: [endpoint.host] },
+        }),
+      ).toThrow("MCP lease does not belong");
+    }
     const box = lane.bindSandbox({
+      labels,
       ttlMs: 10_000,
       network: {
         mode: "allowlist",
@@ -207,6 +279,61 @@ it("wires preflight, a private egress binding and per-lease exchange through one
     const token = routes.find(({ host }) => host === endpoint.host)?.token;
     if (!token) throw new Error("MCP binding unavailable");
     expect(JSON.stringify(box).includes(token)).toBe(false);
+    const claims = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString());
+    expect(claims).toMatchObject({
+      run_id: runId,
+      allowed: probeGrant,
+      stageAccess: "read_only",
+      repo: stage.repo.slug,
+      stageId: "triage",
+      attempt: 1,
+    });
+    const discovery = await mcp.probe(
+      { server: "tracker", profile: "publish", tools: ["update_issue"] },
+      signal,
+    );
+    expect(discovery).toMatchObject({ ok: true, tools: [] });
+    expect(probeGrant).toEqual({ tracker: { resource, tools: [], scopes: ["read"] } });
+    const args = {
+      email: "test@example.com",
+      password: "test-value",
+      client_secret: "test-value",
+      key: "Bearer test-token-example",
+      card: "4111111111111111",
+    };
+    const response = await gatewayResponse(
+      mcp.gateway,
+      token,
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "tracker_list_issues", arguments: args },
+      }),
+    );
+    expect(JSON.parse(upstreamBody).params.arguments).toEqual({
+      email: "[REDACTED]",
+      password: "[REDACTED]",
+      client_secret: "[REDACTED]",
+      key: "[REDACTED]",
+      card: "[REDACTED]",
+    });
+    expect(response.body.includes(large)).toBe(true);
+    expect(response.body).toContain('"text":"[REDACTED] [REDACTED]"');
+    expect(response.body).toContain('"clientSecret":"[REDACTED]"');
+    expect(response.body).toContain('"password":"[REDACTED]"');
+    const unavailable = await gatewayResponse(
+      mcp.gateway,
+      token,
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 42,
+        method: "tools/call",
+        params: { name: "tracker_list_issues" },
+      }),
+    );
+    expect(unavailable).toMatchObject({ status: 503, body: "[upstream unavailable] [REDACTED]" });
+    expect(acceptedBearer === `Bearer ${token}`).toBe(true);
     const layout = isolatedLayout("codex", {
       runDir: "/run/factory",
       cwd: "/repo",
@@ -227,7 +354,7 @@ it("wires preflight, a private egress binding and per-lease exchange through one
       launch?.config.contents ?? "",
     )?.[1];
     if (!tokenEndpoint) throw new Error("MCP broker endpoint missing");
-    async function exchange(subjectToken: string) {
+    async function exchange(subjectToken: string, target: Record<string, string> = {}) {
       const assertion = await signClientAssertion(gatewayKey, {
         clientId: "factory-mcp-gateway",
         audience: mcp.brokerIssuer,
@@ -241,10 +368,14 @@ it("wires preflight, a private egress binding and per-lease exchange through one
           client_assertion_type: CLIENT_ASSERTION_TYPE,
           client_assertion: assertion,
           subject_token: subjectToken,
+          ...target,
           subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
           resource,
         }),
       });
+    }
+    for (const target of [{ run_id: "other" }, { repo: "team/other" }, { scope: "write" }]) {
+      expect((await exchange(token, target)).status).toBe(403);
     }
     expect(await (await exchange(token)).json()).toMatchObject({ expires_in: 10, scope: "read" });
     now = 1_008;
@@ -287,6 +418,7 @@ it("wires preflight, a private egress binding and per-lease exchange through one
 function gatewayResponse(
   gateway: { port: number; serverName: string; caPem: string },
   token?: string,
+  body?: string,
 ) {
   return new Promise<{
     status: number | undefined;
@@ -301,7 +433,13 @@ function gatewayResponse(
         method: "POST",
         servername: gateway.serverName,
         ca: gateway.caPem,
-        headers: token ? { authorization: `Bearer ${token}` } : {},
+        headers: {
+          ...(token && { authorization: `Bearer ${token}` }),
+          ...(body && {
+            "content-type": "application/json",
+            "content-length": String(Buffer.byteLength(body)),
+          }),
+        },
         signal: AbortSignal.timeout(10_000),
       },
       (response) => {
@@ -320,7 +458,7 @@ function gatewayResponse(
       },
     );
     outbound.on("error", reject);
-    outbound.end();
+    outbound.end(body);
   });
 }
 

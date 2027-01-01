@@ -334,17 +334,20 @@ describe("triage", () => {
     const [turn] = await fake.recorded();
     if (!turn) throw new Error("no turn recorded");
     const allowed = turn.args.slice(turn.args.indexOf("--allowedTools") + 1);
-    expect(allowed.slice(0, 9)).toEqual([
-      "Read",
-      "Glob",
-      "Grep",
-      "Bash(git log *)",
-      "Bash(git show *)",
-      "Bash(git grep *)",
-      "Write(./.factory-out/**)",
-      "Edit(./.factory-out/**)",
-      "mcp__factory__ask",
-    ]);
+    expect(allowed).toEqual(
+      expect.arrayContaining([
+        "Read",
+        "Glob",
+        "Grep",
+        "Bash(git log -1)",
+        "Bash(git show HEAD)",
+        "Bash(git grep -n TODO)",
+        "Write(./.factory-out/**)",
+        "Edit(./.factory-out/**)",
+        "mcp__factory__ask",
+      ]),
+    );
+    expect(allowed.some((rule) => rule.startsWith("Bash(") && rule.includes("*"))).toBe(false);
     expect(turn.args).toEqual(
       expect.arrayContaining(["--permission-mode", "dontAsk", "--model", "claude-sonnet-5-5"]),
     );
@@ -437,6 +440,32 @@ describe("triage", () => {
     expectCleanedUp();
   });
 
+  test("a non-change output narrows write permission before the session starts", async () => {
+    const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+    const fake = await triageHarness([
+      {
+        prompt: HEADINGS.workItem,
+        stdout: "claude/simple.jsonl",
+        run: `test "$(git remote get-url --push origin)" = /dev/null && ${writeOutput(triage, "triage.json")}`,
+      },
+    ]);
+    const executor = createAgentStageExecutor(deps(fake.factory));
+    const request = triageRequest({ permissions: "workspace_write" });
+    const refused = await executor.run(
+      { ...request, pushRef: "refs/heads/factory/r_test1/triage" },
+      hooks(),
+    );
+    expect(refused).toMatchObject({ kind: "failed", error: { code: "invalid_request" } });
+    expect(proxy.opened).toHaveLength(0);
+    kind(await executor.run(request, hooks()), "submitted");
+    expect(proxy.opened[0]?.pushRefs).toEqual([]);
+    const [turn] = await fake.recorded();
+    expect(turn?.args).toContain("--allowedTools");
+    expect(turn?.args).toContain("Bash(git log -1)");
+    expect(turn?.args).not.toContain("Bash(git log *)");
+    expect(turn?.args).not.toContain("Bash(git push *)");
+  });
+
   test("fails the attempt when the agent pushes from a read-only stage", async () => {
     const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
     const fake = await fakeHarness({
@@ -446,7 +475,7 @@ describe("triage", () => {
         {
           prompt: HEADINGS.workItem,
           stdout: "claude/simple.jsonl",
-          run: `${writeOutput(triage, "triage.json")} && git commit -q --allow-empty -m sneaky && (git push -q origin HEAD:refs/heads/main || true)`,
+          run: `${writeOutput(triage, "triage.json")} && git commit -q --allow-empty -m sneaky && (git push -q "$(git remote get-url origin)" HEAD:refs/heads/main || true)`,
         },
       ],
     });
@@ -494,6 +523,40 @@ describe("triage", () => {
     expect(outcome.error.message.length).toBeLessThan(1500);
     expect(outcome.error.message).toContain("42 updates omitted");
   });
+
+  for (const [description, change] of [
+    ["editing a tracked file", "echo changed > src/math.js"],
+    ["deleting a tracked file", "rm README.md"],
+    ["creating an ignored file", "echo ignored.txt >> .git/info/exclude && echo new > ignored.txt"],
+    ["committing a change", "echo changed > README.md && git commit -qam changed"],
+  ]) {
+    test(`rejects read-only Codex after ${description} despite a valid output`, async () => {
+      const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
+      const fake = await fakeHarness({
+        dir,
+        harness: "codex",
+        sessionId: CODEX_SESSION,
+        turns: [
+          {
+            prompt: HEADINGS.workItem,
+            stdout: "codex/simple.jsonl",
+            run: `${change} && ${writeOutput(triage, "triage.json")}`,
+          },
+        ],
+      });
+      const outcome = kind(
+        await createAgentStageExecutor(
+          deps(fake.factory, {
+            priceTable: { "gpt-test-model": { inputPerMTok: 1, outputPerMTok: 8 } },
+          }),
+        ).run(triageRequest({ harness: "codex", model: "openai/gpt-test-model" }), hooks()),
+        "failed",
+      );
+      expect(outcome.error.code).toBe("read_only_violation");
+      expect(outcome.retryable).toBe(false);
+      expectCleanedUp();
+    });
+  }
 
   test("runs Codex the same way", async () => {
     const triage = await hostFile("triage.json", JSON.stringify(TRIAGE));
@@ -1197,13 +1260,22 @@ describe("a pull request head (#380)", () => {
       {
         prompt: "inspecting a pull request",
         stdout: "claude/simple.jsonl",
-        run: `${writeOutput(triage, "triage.json")} && { git rev-parse HEAD; git cat-file -e ${forge.baseSha} && echo base-present; git diff --name-only ${forge.baseSha}...HEAD; } > ${JSON.stringify(probe)} && git commit -q --allow-empty -m sneaky && (git push -q origin +HEAD:refs/heads/main || true)`,
+        run: `${writeOutput(triage, "triage.json")} && { git rev-parse HEAD; git cat-file -e ${forge.baseSha} && echo base-present; git diff --name-only ${forge.baseSha}...HEAD; } > ${JSON.stringify(probe)} && git commit -q --allow-empty -m sneaky && (git push -q "$(git remote get-url origin)" +HEAD:refs/heads/main || true)`,
       },
     ]);
+    const request = withHead(headSha);
+    const agent = {
+      ...request.agent,
+      meta: { ...request.agent.meta, tools: { allow: ["Bash(git diff *)", "Bash(git log *)"] } },
+    };
     const outcome = kind(
-      await createAgentStageExecutor(deps(fake.factory)).run(withHead(headSha), hooks()),
+      await createAgentStageExecutor(deps(fake.factory)).run({ ...request, agent }, hooks()),
       "failed",
     );
+    const [turn] = await fake.recorded();
+    expect(turn?.args).toContain(`Bash(git diff ${forge.baseSha}...HEAD)`);
+    expect(turn?.args).toContain(`Bash(git log ${forge.baseSha}..HEAD)`);
+    expect(turn?.args).not.toContain("Bash(git diff *)");
     expect(outcome).toMatchObject({ retryable: false, error: { code: "push_refused" } });
     expect((await readFile(probe, "utf8")).trim().split("\n")).toEqual([
       headSha,
@@ -3847,7 +3919,7 @@ describe("live guidance", () => {
     });
   }
 
-  test("a preview command runs after setup and readiness is checked before publication", async () => {
+  async function readOnlyPreview(editCheckout: boolean) {
     const reserve = await import("node:net").then(({ createServer }) => createServer());
     reserve.listen(0, "127.0.0.1");
     await once(reserve, "listening");
@@ -3864,7 +3936,12 @@ describe("live guidance", () => {
         {
           prompt: `Preview port: ${port}`,
           stdout: "claude/simple.jsonl",
-          run: `while ! grep -q yes ${JSON.stringify(marker)}; do sleep 0.1; done; ${writeOutput(triage, "triage.json")}`,
+          run: [
+            `while ! grep -q yes ${JSON.stringify(marker)}; do sleep 0.1; done`,
+            "test ! -e .next/cache",
+            ...(editCheckout ? ["echo changed > README.md"] : []),
+            writeOutput(triage, "triage.json"),
+          ].join(" && "),
         },
       ],
     });
@@ -3875,26 +3952,45 @@ describe("live guidance", () => {
           setup: ["printf ready > preview-ready"],
           preview: {
             port,
-            ready_path: "/preview-ready",
-            command: `test -f preview-ready && python3 -m http.server ${port} --bind 127.0.0.1`,
+            ready_path: "/.next/cache",
+            // Wait for the harness to start so the cache write happens during the turn.
+            command: [
+              `while ! test -s ${JSON.stringify(fake.record)}; do sleep 0.1; done`,
+              "mkdir -p .next && cp preview-ready .next/cache",
+              `exec python3 -m http.server ${port} --bind 127.0.0.1`,
+            ].join(" && "),
           },
         },
       },
     });
+    let published: { port: number; cache: string } | undefined;
     const h = hooks({
       session: {
         onGuidance: () => () => {},
         delivered() {},
         async preview(opened, target) {
-          expect(opened).toBe(port);
-          expect(await (await fetch(new URL("/preview-ready", target))).text()).toBe("ready");
+          const cache = await (await fetch(new URL("/.next/cache", target))).text();
+          published = { port: opened, cache };
           await writeFile(marker, "yes");
           return { ok: true, value: { url: "http://preview.test:7400/" } };
         },
       },
     });
     const outcome = await createAgentStageExecutor(deps(fake.factory)).run(attempt, h);
-    expect(outcome.kind).toBe("submitted");
+    expect(published).toEqual({ port, cache: "ready" });
     expectCleanedUp();
+    return outcome;
+  }
+
+  test("a preview command runs after setup and writes its cache during a read-only turn", async () => {
+    expect((await readOnlyPreview(false)).kind).toBe("submitted");
+  });
+
+  test("a preview cache write does not excuse a read-only agent editing the checkout", async () => {
+    expect(await readOnlyPreview(true)).toMatchObject({
+      kind: "failed",
+      error: { code: "read_only_violation" },
+      retryable: false,
+    });
   });
 });

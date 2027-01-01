@@ -8,11 +8,13 @@ export {
   GATEWAY_CONFIG_PATH,
   GATEWAY_SIGNING_KEY_PATH,
   type GatewayDeployment,
+  type GatewayPiiPolicy,
   type GatewayResult,
   type GatewayUpstream,
   generateGatewayConfig,
   lintGatewayConfig,
 } from "./config.ts";
+export { createPiiRedactor } from "./pii-redact.ts";
 export {
   type GatewayProbeCode,
   type GatewayProbeInput,

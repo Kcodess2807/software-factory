@@ -11,7 +11,12 @@ import {
   TOKEN_EXCHANGE_GRANT,
 } from "./oauth.ts";
 import { err, ok, type Result } from "./result.ts";
-import { type RunTokenClaims, verifyRunToken } from "./run-token.ts";
+import {
+  type RunTokenClaims,
+  readScope,
+  type VerifyRunTokenOptions,
+  verifyRunToken,
+} from "./run-token.ts";
 import type { RunRegistry } from "./runs.ts";
 import type { UpstreamResource, UpstreamTokenSource } from "./upstream.ts";
 
@@ -22,6 +27,8 @@ export interface GatewayClient extends ClientRecord {
    * token minted for another gateway is refused even if this one is fooled.
    */
   readonly runTokenAudience: string;
+  /** Pin a dedicated gateway to a stage or resolve a shared gateway's registered authority. */
+  readonly expected?: VerifyRunTokenOptions["expected"];
 }
 
 export interface ExchangeContext {
@@ -113,13 +120,33 @@ export async function exchangeToken(
     issuer: ctx.runIssuer,
     audience: gateway.runTokenAudience,
     keys: ctx.runKeys,
+    ...(gateway.expected && { expected: gateway.expected }),
     now,
   });
   if (!verified.ok) {
+    if (verified.error.code === "stage_mismatch")
+      return deny(ctx, { ...oauthError("invalid_grant", "stage mismatch"), status: 403 }, who);
     return deny(ctx, oauthError("invalid_grant", `run token ${verified.error.code}`), who);
   }
   const claims = verified.value;
   const run = { ...who, run_id: claims.run_id, actor: claims.act.sub, resource };
+
+  // A supplied target may only narrow the signed identity. Never use form data as authority.
+  for (const [name, value] of Object.entries({
+    run_id: claims.run_id,
+    stage_id: claims.stageId,
+    attempt: claims.attempt,
+    repo: claims.repo,
+    lease_id: claims.lease_id,
+    stage_access: claims.stageAccess,
+  })) {
+    const target = single(form, name);
+    if (
+      !target.ok ||
+      (target.value !== undefined && (value === undefined || target.value !== String(value)))
+    )
+      return deny(ctx, { ...oauthError("invalid_grant", "stage mismatch"), status: 403 }, run);
+  }
 
   // 4. Is the run still alive, and is this one of its tokens?
   if (ctx.requireLease && !claims.lease_id)
@@ -144,6 +171,8 @@ export async function exchangeToken(
 
   // 6. Scope can only be narrowed below the run's maximum, never widened.
   const scopes = requestedScopes ?? [...allowed.scopes];
+  if (claims.stageAccess === "read_only" && (!scopes.length || !scopes.every(readScope)))
+    return deny(ctx, { ...oauthError("invalid_scope", "read-only stage"), status: 403 }, run);
   const excess = scopes.filter((scope) => !allowed.scopes.includes(scope));
   if (excess.length > 0) {
     return deny(ctx, oauthError("invalid_scope", `scope beyond the run's maximum`), run);
@@ -169,6 +198,16 @@ export async function exchangeToken(
             : oauthError("temporarily_unavailable", `upstream ${code}: ${detail}`);
     return deny(ctx, mapped, run);
   }
+
+  if (
+    token.value.scopes.some((scope) => !scopes.includes(scope)) ||
+    (claims.stageAccess === "read_only" && !token.value.scopes.length)
+  )
+    return deny(
+      ctx,
+      { ...oauthError("invalid_scope", "unexpected upstream scope"), status: 403 },
+      run,
+    );
 
   // 8. The run may have ended while the upstream call was in flight.
   if (ctx.runs.status(claims.run_id, claims.jti, claims.lease_id, claims.exp) !== "active") {

@@ -51,6 +51,7 @@ const now = () => Math.floor(Date.now() / 1000);
 describe("an allowed run works", () => {
   it("a real MCP client lists and calls its tools through the gateway", async () => {
     const run = await startRun(coordinator, { profile: "triage-readonly" });
+    expect(run.claims.stageAccess).toBe("read_only");
     const client = new Client({ name: "sf-p0-08-sdk-client", version: "0.0.0" });
     await client.connect(
       new StreamableHTTPClientTransport(new URL(HOST.gateway), {
@@ -89,6 +90,7 @@ describe("an allowed run works", () => {
 
   it("each upstream server is sent a token for itself and no other", async () => {
     const run = await startRun(coordinator, { profile: "bugfix-small" });
+    expect(run.claims.stageAccess).toBe("workspace_write");
     const session = await openSession(run.token);
     expect(await listTools(run.token, session)).toEqual([
       "tracker_comment_issue",
@@ -116,6 +118,7 @@ describe("an allowed run works", () => {
       startRun(coordinator, { profile: "triage-readonly" }),
       startRun(coordinator, { profile: "repo-admin" }),
     ]);
+    expect(admin.claims.stageAccess).toBe("workspace_write");
     const [readerSession, adminSession] = await Promise.all([
       openSession(reader.token),
       openSession(admin.token),
@@ -134,6 +137,14 @@ describe("an allowed run works", () => {
 });
 
 describe("hidden tools are not listed", () => {
+  it("an explicit read-only stage narrows a write profile before registration", async () => {
+    const run = await startRun(coordinator, { profile: "repo-admin", stageAccess: "read_only" });
+    expect(run.claims.stageAccess).toBe("read_only");
+    expect(run.claims.allowed).toEqual(PROFILES["triage-readonly"]);
+    const session = await openSession(run.token);
+    expect(await listTools(run.token, session)).toEqual(["tracker_read_issue"]);
+  });
+
   it("tools/list returns exactly the profile's tools", async () => {
     const run = await startRun(coordinator, { profile: "triage-readonly" });
     const session = await openSession(run.token);
@@ -310,6 +321,8 @@ describe("a call outside the allowed list is refused", () => {
   it("at the upstream server too, when a profile lists a tool without its scope", async () => {
     // A profile mistake: the tool is allowed, the scope it needs is not.
     const run = await startRun(coordinator, {
+      profile: "repo-admin",
+      stageAccess: "workspace_write",
       allowed: {
         tracker: { resource: TRACKER_RESOURCE, tools: ["delete_repo"], scopes: ["issues:read"] },
       },

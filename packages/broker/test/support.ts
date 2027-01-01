@@ -36,6 +36,13 @@ export const BOT = "bot:acme";
 
 export const ACCESS_TOKEN_URN = "urn:ietf:params:oauth:token-type:access_token";
 
+export const WRITE_STAGE = {
+  stageAccess: "workspace_write",
+  stageId: "implement",
+  repo: "team/repo",
+  attempt: 1,
+} as const;
+
 /** The profile used by most tests: read-only on the tracker, nothing on the wiki. */
 export const READ_ONLY: Record<string, AllowedServer> = {
   tracker: { resource: TRACKER, tools: ["read_issue"], scopes: ["issues:read"] },

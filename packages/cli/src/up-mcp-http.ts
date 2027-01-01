@@ -5,6 +5,7 @@ import { createServer } from "node:https";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { createPiiRedactor, type GatewayPiiPolicy } from "@agentrail/mcp-gateway";
 import type { McpGateway } from "@agentrail/sandbox/gateway";
 
 const HOST = "127.0.0.1";
@@ -15,7 +16,9 @@ export async function openMcpTlsFront(
   directory: string,
   upstreamPort: number,
   admit?: (token: string, drain: () => Promise<void>) => Promise<(() => void) | undefined>,
+  policy?: GatewayPiiPolicy,
 ): Promise<McpGateway & { close(): Promise<void> }> {
+  const pii = createPiiRedactor(policy);
   const keyFile = join(directory, "tls-key.pem");
   const certFile = join(directory, "tls-cert.pem");
   let key: Buffer;
@@ -60,6 +63,10 @@ export async function openMcpTlsFront(
       outgoing.writeHead(404).end();
       return;
     }
+    if ((incoming.headers["content-encoding"] ?? "identity") !== "identity") {
+      outgoing.writeHead(415).end();
+      return;
+    }
     async function forward() {
       let cancel: (() => void) | undefined;
       let upstreamClosed: Promise<void> | undefined;
@@ -90,12 +97,29 @@ export async function openMcpTlsFront(
           path: "/mcp",
           method: incoming.method,
           agent: false,
-          headers: forwardHeaders(incoming.headers),
+          headers: { ...forwardHeaders(incoming.headers), "accept-encoding": "identity" },
         },
         (response) => {
+          if ((response.headers["content-encoding"] ?? "identity") !== "identity") {
+            response.destroy();
+            outgoing.writeHead(502).end();
+            return;
+          }
+          const type = response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
+          const filter = pii.stream(
+            type === "text/event-stream"
+              ? "sse"
+              : type === "application/json" || type?.endsWith("+json")
+                ? "json"
+                : "text",
+          );
           outgoing.writeHead(response.statusCode ?? 502, forwardHeaders(response.headers));
           response.on("error", () => outgoing.destroy());
-          response.pipe(outgoing);
+          filter.on("error", () => {
+            response.destroy();
+            outgoing.destroy();
+          });
+          response.pipe(filter).pipe(outgoing);
         },
       );
       upstreamClosed = new Promise<void>((resolve) => upstream.once("close", resolve));
@@ -107,7 +131,12 @@ export async function openMcpTlsFront(
       });
       outgoing.on("close", () => upstream.destroy());
       incoming.on("error", () => upstream.destroy());
-      incoming.pipe(upstream);
+      const args = pii.stream("json");
+      args.on("error", () => {
+        if (!outgoing.headersSent) outgoing.writeHead(400).end();
+        upstream.destroy();
+      });
+      incoming.pipe(args).pipe(upstream);
     }
     void forward().catch(() => {
       if (outgoing.headersSent) outgoing.destroy();
@@ -138,6 +167,12 @@ export async function openMcpTlsFront(
 function forwardHeaders(headers: IncomingHttpHeaders): IncomingHttpHeaders {
   const forwarded = { ...headers };
   for (const name of [
+    // Payloads have been rewritten. Let HTTP frame them and never reuse stale digests.
+    "content-length",
+    "content-md5",
+    "content-digest",
+    "digest",
+    "etag",
     "connection",
     "keep-alive",
     "proxy-authenticate",

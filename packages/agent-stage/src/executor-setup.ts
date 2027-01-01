@@ -8,10 +8,10 @@ import type { Attempt } from "./executor-attempt.ts";
 import { branchName } from "./executor-git.ts";
 import { redactPromptStrings } from "./executor-harness.ts";
 import type { HarnessFactory } from "./executor-types.ts";
-import { REPO_DIR } from "./git.ts";
+import { OUTPUT_DIR, REPO_DIR } from "./git.ts";
 import { defaultHarnessModel } from "./harnesses.ts";
 import { planOutputs } from "./outputs.ts";
-import { permissionPolicy } from "./permissions.ts";
+import { permissionPolicy, stageAccess } from "./permissions.ts";
 import {
   initialPrompt,
   MAX_INPUT_CHARS,
@@ -41,6 +41,50 @@ import {
   setupStep,
 } from "./setup.ts";
 import { type FetchedSkill, fetchSkills } from "./skills.ts";
+
+// Codex's allowlist still grants workspace writes for .factory-out. Compare
+// the actual checkout, including ignored setup files, outside the driver's
+// control. Git status alone misses ignored files and changes committed locally.
+// Batch regular files and hash their raw bytes without invoking Git filters.
+const CHECKOUT_DIGEST = String.raw`
+set -e
+test ! -L ./${OUTPUT_DIR}
+manifest=$(mktemp "$TMPDIR/checkout.XXXXXXXX")
+trap 'rm -f "$manifest"' EXIT
+git rev-parse --verify HEAD > "$manifest"
+git diff --cached --quiet --no-ext-diff --no-textconv HEAD -- . ':(exclude)${OUTPUT_DIR}'
+find . \( -path ./.git -o -path ./${OUTPUT_DIR} \) -prune -o \
+  -type f -exec sh -ec '
+    for file do
+      if test -x "$file"; then printf "x%s\000" "$file"; else printf "f%s\000" "$file"; fi
+    done
+    git hash-object --no-filters -- "$@"
+  ' sh {} + -o \
+  -type l -exec sh -ec '
+    for file do
+      printf "l%s\000" "$file"
+      readlink "$file"
+      printf "\000"
+    done
+  ' sh {} + -o \
+  ! -type d -exec sh -c 'exit 1' sh {} + >> "$manifest"
+git hash-object --stdin < "$manifest"
+`;
+
+async function checkoutDigest(
+  sandbox: Sandbox,
+  env: Readonly<Record<string, string>>,
+  signal: AbortSignal,
+): Promise<Step<string>> {
+  const result = await runCommand(sandbox, ["sh", "-c", CHECKOUT_DIGEST], {
+    cwd: REPO_DIR,
+    env,
+    signal,
+  });
+  if (result.code !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})\n$/.test(result.stdout))
+    return fail("read_only_violation", "cannot verify the read-only checkout", false);
+  return ok(result.stdout);
+}
 
 export async function run(this: Attempt): Promise<AgentStageOutcome> {
   const { request, deps } = this;
@@ -129,6 +173,17 @@ export async function run(this: Attempt): Promise<AgentStageOutcome> {
   );
   if (this.reason) return this.stopped();
   if (!prepared.ok) return this.failed(prepared.error);
+  const access = stageAccess(request);
+  if (access === "read_only") {
+    // Keep fetches on the scoped proxy. Never let Git fall back to its fetch URL for pushes.
+    const disabled = await this.git?.(["remote", "set-url", "--push", "origin", "/dev/null"]);
+    if (disabled?.code !== 0)
+      return this.failed({
+        code: "git_failed",
+        message: "cannot disable git push",
+        retryable: false,
+      });
+  }
   const setup = await this.runSetup(sandbox, prepared.value);
   if (this.reason) return this.stopped();
   if (!setup.ok) return this.failed(setup.error);
@@ -142,15 +197,34 @@ export async function run(this: Attempt): Promise<AgentStageOutcome> {
     } else if (!this.hooks.session?.preview || !this.sandbox) {
       this.notes.push("This worker has no preview listener for its connection mode.");
     } else {
-      this.closePreview = startPreview({
-        sandbox: this.sandbox,
-        preview,
-        session: this.hooks.session,
-        signal: this.halt.signal,
-        cwd: REPO_DIR,
-        env: prepared.value,
-        note: (message) => this.notes.push(message),
-      });
+      // Dev servers write caches while the agent runs. Give a read-only stage's
+      // server a private copy, including setup files, destroyed with the sandbox.
+      // Write stages still preview the agent's live edits.
+      let cwd: string | undefined = REPO_DIR;
+      if (preview.command && access === "read_only") {
+        const copy = `preview-${crypto.randomUUID()}`;
+        const copied = await this.wait("sandbox_timeout", "copy preview checkout", () =>
+          runCommand(sandbox, ["cp", "-RP", `${REPO_DIR}/.`, copy], {
+            env: prepared.value,
+            signal: this.halt.signal,
+          }),
+        );
+        if (this.reason) return this.stopped();
+        cwd = copied.code === 0 ? copy : undefined;
+      }
+      if (!cwd) {
+        this.notes.push("The preview could not start because its checkout could not be copied.");
+      } else {
+        this.closePreview = startPreview({
+          sandbox: this.sandbox,
+          preview,
+          session: this.hooks.session,
+          signal: this.halt.signal,
+          cwd,
+          env: prepared.value,
+          note: (message) => this.notes.push(message),
+        });
+      }
     }
   }
 
@@ -174,8 +248,22 @@ export async function run(this: Attempt): Promise<AgentStageOutcome> {
   if (!configured.ok) return this.failed(configured.error);
   const spec = this.sessionSpec(prepared.value, configured.value, kind, modelProxyUrl);
   if (!spec.ok) return this.failed(spec.error);
+  const snapshot = () =>
+    this.wait("sandbox_timeout", "verify read-only checkout", () =>
+      checkoutDigest(sandbox, prepared.value, this.halt.signal),
+    );
+  const before = access === "read_only" ? await snapshot() : undefined;
+  if (before && !before.ok) return this.failed(before.error);
   this.setStep("start harness session");
-  const started = await this.startSession(driver.value, spec.value);
+  const started = await this.startSession(driver.value, {
+    ...spec.value,
+    permissions: permissionPolicy(
+      request.agent.meta,
+      access,
+      request.profile?.spec.mcp,
+      request.repo.head ? request.repo.baseSha : undefined,
+    ),
+  });
   if (this.reason) return this.stopped();
   if (!started.ok) return this.failed(started.error);
 
@@ -233,7 +321,17 @@ Preview port: ${preview.port}. Bind the application to 127.0.0.1.`
       : basePrompt;
 
   // 6–7. Turns, outputs, push.
-  return this.turns(prompt);
+  const outcome = await this.turns(prompt);
+  if (!before || outcome.kind === "failed" || outcome.kind === "canceled") return outcome;
+  const after = await snapshot();
+  if (!after.ok) return this.failedWithEvidence(after.error);
+  if (before.value !== after.value)
+    return this.failedWithEvidence({
+      code: "read_only_violation",
+      message: `a read-only stage changed files outside ${OUTPUT_DIR}`,
+      retryable: false,
+    });
+  return outcome;
 }
 
 export function plan(this: Attempt): Step<{ factory: HarnessFactory; provider: ChosenProvider }> {
@@ -252,7 +350,7 @@ export function plan(this: Attempt): Step<{ factory: HarnessFactory; provider: C
   if (
     request.harness === "goose" &&
     outputs.value.some((o) => o.kind !== "change") &&
-    !gooseCanWrite(permissionPolicy(request.agent.meta, request.permissions))
+    !gooseCanWrite(permissionPolicy(request.agent.meta, stageAccess(request)))
   ) {
     return fail(
       "invalid_request",
@@ -285,7 +383,7 @@ export function plan(this: Attempt): Step<{ factory: HarnessFactory; provider: C
     if (!request.pushRef.startsWith(prefix) || request.pushRef.length === prefix.length) {
       return fail("invalid_request", `pushRef ${request.pushRef} is not under ${prefix}`, false);
     }
-    if (request.permissions !== "workspace_write") {
+    if (stageAccess(request) !== "workspace_write") {
       return fail("invalid_request", "a read-only stage can't have a pushRef", false);
     }
   }
@@ -422,6 +520,8 @@ export async function createSandbox(
     labels: {
       "io.agentrail.run": request.runId,
       "io.agentrail.stage": request.stage.id,
+      "io.agentrail.repo": request.repo.slug,
+      "io.agentrail.access": stageAccess(request),
       "io.agentrail.attempt": String(request.stage.attempt),
     },
   });

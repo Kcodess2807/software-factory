@@ -52,6 +52,28 @@ describe("permission policy", () => {
     expect(ruleMatches("a.b", { tool: "aXb", input: {} })).toBe(false);
   });
 
+  it("uses the live inspection check only for Bash and keeps explicit denials authoritative", () => {
+    let checked = 0;
+    const guarded: PermissionPolicy = {
+      ...policy,
+      denyTools: ["Bash(git diff private)"],
+      allowInspection(command) {
+        checked++;
+        return command.trim().split(/\s+/).join(" ") !== "git diff hidden";
+      },
+    };
+    const decision = (input: unknown) =>
+      decidePermission(guarded, { tool: "Bash", input }).decision;
+    expect(decision({ command: "git diff private" })).toBe("deny");
+    expect(decision({ path: "git diff HEAD" })).toBe("deny");
+    expect(checked).toBe(0);
+    expect(decision({ command: "git   diff private" })).toBe("deny");
+    expect(decision({ command: "git diff hidden" })).toBe("deny");
+    expect(decision({ command: "git show HEAD" })).toBe("allow");
+    expect(decidePermission(guarded, { tool: "Write", input: {} }).decision).toBe("deny");
+    expect(checked).toBe(3);
+  });
+
   it("the default policy is a read-only allowlist plus the factory tools", () => {
     expect(DEFAULT_PERMISSION_POLICY.mode).toBe("allowlist");
     expect(

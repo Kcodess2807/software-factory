@@ -21,6 +21,7 @@ import {
   UPSTREAM_AS,
   WIKI,
   type World,
+  WRITE_STAGE,
 } from "./support.ts";
 
 let world: World;
@@ -105,6 +106,7 @@ describe("token exchange: the allowed path", () => {
 
   it("narrows scope on request and defaults to the run's maximum", async () => {
     const run = await world.startRun({
+      ...WRITE_STAGE,
       allowed: {
         tracker: {
           resource: TRACKER,
@@ -251,6 +253,7 @@ describe("token exchange: which subject tokens are accepted", () => {
     // Same run id, different jti: as if the signing key leaked and a token was forged.
     const forged = await world.mint({
       runId: "r_shared",
+      ...WRITE_STAGE,
       allowed: {
         tracker: { resource: TRACKER, tools: ["delete_repo"], scopes: ["repo:admin"] },
       },
@@ -303,6 +306,7 @@ describe("token exchange: what a run may reach", () => {
   it("refuses a resource the broker has no configuration for", async () => {
     const elsewhere = "https://elsewhere.test/mcp";
     const run = await world.mint({
+      ...WRITE_STAGE,
       allowed: { elsewhere: { resource: elsewhere, tools: ["x"], scopes: [] } },
     });
     // Registered directly: preflight would have refused to start this run.
@@ -317,23 +321,29 @@ describe("token exchange: what a run may reach", () => {
   });
 
   it("refuses scope beyond the run's maximum, even when the connection has it", async () => {
-    const run = await world.startRun();
-    for (const scope of ["repo:admin", "issues:read repo:admin", "issues:write"]) {
-      const result = await world.exchange(run.token, TRACKER, { scope });
-      expect(result.body.error).toBe("invalid_scope");
+    // A write-capable stage must still respect the run's narrower grant.
+    for (const stage of [{}, WRITE_STAGE]) {
+      const run = await world.startRun(stage);
+      for (const scope of ["repo:admin", "issues:read repo:admin", "issues:write"]) {
+        const result = await world.exchange(run.token, TRACKER, { scope });
+        expect(result.body.error).toBe("invalid_scope");
+      }
     }
     expect(world.upstreamCalls).toEqual([]);
   });
 
   it("refuses an empty scope, which upstream would read as 'everything'", async () => {
-    const run = await world.startRun();
-    const result = await world.exchange(run.token, TRACKER, { scope: "" });
-    expect(result.body.error).toBe("invalid_scope");
+    for (const stage of [{}, WRITE_STAGE]) {
+      const run = await world.startRun(stage);
+      const result = await world.exchange(run.token, TRACKER, { scope: "" });
+      expect(result.body.error).toBe("invalid_scope");
+    }
     expect(world.as.stats.issued).toEqual([]);
   });
 
   it("refuses a scope the run claims but the connection never had", async () => {
     const run = await world.mint({
+      ...WRITE_STAGE,
       allowed: { wiki: { resource: WIKI, tools: ["x"], scopes: ["pages:write"] } },
     });
     // Registered directly: preflight would have refused to start this run.
@@ -372,7 +382,7 @@ describe("token exchange: what a run may reach", () => {
           const allowed = Object.fromEntries(
             servers.map((server, index) => [`s${index}`, { ...server, tools: ["t"] }]),
           );
-          const run = await world.mint({ allowed });
+          const run = await world.mint({ ...WRITE_STAGE, allowed });
           await world.broker.startRun({
             id: run.claims.run_id,
             jti: run.claims.jti,
