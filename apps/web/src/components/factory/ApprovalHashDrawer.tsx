@@ -13,6 +13,7 @@ import {
   type Binding,
   type DiffLineComment,
   type EvidenceCard,
+  type GateRow,
   type InboxItem,
   type InboxResponse,
   isSha256,
@@ -53,6 +54,7 @@ import { TextArea } from "../ui/text-area.tsx";
 import { TextField } from "../ui/text-field.tsx";
 import type { Act, ViewState } from "./FactoryShell.tsx";
 import {
+  type EvalReads,
   evidenceFor,
   gateVerdict,
   isMandatory,
@@ -60,6 +62,7 @@ import {
   readinessOf,
 } from "./GatesAndCommitPanel.tsx";
 import { HashLine, usePatchLock } from "./PatchDiffPane.tsx";
+import { checkKey, disclosureOf, type Fact } from "./ReviewProof.ts";
 import {
   holdReason,
   Icon,
@@ -101,6 +104,20 @@ export type Grant = {
   status: "pending" | "active" | "revoked" | "expired";
 };
 export type Away = AwayModePolicy;
+/** The proof of the pinned version, as the page that loaded it shows it. */
+export type ProofParts = {
+  summary: ReactNode;
+  tour: ReactNode;
+  shots: ReactNode;
+  facts: readonly Fact[];
+  /** Scorecards as they were read, by `checkKey` */
+  evals: EvalReads["byCheck"];
+  /** The evidence isn't what it was when this review opened. Nothing is decided on the new one
+   * before it has been loaded. */
+  changed: { text: string; was: readonly Sha256[]; now: Sha256 | null } | null;
+  /** A check's findings with what can be done about them */
+  findings: (card: EvidenceCard, row: GateRow) => ReactNode;
+};
 export interface Props {
   variant: "inbox" | "drawer" | "embedded";
   tab: "approvals" | "blocked" | "permissions";
@@ -126,6 +143,13 @@ export interface Props {
   onAway?: (policy: Away) => Promise<Result<Away>>;
   onReload: () => void;
   onClose: () => void;
+  parts?: ProofParts;
+  /** What comes first. It changes the order and nothing else. */
+  density?: "L3" | "L4" | "L5";
+  /** The rows the list shows. A selected row opens whether it is listed or not. */
+  listed?: ReadonlySet<string>;
+  listNote?: ReactNode;
+  detailNote?: ReactNode;
 }
 
 /* ------------------------------------------------------------------ is it still what was read */
@@ -196,7 +220,7 @@ export function cardsFor(
 ): Map<EvidenceCard, Binding[]> {
   const cards = new Map<EvidenceCard, Binding[]>();
   for (const b of bindsTo) {
-    const card = evidenceFor(detail.evidence, detail.run.id, b.hash);
+    const card = evidenceFor(detail.evidence, detail.run.id, b.hash, b.name);
     if (card) cards.set(card, [...(cards.get(card) ?? []), b]);
   }
   return cards;
@@ -217,9 +241,18 @@ export function proofOf(
   const named = (about: readonly Binding[], lines: readonly string[]) =>
     bindsTo.length > 1 ? lines.map((l) => `${about.map((b) => b.name).join(", ")}: ${l}`) : lines;
   if (bindsTo.length === 0) blockers.push("Nothing is bound to this approval.");
-  for (const b of bindsTo)
-    if (!covered.has(b) && !isReadOnly(detail, b))
+  for (const b of bindsTo) {
+    if (covered.has(b)) continue;
+    // The same bytes under another name were checked as something else. That proves nothing here,
+    // and it isn't the same as having no checks either, so even a plan waits for its own.
+    const other = evidenceFor(detail.evidence, detail.run.id, b.hash)?.approving.find(
+      (a) => a.hash === b.hash,
+    );
+    if (other)
+      blockers.push(...named([b], [`The evidence for these bytes is for “${other.name}”.`]));
+    else if (!isReadOnly(detail, b))
       blockers.push(...named([b], ["There is no evidence for this version."]));
+  }
   const main = detail.run.artifact?.hash;
   for (const [card, about] of cards) {
     const needsChecks = about.some((b) => !isReadOnly(detail, b));
@@ -648,6 +681,7 @@ function ReviewPanel({
         ? `${REFUSAL_TEXT[refusal]}.`
         : null;
   const outdated = state.stale || guard.stale;
+  const changed = props.parts?.changed ?? null;
   /** What a refresh of the same version doesn't undo */
   const firm: Review = {
     viewer,
@@ -656,12 +690,15 @@ function ReviewPanel({
     reviewed,
     friction,
     actions: row?.actions ?? null,
-    hold: patch?.text ?? (outdated ? holdReason(guard, state) : over),
+    hold: patch?.text ?? (outdated ? holdReason(guard, state) : (over ?? changed?.text ?? null)),
     now,
   };
   const review: Review = { ...firm, hold: firm.hold ?? sendHold(guard, state) };
   const moved = movedSince(reviewed, approval, detail);
-  const stale = moved !== null || patch !== null || refusal === "stale_binding" || outdated;
+  const stale =
+    moved !== null || patch !== null || refusal === "stale_binding" || outdated || changed !== null;
+  /** Only the evidence is new. The artifacts are still the ones that were opened. */
+  const reproved = moved === null && patch === null && refusal === null ? changed : null;
   const lock = decisionLock(review);
   const recorded = approval.decisions.some((d) => d.actor.id === viewer.id);
   const pending = blocked || (outcome?.ok === true && !recorded);
@@ -740,6 +777,219 @@ function ReviewPanel({
   const claims = cards.flatMap(([card]) => card.claims);
   const proof = proofOf(detail, reviewed.bindsTo);
   const { requester, lastPusher } = detail.run;
+  const level = props.density ?? "L4";
+  const [full, setFull] = useState(false);
+  // The lock above says it all, so nothing that was proven for another version stays beside it
+  const parts = stale ? undefined : props.parts;
+  const binding = (
+    <section className="sf-ad__binding" aria-label="What this decision is about">
+      <h4>You decide on exactly this</h4>
+      {reviewed.bindsTo.map((b) => {
+        const git = reviewed.git.find((g) => g.name === b.name);
+        return (
+          <div key={b.name}>
+            <HashLine label={b.name} hash={b.hash} struck={stale} />
+            {git && (
+              <span className="sf-fv__hash">
+                <span className="sf-muted">Base</span> <code>{git.base}</code>{" "}
+                <span className="sf-muted">Head</span> <code>{git.head}</code>
+              </span>
+            )}
+            <div className="sf-fx-row">
+              <Button size="sm" variant="secondary" onClick={() => props.onViewArtifact(b)}>
+                View {b.name}
+              </Button>
+            </div>
+          </div>
+        );
+      })}
+      <div className="sf-fx-row">
+        <span className="sf-muted">
+          {reviewed.viewed ? "You opened this version." : "You haven't opened this version yet."}
+        </span>
+        {toDiff && (
+          <Button size="sm" variant="ghost" onClick={toDiff}>
+            Full diff
+          </Button>
+        )}
+      </div>
+    </section>
+  );
+  const groups = (
+    <div className="sf-ad__groups">
+      <section aria-label="Checks of this version">
+        <h4>Checks of this version</h4>
+        {cards.map(([card, about]) => (
+          <ul
+            key={card.evidenceHash}
+            className="sf-fv__plain"
+            aria-label={`Checks of ${about.map((b) => b.name).join(", ")}`}
+          >
+            {cards.length > 1 && (
+              <li>
+                <strong>{about.map((b) => b.name).join(", ")}</strong>
+              </li>
+            )}
+            {card.gates.map((g) => {
+              // A finding quotes its scenario as a summary may, so one answer covers both
+              const scorecard = props.parts?.evals.get(checkKey(g))?.scorecard;
+              const facts = props.parts?.facts.filter((f) => f.evidenceHash === card.evidenceHash);
+              const open = disclosureOf(g, facts, scorecard) === "open";
+              const v = gateVerdict(
+                g,
+                about.map((b) => b.hash),
+              );
+              return (
+                <li key={g.name}>
+                  <Status
+                    tone={
+                      v.met
+                        ? v.state === "waived"
+                          ? "waiting"
+                          : "pass"
+                        : v.state === "running"
+                          ? "running"
+                          : isMandatory(g)
+                            ? v.state === "blocked"
+                              ? "blocked"
+                              : "fail"
+                            : "waiting"
+                    }
+                  >
+                    {v.text}
+                  </Status>{" "}
+                  {g.name}
+                  {open ? (
+                    <>
+                      {g.summary && <span className="sf-muted"> {g.summary}</span>}
+                      {parts?.findings(card, g)}
+                    </>
+                  ) : (
+                    g.findings &&
+                    g.findings.length > 0 && (
+                      <span className="sf-muted">
+                        {" "}
+                        {plural(g.findings.length, "finding")}, not shown: this may be a holdout
+                      </span>
+                    )
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        ))}
+        {proof.recorded ? (
+          proof.blockers.length > 0 && (
+            <p>
+              <strong>Can't be approved yet.</strong> {proof.blockers[0]}
+            </p>
+          )
+        ) : proof.ok ? (
+          <p className="sf-muted">No checks are recorded for this version.</p>
+        ) : (
+          <p>{proof.blockers[0]}</p>
+        )}
+        {claims.length > 0 && (
+          <>
+            <h4>
+              What the agent says <Badge>Unverified</Badge>
+            </h4>
+            <ul className="sf-fv__plain">
+              {claims.map((c) => (
+                <li key={c.text}>{c.text}</li>
+              ))}
+            </ul>
+          </>
+        )}
+      </section>
+      <section aria-label="Who decides">
+        <h4>Who decides</h4>
+        <ul className="sf-fv__plain">
+          {approval.quorum.map((q) => (
+            <li key={q.group}>
+              {q.group}: {q.approvals} of {q.required}
+              {q.eligible.length > 0 && (
+                <span className="sf-muted">
+                  {" "}
+                  · may still decide: {q.eligible.map(nameOf).join(", ")}
+                </span>
+              )}
+            </li>
+          ))}
+          {approval.excluded.length > 0 && (
+            <li>Can't decide: {approval.excluded.map(nameOf).join(", ")}</li>
+          )}
+          {requester && <li>Requested by {nameOf(requester)}</li>}
+          {lastPusher && <li>Last pushed by {nameOf(lastPusher)}</li>}
+          {approval.expiresAt && (
+            <li>
+              {Date.parse(approval.expiresAt) <= now ? "Expired" : "Expires"}{" "}
+              {when(approval.expiresAt)}
+            </li>
+          )}
+        </ul>
+        {approval.decisions.length > 0 && (
+          <ul className="sf-fv__plain" aria-label="Decisions so far">
+            {approval.decisions.map((d) => (
+              <li key={`${d.actor.id}|${d.at}`}>
+                {nameOf(d.actor)}: {d.decision.replaceAll("_", " ")}
+                {d.comment && `, “${d.comment}”`} <span className="sf-muted">{when(d.at)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </div>
+  );
+  const plans = detail.artifacts?.filter(
+    (a) => a.type === "text/spec" && a.stage.branch === undefined,
+  );
+  const plan0 = plans?.find((a) => hashes.includes(a.hash)) ?? plans?.at(-1);
+  const spec = (
+    <p className="sf-rp-spec">
+      <strong>Spec</strong>{" "}
+      {plan0 ? (
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() => props.onViewArtifact({ name: plan0.name, hash: plan0.hash })}
+        >
+          Read {plan0.name}
+        </Button>
+      ) : (
+        <span className="sf-muted">No spec supplied. The title above is only a title.</span>
+      )}
+    </p>
+  );
+  const changes = cards.flatMap(([card]) => card.files ?? []);
+  const change = reviewed.bindsTo.find((b) => reviewed.git.some((g) => g.name === b.name));
+  const files = (
+    <section className="sf-rp-files" aria-label="Changed files">
+      <div className="sf-fx-row">
+        <h4>{plural(changes.length, "changed file")}</h4>
+        {change && (
+          <Button size="sm" onClick={() => props.onViewArtifact(change)}>
+            Full diff
+          </Button>
+        )}
+      </div>
+      {changes.length === 0 ? (
+        <p className="sf-muted">No files are listed for this version. Open it below.</p>
+      ) : (
+        <ul className="sf-fv__plain">
+          {changes.map((f) => (
+            <li key={f.path}>
+              <code>{f.path}</code>{" "}
+              <span className="sf-muted">
+                +{f.added} −{f.removed}
+              </span>{" "}
+              {f.protected && <Badge tone="warning">Protected</Badge>}
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
   return (
     <section
       ref={focusRef}
@@ -764,7 +1014,7 @@ function ReviewPanel({
           <Status tone={stale ? "stale" : approval.status === "open" ? "waiting" : "neutral"}>
             {stale ? "Locked" : approval.status.replaceAll("_", " ")}
           </Status>
-          {detail.run.riskTier && <Badge>{detail.run.riskTier} risk</Badge>}
+          {!parts?.summary && detail.run.riskTier && <Badge>{detail.run.riskTier} risk</Badge>}
           <span className="sf-muted">
             {approval.policy}, {stageName(approval.stage)}
           </span>
@@ -775,12 +1025,23 @@ function ReviewPanel({
         <div className="sf-fx-note sf-s sf-fv__lock" data-s="stale" role="alert">
           <Icon name="lock" />
           <div>
-            <p>{moved?.text ?? patch?.text ?? (refusal ? CHANGED : "This view is out of date.")}</p>
+            <p>
+              {moved?.text ??
+                patch?.text ??
+                reproved?.text ??
+                (refusal ? CHANGED : "This view is out of date.")}
+            </p>
             {(moved?.changes.length
               ? moved.changes
-              : reviewed.bindsTo.map((b) => ({ name: b.name, was: b.hash, now: patch?.to ?? null }))
+              : reproved
+                ? reproved.was.map((was) => ({ name: "evidence", was, now: reproved.now }))
+                : reviewed.bindsTo.map((b) => ({
+                    name: b.name,
+                    was: b.hash,
+                    now: patch?.to ?? null,
+                  }))
             ).map((c) => (
-              <div key={c.name}>
+              <div key={`${c.name}|${c.was}`}>
                 <HashLine label={`${c.name}, as you opened it`} hash={c.was} struck />
                 {c.now && c.now !== c.was ? (
                   <HashLine label={`${c.name}, now`} hash={c.now} />
@@ -798,146 +1059,39 @@ function ReviewPanel({
       )}
       {!stale && state.error !== null && <LoadError text={state.error} onReload={onReload} />}
 
-      <section className="sf-ad__binding" aria-label="What this decision is about">
-        <h4>You decide on exactly this</h4>
-        {reviewed.bindsTo.map((b) => {
-          const git = reviewed.git.find((g) => g.name === b.name);
-          return (
-            <div key={b.name}>
-              <HashLine label={b.name} hash={b.hash} struck={stale} />
-              {git && (
-                <span className="sf-fv__hash">
-                  <span className="sf-muted">Base</span> <code>{git.base}</code>{" "}
-                  <span className="sf-muted">Head</span> <code>{git.head}</code>
-                </span>
-              )}
-              <div className="sf-fx-row">
-                <Button size="sm" variant="secondary" onClick={() => props.onViewArtifact(b)}>
-                  View {b.name}
-                </Button>
-              </div>
-            </div>
-          );
-        })}
-        <div className="sf-fx-row">
-          <span className="sf-muted">
-            {reviewed.viewed ? "You opened this version." : "You haven't opened this version yet."}
-          </span>
-          {toDiff && (
-            <Button size="sm" variant="ghost" onClick={toDiff}>
-              Full diff
-            </Button>
-          )}
-        </div>
-      </section>
-
-      <div className="sf-ad__groups">
-        <section aria-label="Checks of this version">
-          <h4>Checks of this version</h4>
-          {cards.map(([card, about]) => (
-            <ul
-              key={card.evidenceHash}
-              className="sf-fv__plain"
-              aria-label={`Checks of ${about.map((b) => b.name).join(", ")}`}
-            >
-              {cards.length > 1 && (
-                <li>
-                  <strong>{about.map((b) => b.name).join(", ")}</strong>
-                </li>
-              )}
-              {card.gates.map((g) => {
-                const v = gateVerdict(
-                  g,
-                  about.map((b) => b.hash),
-                );
-                return (
-                  <li key={g.name}>
-                    <Status
-                      tone={
-                        v.met
-                          ? v.state === "waived"
-                            ? "waiting"
-                            : "pass"
-                          : v.state === "running"
-                            ? "running"
-                            : isMandatory(g)
-                              ? v.state === "blocked"
-                                ? "blocked"
-                                : "fail"
-                              : "waiting"
-                      }
-                    >
-                      {v.text}
-                    </Status>{" "}
-                    {g.name}
-                    {g.summary && <span className="sf-muted"> {g.summary}</span>}
-                  </li>
-                );
-              })}
-            </ul>
-          ))}
-          {proof.recorded ? (
-            proof.blockers.length > 0 && (
-              <p>
-                <strong>Can't be approved yet.</strong> {proof.blockers[0]}
-              </p>
-            )
-          ) : proof.ok ? (
-            <p className="sf-muted">No checks are recorded for this version.</p>
-          ) : (
-            <p>{proof.blockers[0]}</p>
-          )}
-          {claims.length > 0 && (
-            <>
-              <h4>
-                What the agent says <Badge>Unverified</Badge>
-              </h4>
-              <ul className="sf-fv__plain">
-                {claims.map((c) => (
-                  <li key={c.text}>{c.text}</li>
-                ))}
-              </ul>
-            </>
-          )}
-        </section>
-        <section aria-label="Who decides">
-          <h4>Who decides</h4>
-          <ul className="sf-fv__plain">
-            {approval.quorum.map((q) => (
-              <li key={q.group}>
-                {q.group}: {q.approvals} of {q.required}
-                {q.eligible.length > 0 && (
-                  <span className="sf-muted">
-                    {" "}
-                    · may still decide: {q.eligible.map(nameOf).join(", ")}
-                  </span>
-                )}
-              </li>
-            ))}
-            {approval.excluded.length > 0 && (
-              <li>Can't decide: {approval.excluded.map(nameOf).join(", ")}</li>
+      {level === "L5" && row && <Ask item={row} now={now} />}
+      {level === "L3" && files}
+      {level === "L4" && spec}
+      {level !== "L3" && parts?.summary}
+      {level === "L4" && parts?.tour}
+      {level === "L4" && parts?.shots}
+      {binding}
+      {level === "L3" && parts?.summary}
+      {groups}
+      {level === "L3" && parts?.tour}
+      {level === "L3" && parts?.shots}
+      {level === "L5" && parts && (
+        <>
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-expanded={full}
+            aria-controls={`${id}-full`}
+            onClick={() => setFull(!full)}
+          >
+            {full ? "Hide the walkthrough" : "Show the walkthrough and screenshots"}
+          </Button>
+          <div id={`${id}-full`} hidden={!full} className="sf-fv__stack">
+            {full && (
+              <>
+                {spec}
+                {parts.tour}
+                {parts.shots}
+              </>
             )}
-            {requester && <li>Requested by {nameOf(requester)}</li>}
-            {lastPusher && <li>Last pushed by {nameOf(lastPusher)}</li>}
-            {approval.expiresAt && (
-              <li>
-                {Date.parse(approval.expiresAt) <= now ? "Expired" : "Expires"}{" "}
-                {when(approval.expiresAt)}
-              </li>
-            )}
-          </ul>
-          {approval.decisions.length > 0 && (
-            <ul className="sf-fv__plain" aria-label="Decisions so far">
-              {approval.decisions.map((d) => (
-                <li key={`${d.actor.id}|${d.at}`}>
-                  {nameOf(d.actor)}: {d.decision.replaceAll("_", " ")}
-                  {d.comment && `, “${d.comment}”`} <span className="sf-muted">{when(d.at)}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-      </div>
+          </div>
+        </>
+      )}
 
       <footer className="sf-ad__decide">
         <OutcomeNote
@@ -1011,6 +1165,34 @@ function ReviewPanel({
   );
 }
 
+/** Why this item needs somebody, until when, and what can be done. */
+function Ask({ item, now }: { item: InboxItem; now: number }) {
+  const can = item.actions.filter((a) => a.disabledReason === undefined).map((a) => a.label);
+  return (
+    <section className="sf-ad__binding" aria-label="Why this needs someone">
+      <h4>{item.why}</h4>
+      <dl className="sf-tw__facts">
+        <div>
+          <dt>Whose move</dt>
+          <dd>{nameOf(item.owner)}</dd>
+        </div>
+        <div>
+          <dt>Deadline</dt>
+          <dd>
+            {item.deadline
+              ? `${item.deadline.action} ${relative(Date.parse(item.deadline.at), now)}`
+              : "None set"}
+          </dd>
+        </div>
+        <div>
+          <dt>What you can do</dt>
+          <dd>{can.length > 0 ? can.join(", ") : "Read it only"}</dd>
+        </div>
+      </dl>
+    </section>
+  );
+}
+
 /* ------------------------------------------------------------------ questions and blocks */
 
 type AskAction = {
@@ -1068,6 +1250,30 @@ export function askActions(item: InboxItem): AskAction[] {
   return actions;
 }
 
+/**
+ * A row names its check but not what kind it is, so nobody can tell there whether the check's own
+ * words are about a holdout. The row then only says which check it is.
+ */
+export const plainWhy = (item: InboxItem): string => {
+  if (!("gate" in item) || !item.gate.summary || !item.why.includes(item.gate.summary))
+    return item.why;
+  const rest = item.why.replace(item.gate.summary, "").replace(/[\s:.]+$/, "");
+  return rest === "" ? `${item.gate.name} needs a decision` : rest;
+};
+
+/** What the check behind a row found, once the run itself says that it may be shown. */
+export function gateText(
+  item: InboxItem,
+  detail: Pick<RunDetailResponse, "run" | "evidence"> | null,
+): string | null {
+  if (!("gate" in item) || detail?.run.id !== item.run.id) return null;
+  const { name, artifactHash, summary } = item.gate;
+  const row = evidenceFor(detail.evidence, item.run.id, artifactHash)?.gates.find(
+    (g) => g.name === name && g.artifactHash === artifactHash,
+  );
+  return row && disclosureOf(row) === "open" ? summary : null;
+}
+
 function AskPanel({
   props,
   item,
@@ -1093,6 +1299,7 @@ function AskPanel({
   const off = hold !== null || blocked || outcome?.ok === true;
   const tooLong = guidanceProblem(text);
   const info = "blocked" in item ? item.blocked : undefined;
+  const told = gateText(item, props.detail);
   const barred = item.actions.find((a) => a.disabledReason !== undefined)?.disabledReason;
   return (
     <section
@@ -1104,7 +1311,7 @@ function AskPanel({
     >
       <header className="sf-ad__title">
         <h3 id={`${id}-title`}>{item.title}</h3>
-        <p>{item.why}</p>
+        <p>{told === null ? plainWhy(item) : item.why}</p>
       </header>
       {(state.stale || guard.stale) && <StaleNote onReload={onReload} />}
       {state.error !== null && <LoadError text={state.error} onReload={onReload} />}
@@ -1162,7 +1369,12 @@ function AskPanel({
       {"gate" in item && (
         <section className="sf-ad__binding" aria-label="The check">
           <h4>{item.gate.name}</h4>
-          <p>{item.gate.summary}</p>
+          <p>
+            {told ??
+              (props.detail
+                ? "What it found isn't shown, because it may be about a holdout."
+                : "What it found shows once the run has loaded.")}
+          </p>
           <HashLine label="For version" hash={item.gate.artifactHash} />
         </section>
       )}
@@ -1796,6 +2008,7 @@ export function ApprovalHashDrawer(props: Props) {
   const region = useRef<HTMLElement>(null);
   const picked = useRef<string | null>(null);
   const mine = rowsIn(tab, rows);
+  const shown = props.listed ? mine.filter((r) => props.listed?.has(r.id)) : mine;
   const selected = rows.find((r) => r.id === selectedId) ?? null;
   const detail =
     props.detail && (!selected || props.detail.run.id === selected.run.id) ? props.detail : null;
@@ -1885,7 +2098,10 @@ export function ApprovalHashDrawer(props: Props) {
       closeLabel="Back"
       onOpenChange={(open) => !open && onClose()}
     >
-      <div className="sf-fv">{body}</div>
+      <div className="sf-fv">
+        {props.detailNote}
+        {body}
+      </div>
     </Dialog>
   );
   if (variant === "embedded") return <div className="sf-fv sf-ad">{body}</div>;
@@ -1919,6 +2135,7 @@ export function ApprovalHashDrawer(props: Props) {
       />
       <TabStrip id={id} label="What needs you" tabs={tabs} value={tab} onChange={props.onTab} />
       {(state.stale || guard.stale) && <StaleNote onReload={onReload} />}
+      {props.listNote}
       <div id={`${id}-panel`} role="tabpanel" aria-labelledby={`${id}-tab-${tab}`}>
         {tab === "permissions" ? (
           <Permissions props={props} />
@@ -1938,8 +2155,11 @@ export function ApprovalHashDrawer(props: Props) {
             <Card as="section" className="sf-ad__list" aria-label="Waiting items">
               <CardHeader title={tab === "approvals" ? "Approvals" : "Blocked on you"} />
               <CardContent>
+                {shown.length === 0 && (
+                  <EmptyState bare title="No exceptions" text="Nothing here needs you now." />
+                )}
                 <ul>
-                  {mine.map((r) => (
+                  {shown.map((r) => (
                     <li key={r.id}>
                       <button
                         type="button"
@@ -1956,7 +2176,7 @@ export function ApprovalHashDrawer(props: Props) {
                           {r.riskTier && <Badge>{r.riskTier} risk</Badge>}
                         </span>
                         <strong>{r.title}</strong>
-                        <span>{r.why}</span>
+                        <span>{plainWhy(r)}</span>
                         <span className="sf-muted">
                           {[
                             nameOf(r.owner),
@@ -1973,7 +2193,14 @@ export function ApprovalHashDrawer(props: Props) {
                 </ul>
               </CardContent>
             </Card>
-            {narrow ? selectedId && drawer : <div className="sf-ad__detail">{body}</div>}
+            {narrow ? (
+              selectedId && drawer
+            ) : (
+              <div className="sf-ad__detail">
+                {props.detailNote}
+                {body}
+              </div>
+            )}
           </div>
         )}
       </div>

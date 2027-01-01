@@ -1,13 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
 export {
+  AdaptiveNeedsView,
+  type Density,
+  type Props as AdaptiveNeedsViewProps,
+} from "./AdaptiveNeedsView.tsx";
+export {
   ApprovalHashDrawer,
   type Away,
   type Grant,
   type GrantChoice,
+  type ProofParts,
   type Props as ApprovalHashDrawerProps,
   type Reviewed,
 } from "./ApprovalHashDrawer.tsx";
+export {
+  CognitiveTourPanel,
+  type Props as CognitiveTourPanelProps,
+} from "./CognitiveTourPanel.tsx";
+export {
+  EvalScorecardPanel,
+  type Props as EvalScorecardPanelProps,
+} from "./EvalScorecardPanel.tsx";
 export {
   type Act,
   type Choice,
@@ -49,11 +63,20 @@ export {
   type QueueIntent,
 } from "./PullRequestHub.tsx";
 export {
+  type Props as PyramidSummaryCardProps,
+  PyramidSummaryCard,
+} from "./PyramidSummaryCard.tsx";
+export type { Brief, ReadState, ReviewKey, Tour } from "./ReviewProof.ts";
+export {
   type ActorLane,
   type Props as RunCanvasProps,
   RunCanvas,
   type Transfer,
 } from "./RunCanvas.tsx";
+export {
+  type Props as ScreenshotProofCardProps,
+  ScreenshotProofCard,
+} from "./ScreenshotProofCard.tsx";
 export {
   type ContextMeter,
   type Props as ThreadWorkspaceProps,
