@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
-import { type SidecarExec, startSidecarServices } from "../src/index.ts";
+import { SandboxError, type SidecarExec, startSidecarServices } from "../src/index.ts";
 
 const network = "sf-p2-04-test";
 const db = {
@@ -15,11 +15,16 @@ const db = {
   healthcheck: { cmd: ["pg_isready", "-q"], interval: "1s", timeout: "5s", retries: 2 },
 };
 const cache = { image: `registry.example.com:5000/team/cache@sha256:${"a".repeat(64)}` };
-function harness(onCall?: SidecarExec) {
+const inspect = ["network", "inspect", "--format", "{{json .IPAM.Config}}", network];
+function harness(
+  onCall?: (...args: Parameters<SidecarExec>) => Promise<void>,
+  pools = '[{"Subnet":"172.20.0.0/16","Gateway":""}]',
+) {
   const calls: string[][] = [];
   const exec: SidecarExec = async (args, signal) => {
     calls.push([...args]);
     await onCall?.(args, signal);
+    return args[0] === "network" && args[1] === "inspect" ? pools : "";
   };
   return { calls, options: { runId: "run-1", exec } };
 }
@@ -63,12 +68,14 @@ describe("Docker runner services", () => {
       "sf-sidecar=run-1",
       network,
     ]);
-    expect(calls.map((c) => c[0])).toEqual(["network", "run", "run", "exec", "exec", "inspect"]);
+    expect(calls[1]).toEqual(inspect);
+    const commands = calls.slice(2);
+    expect(commands.map((c) => c[0])).toEqual(["run", "run", "exec", "exec", "inspect"]);
     for (const [i, alias, service] of [
-      [1, "db", db],
-      [2, "cache", cache],
+      [0, "db", db],
+      [1, "cache", cache],
     ] as const) {
-      const args = calls[i] ?? [];
+      const args = commands[i] ?? [];
       expect(args.at(-1)).toBe(service.image);
       expect(args.join(" ")).toContain(
         `--network ${network} --network-alias ${alias} --label sf-sidecar=run-1`,
@@ -92,15 +99,45 @@ describe("Docker runner services", () => {
         ),
       ).toBe(false);
     }
-    expect(calls[1]).toContain("POSTGRES_DB=example");
-    expect(calls[1]).toContain("--expose");
-    expect(calls[3]).toEqual(["exec", calls[1]?.[3], "pg_isready", "-q"]);
+    expect(commands[0]).toContain("POSTGRES_DB=example");
+    expect(commands[0]).toContain("--expose");
+    expect(commands[2]).toEqual(["exec", commands[0]?.[3], "pg_isready", "-q"]);
     await Promise.all([group.destroy(), group.destroy()]);
     expect(calls.slice(-3)).toEqual([
-      ["rm", "-f", "-v", calls[1]?.[3]],
-      ["rm", "-f", "-v", calls[2]?.[3]],
+      ["rm", "-f", "-v", commands[0]?.[3]],
+      ["rm", "-f", "-v", commands[1]?.[3]],
       ["network", "rm", network],
     ]);
+  });
+  it("removes the bridge before starting containers if Docker silently ignored isolation", async () => {
+    for (const pools of [
+      '[{"Subnet":"172.20.0.0/16","Gateway":"172.20.0.1"}]',
+      '[{"Subnet":"172.20.0.0/16"},{"Subnet":"fd00::/64","Gateway":"fd00::1"}]',
+    ]) {
+      const { calls, options } = harness(undefined, pools);
+      await expect(startSidecarServices(network, { db }, options)).rejects.toThrow(SandboxError);
+      expect(calls.slice(1)).toEqual([inspect, ["network", "rm", network]]);
+    }
+  });
+  it("fails closed when bridge inspection fails or returns malformed pools", async () => {
+    for (const pools of [
+      undefined,
+      "",
+      "invalid",
+      "null",
+      "{}",
+      "[]",
+      "[null]",
+      "[{}]",
+      '[{"Subnet":"bad"}]',
+      '[{"Subnet":"172.20.0.0/16","Gateway":false}]',
+    ]) {
+      const { calls, options } = harness(async (args) => {
+        if (args[1] === "inspect" && pools === undefined) throw Error("inspect failed");
+      }, pools);
+      await expect(startSidecarServices(network, { db }, options)).rejects.toThrow(SandboxError);
+      expect(calls.slice(1)).toEqual([inspect, ["network", "rm", network]]);
+    }
   });
   it("removes every attempted container on a partial start or failed healthcheck", async () => {
     for (const failure of ["run", "exec"]) {
@@ -204,6 +241,7 @@ it.skipIf(process.platform === "win32")(
         join(dir, "docker"),
         `#!/bin/sh
 printf '%s\\n' "$*" >> '${log}'
+if [ "$1 $2" = "network inspect" ]; then echo '[{"Subnet":"172.20.0.0/16"}]'; fi
 if [ "$3" = "never-ready" ]; then touch '${dir}/probing'; exit 1; fi
 `,
         { mode: 0o755 },

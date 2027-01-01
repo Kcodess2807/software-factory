@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { type RunnerService, type RunnerSpec, validateRef } from "@agentrail/contracts";
@@ -8,8 +9,8 @@ import { SandboxError } from "./index.ts";
 import { TRANSPORT_TIMEOUT_MS } from "./transport.ts";
 
 type Services = NonNullable<RunnerSpec["services"]>;
-/** Resolve on exit zero, reject otherwise. Probes never use a shell or parse command output. */
-export type SidecarExec = (args: readonly string[], signal?: AbortSignal) => Promise<void>;
+/** Return stdout on exit zero, reject otherwise. Only network inspection needs the output. */
+export type SidecarExec = (args: readonly string[], signal?: AbortSignal) => Promise<string>;
 export type SidecarOptions = {
   runId: string;
   exec?: SidecarExec;
@@ -29,14 +30,44 @@ const docker: SidecarExec = async (args, signal) => {
     });
     if (args[0] === "inspect" && stdout.trim() !== "true")
       throw new SandboxError("unavailable", "Service exited");
+    return stdout;
   } catch (error) {
     // A failed run may not have reached container creation.
     if (args[0] === "rm" && /No such container/i.test((error as { stderr?: string }).stderr ?? ""))
-      return;
+      return "";
     // execFile errors contain the command, including service environment and probe arguments.
     throw new SandboxError("unavailable", "Docker sidecar operation failed");
   }
 };
+
+function isolatedPool(pool: unknown): boolean {
+  if (!pool || typeof pool !== "object" || !("Subnet" in pool) || typeof pool.Subnet !== "string")
+    return false;
+  if ("Gateway" in pool && pool.Gateway !== "") return false;
+  const [address, bits, extra] = pool.Subnet.split("/");
+  const family = isIP(address ?? "");
+  return (
+    !!family &&
+    extra === undefined &&
+    /^(0|[1-9]\d*)$/.test(bits ?? "") &&
+    Number(bits) <= (family === 4 ? 32 : 128)
+  );
+}
+
+// Older engines can accept the driver options but still assign a host gateway.
+async function verifyIsolation(exec: SidecarExec, network: string, signal: AbortSignal) {
+  let pools: unknown;
+  try {
+    pools = JSON.parse(
+      await exec(["network", "inspect", "--format", "{{json .IPAM.Config}}", network], signal),
+    );
+  } catch {
+    signal.throwIfAborted();
+    throw new SandboxError("unavailable", "Could not inspect Docker sidecar network");
+  }
+  if (!Array.isArray(pools) || !pools.length || !pools.every(isolatedPool))
+    throw new SandboxError("unavailable", "Could not verify Docker sidecar network isolation");
+}
 
 function milliseconds(duration: string) {
   const units: Record<string, number> = {
@@ -162,6 +193,7 @@ export async function startSidecarServices(
   ]);
   let started = false;
   try {
+    await verifyIsolation(exec, networkName, signal);
     for (const [alias, service] of Object.entries(plan)) {
       signal.throwIfAborted();
       const name = `sf-p2-04-${randomUUID()}`;
