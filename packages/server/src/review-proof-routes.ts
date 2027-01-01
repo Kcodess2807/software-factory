@@ -274,20 +274,6 @@ export function reviewProofRoutes(
     if (req) {
       const { idempotencyKey, ...fields } = req;
       const { findingId, artifactHash } = req;
-      const current = detail.run.artifact;
-      const card = detail.evidence.find(
-        (card) =>
-          card.runId === runId &&
-          card.approving.some((a) => a.hash === artifactHash && a.name === current?.name),
-      );
-      if (
-        current?.hash !== artifactHash ||
-        !card?.gates.some(
-          (g) =>
-            g.artifactHash === artifactHash && g.findings?.some((f) => f.findingId === findingId),
-        )
-      )
-        return error(c, 409, "Finding or artifact changed");
       const recordId = digestOf([scope, findingId, artifactHash]);
       const old = entries.find((e) => e.key === idempotencyKey || e.record.id === recordId);
       if (old) {
@@ -295,6 +281,21 @@ export function reviewProofRoutes(
         if (oldId !== recordId || digestOf(original) !== digestOf(fields))
           return error(c, 409, "Conflicting feedback");
       } else {
+        // Only new feedback must match the current card. A retry may outlive its finding.
+        const current = detail.run.artifact;
+        const card = detail.evidence.find(
+          (card) =>
+            card.runId === runId &&
+            card.approving.some((a) => a.hash === artifactHash && a.name === current?.name),
+        );
+        if (
+          current?.hash !== artifactHash ||
+          !card?.gates.some(
+            (g) =>
+              g.artifactHash === artifactHash && g.findings?.some((f) => f.findingId === findingId),
+          )
+        )
+          return error(c, 409, "Finding or artifact changed");
         entries.push({
           key: idempotencyKey,
           record: {
@@ -338,7 +339,7 @@ export function reviewProofRoutes(
   });
 
   // Materialize the current proof separately from the closed EvidenceCard and approval bindings.
-  return async (detail: RunDetailResponse): Promise<{ reviewProof?: ReviewProof }> => {
+  async function materialize(detail: RunDetailResponse): Promise<{ reviewProof?: ReviewProof }> {
     const change = detail.run.artifact;
     if (!change?.type.startsWith("git/")) return {};
     const card = detail.evidence.find(
@@ -388,5 +389,15 @@ export function reviewProofRoutes(
     const reviewProof = buildReviewProof({ run: detail.run, change, card, hunks });
     if (!patch || patch.ok) store?.write(key, reviewProof);
     return { reviewProof };
+  }
+
+  return async (detail: RunDetailResponse) => {
+    try {
+      return await materialize(detail);
+    } catch (cause) {
+      // Proof generation and its private cache are optional enrichments to run detail.
+      options.onError?.(cause);
+      return {};
+    }
   };
 }

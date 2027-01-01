@@ -174,16 +174,6 @@ export function demoCalibration() {
         if (!req.idempotencyKey.trim() || (req.reason === "other" && !req.note?.trim()))
           return { ok: false, error: "Invalid feedback" };
         const { idempotencyKey, ...fields } = req;
-        if (
-          !card ||
-          artifactHash !== req.artifactHash ||
-          !card.gates.some(
-            (g) =>
-              g.artifactHash === artifactHash &&
-              g.findings?.some((f) => f.findingId === req.findingId),
-          )
-        )
-          return { ok: false, error: "Finding or artifact changed" };
         const old = rows.find(
           (e) =>
             e.key === idempotencyKey ||
@@ -198,7 +188,17 @@ export function demoCalibration() {
             old.record.artifactHash !== fields.artifactHash)
         )
           return { ok: false, error: "Conflicting feedback" };
-        if (!old)
+        if (!old) {
+          if (
+            !card ||
+            artifactHash !== req.artifactHash ||
+            !card.gates.some(
+              (g) =>
+                g.artifactHash === artifactHash &&
+                g.findings?.some((f) => f.findingId === req.findingId),
+            )
+          )
+            return { ok: false, error: "Finding or artifact changed" };
           rows.push({
             key: idempotencyKey,
             record: {
@@ -209,6 +209,7 @@ export function demoCalibration() {
               at: new Date(now).toISOString(),
             },
           });
+        }
       }
       entries.set(scope, rows);
       const records = structuredClone(rows.map((e) => e.record));

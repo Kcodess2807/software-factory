@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -20,7 +21,7 @@ import {
 import { directoryBlobStore, type ReviewProof } from "@agentrail/verify";
 import { gitChangeHash, hashBytes } from "@agentrail/workflow";
 import { afterEach, expect, it } from "vitest";
-import { type AppOptions, memorySource, startServer } from "../src/index.ts";
+import { type AppOptions, memorySource, startServer, toEvents } from "../src/index.ts";
 import { serveBun } from "../src/serve-bun.ts";
 import { serveNode } from "../src/serve-node.ts";
 import { demoApp, demoEvents, NOW, ORIGIN, OWNER } from "./helpers.ts";
@@ -74,7 +75,7 @@ function setup() {
             : null,
     },
   };
-  return { dir, repo, source, options };
+  return { dir, repo, source, options, result };
 }
 const rule: SaveRepoRuleRequest = {
   expectedDigest: null,
@@ -168,6 +169,133 @@ it("serves verified bytes, durable calibration and fenced saves over real loopba
   } finally {
     await server.close();
   }
+});
+async function calibratedRun() {
+  const { options, source, result } = setup();
+  const { request } = demoApp(options);
+  const card = (await source.getRun(id))?.evidence[0];
+  const findingId = card?.gates[0]?.findings?.[0]?.findingId;
+  if (!card || !findingId) throw Error("missing finding");
+  const req: FindingFeedbackRequest = {
+    findingId,
+    artifactHash: result.payload.artifactHash,
+    value: "not_useful",
+    reason: "wrong_scope",
+    idempotencyKey: "rated",
+  };
+  const accepted = await request(feedback, post(req));
+  expect(accepted.status).toBe(200);
+  const snapshot = await accepted.json();
+  expect(snapshot).toMatchObject({ counts: { useful: 0, not_useful: 1 } });
+  return { source, result, request, req, snapshot, card };
+}
+it("keeps one feedback record when another gate finishes and is waived", async () => {
+  const { source, result, request, req, snapshot, card } = await calibratedRun();
+  const { stage, artifactHash } = result.payload;
+  const other = { runId: id, stage, artifactHash, gate: "lint", enforcement: "soft_mandatory" };
+  const changes = toEvents(
+    [
+      {
+        type: "gate.result_recorded",
+        typeVersion: 1,
+        stream: result.stream,
+        actor: result.actor,
+        payload: {
+          ...result.payload,
+          ...other,
+          result: "fail",
+          summary: "Lint failed",
+          findings: [],
+          evidence: [],
+        },
+        at: NOW,
+      },
+      {
+        type: "gate.waived",
+        typeVersion: 1,
+        stream: result.stream,
+        actor: { kind: "user", id: OWNER.id },
+        payload: { ...other, previousResult: "fail", reason: "Existing lint issue" },
+        at: NOW + 1,
+      },
+    ],
+    "updates",
+  );
+  let previous = card.evidenceHash;
+  for (const event of changes) {
+    source.append([event]);
+    const updated = (await source.getRun(id))?.evidence[0];
+    if (!updated) throw Error("missing card");
+    expect(updated.evidenceHash).not.toBe(previous);
+    previous = updated.evidenceHash;
+    const gate = updated.gates.find((g) => g.name === result.payload.gate);
+    expect(gate?.findings?.[0]?.findingId).toBe(req.findingId);
+    for (const idempotencyKey of [req.idempotencyKey, event.id]) {
+      const retry = await request(feedback, post({ ...req, idempotencyKey }));
+      expect(retry.status).toBe(200);
+      expect(await retry.json()).toEqual(snapshot);
+    }
+  }
+});
+it("replays accepted feedback after a gate rerun removes the finding", async () => {
+  const { source, result, request, req, snapshot } = await calibratedRun();
+  source.append(
+    toEvents(
+      [
+        {
+          type: result.type,
+          typeVersion: 1,
+          stream: result.stream,
+          actor: result.actor,
+          payload: { ...result.payload, execution: 2, findings: [] },
+          at: NOW,
+        },
+      ],
+      "rerun",
+    ),
+  );
+  const retry = await request(feedback, post(req));
+  expect(retry.status).toBe(200);
+  expect(await retry.json()).toEqual(snapshot);
+  expect((await request(feedback, post({ ...req, value: "useful" }))).status).toBe(409);
+  expect(
+    (await request(feedback, post({ ...req, findingId: "missing", idempotencyKey: "new" }))).status,
+  ).toBe(409);
+});
+it("preserves run reads when the proof cache is corrupt or unavailable", async () => {
+  const { dir, options } = setup();
+  const path = API_ROUTES.run.replace(":id", id);
+  const { request } = demoApp(options);
+  const first = await request(path);
+  const { reviewProof, ...detail } = (await first.json()) as RunDetailResponse & {
+    reviewProof: ReviewProof;
+  };
+  expect(reviewProof).toBeDefined();
+  const state = join(dir, "state");
+  const [file] = readdirSync(state);
+  if (!file) throw Error("missing proof cache");
+  writeFileSync(join(state, file), "{");
+  const corrupt = await request(path);
+  expect(corrupt.status).toBe(200);
+  expect(await corrupt.json()).toEqual(detail);
+  const unavailable = demoApp({ ...options, workspace: { stateDir: join(state, file) } });
+  const blocked = await unavailable.request(path);
+  expect(blocked.status).toBe(200);
+  expect(await blocked.json()).toEqual(detail);
+});
+it("preserves run reads if proof generation rejects mismatched gate data", async () => {
+  const { source, options } = setup();
+  const detail = await source.getRun(id);
+  const gate = detail?.evidence[0]?.gates[0];
+  if (!detail || !gate) throw Error("missing gate");
+  gate.artifactHash = log;
+  source.getRun = async () => structuredClone(detail);
+  const { request } = demoApp(options);
+  const response = await request(API_ROUTES.run.replace(":id", id));
+  expect(response.status).toBe(200);
+  const data = (await response.json()) as RunDetailResponse;
+  expect(data.run.id).toBe(id);
+  expect(data).not.toHaveProperty("reviewProof");
 });
 it("uses the coordinator Git diff for canonical targets and reuses the persisted proof", async () => {
   const { repo, source, options } = setup();
