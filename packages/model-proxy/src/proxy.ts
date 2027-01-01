@@ -181,6 +181,7 @@ function cacheSettings(
   token: string,
 ) {
   let requested = false;
+  let changed = false;
   let extended = false;
   if (provider === "anthropic") {
     // Only visit vendor-defined breakpoints. Never rewrite tool input, schemas or user data.
@@ -192,7 +193,10 @@ function cacheSettings(
         throw Error("Invalid cache control");
       const ttl = ("ttl" in control ? control.ttl : undefined) ?? upstream.anthropicCacheTtl;
       if (ttl !== undefined && ttl !== "5m" && ttl !== "1h") throw Error("Invalid TTL");
-      if (ttl) Object.assign(control, { ttl });
+      if (ttl && (!("ttl" in control) || control.ttl !== ttl)) {
+        Object.assign(control, { ttl });
+        changed = true;
+      }
       requested = true;
       extended ||= ttl === "1h";
     }
@@ -217,16 +221,22 @@ function cacheSettings(
         (upstream.apiKey && key.includes(upstream.apiKey.trim()))
       )
         throw Error("Invalid cache key");
-      body.prompt_cache_key = key;
+      if (body.prompt_cache_key !== key) {
+        body.prompt_cache_key = key;
+        changed = true;
+      }
       requested = true;
     }
     if (retention != null) {
       if (retention !== "in_memory" && retention !== "24h") throw Error("Invalid retention");
-      body.prompt_cache_retention = retention;
+      if (body.prompt_cache_retention !== retention) {
+        body.prompt_cache_retention = retention;
+        changed = true;
+      }
       requested = true;
     }
   }
-  return { requested, extended };
+  return { requested, extended, changed };
 }
 
 function jsonError(status: number, type: string, message: string): Response {
@@ -583,7 +593,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
     }
 
     const apiKey = upstream.apiKey?.trim();
-    let cache = { requested: false, extended: false };
+    let cache = { requested: false, extended: false, changed: false };
     let bodyBytes: Uint8Array | undefined;
     let model: string | null = null;
     let reservation: Reservation | undefined;
@@ -627,7 +637,7 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
         if (apiKey && route.billable && (provider === "anthropic" || provider === "openai")) {
           try {
             cache = cacheSettings(provider, upstream, parsed, token);
-            if (cache.requested) bodyBytes = new TextEncoder().encode(JSON.stringify(parsed));
+            if (cache.changed) bodyBytes = new TextEncoder().encode(JSON.stringify(parsed));
           } catch {
             record({ ...base, model, status: 400, outcome: "refused_body" });
             return jsonError(400, "invalid_request_error", "invalid prompt cache settings");

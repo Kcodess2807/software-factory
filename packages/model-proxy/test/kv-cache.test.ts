@@ -10,7 +10,11 @@ afterEach(async () => {
   await server.close();
 });
 
-async function send(path: string, body: Record<string, unknown>, settings: Partial<Upstream> = {}) {
+async function send(
+  path: string,
+  body: Record<string, unknown> | string,
+  settings: Partial<Upstream> = {},
+) {
   const records: UsageRecord[] = [];
   const registry = new RunRegistry();
   const token = await registry.issue({
@@ -30,7 +34,10 @@ async function send(path: string, body: Record<string, unknown>, settings: Parti
     new Request(`http://localhost/${path}`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "anthropic-beta": "other-beta,other-beta" },
-      body: JSON.stringify({ model: "test", max_tokens: 50, ...body }),
+      body:
+        typeof body === "string"
+          ? body
+          : JSON.stringify({ model: "test", max_tokens: 50, ...body }),
     }),
   );
   await res.text();
@@ -153,4 +160,16 @@ it("rejects malformed settings and credentials before sending", async () => {
       .status,
   ).toBe(400);
   expect(server.requests).toHaveLength(0);
+});
+
+it("preserves original request bytes for existing breakpoints and cache keys", async () => {
+  for (const [path, cache] of [
+    ["anthropic/v1/messages", '"cache_control":{"type":"ephemeral"}'],
+    ["anthropic/v1/messages", '"cache_control":{"type":"ephemeral","ttl":"1h"}'],
+    ["openai/v1/responses", '"prompt_cache_key":"prefix","prompt_cache_retention":"24h"'],
+  ] as const) {
+    const raw = `{ "model": "test", "max_tokens": 50, ${cache}, "data": 12345678901234567890 }\n`;
+    expect((await send(path, raw)).status).toBe(200);
+    expect(server.requests.at(-1)?.body).toBe(raw);
+  }
 });

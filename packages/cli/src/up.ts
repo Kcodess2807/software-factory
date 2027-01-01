@@ -32,6 +32,7 @@ import {
   type ProposeConfigPrResult,
   type RunningServer,
   type Serve,
+  type StartOptions,
   type StewardHost,
   startServer,
   type WorkspaceOptions,
@@ -46,6 +47,7 @@ import {
   installationDir,
   installationKey,
   keepCoordinatorNode,
+  MAX_SOCKET_PATH,
   ownerSocketPath,
   type StoreBinding,
   storeBinding,
@@ -68,6 +70,7 @@ import {
   type AgentsStarted,
   prepareAgents,
   replaceWorkspaceRevision,
+  SOLO_CATALOG_NODE,
   WORKFLOW_NODE,
   type WorkspaceAgents,
 } from "./up-agents.ts";
@@ -116,6 +119,39 @@ export interface UpRuntime {
   tty?: boolean;
   /** Terminal width for layout wrapping when `tty` is true. */
   columns?: number;
+}
+
+/** Only solo autonomy can run without its CLI socket. Team and change-group
+ * listeners remain mandatory. Never open a path the OS might silently truncate. */
+async function startSoloAutonomy(
+  options: StartOptions,
+  path: string,
+  warn: (message: string) => void,
+) {
+  if (Buffer.byteLength(path) > MAX_SOCKET_PATH) {
+    warn(
+      `Autonomy owner socket unavailable. Use a shorter --state-dir (socket path exceeds ${MAX_SOCKET_PATH} bytes).`,
+    );
+    return startServer(options);
+  }
+  let listening = false;
+  try {
+    return await startServer({
+      ...options,
+      ownerSocket: path,
+      async serve(input) {
+        const web = await options.serve(input);
+        listening = true;
+        return web;
+      },
+    });
+  } catch (error) {
+    // startServer closes the web listener on owner bind failure. Never retry a
+    // failed web bind or give the browser the socket's control privileges.
+    if (!listening) throw error;
+    warn(`Autonomy owner socket unavailable. Continuing without CLI controls. ${String(error)}`);
+    return startServer(options);
+  }
 }
 
 export interface UpStarted {
@@ -365,12 +401,12 @@ export async function startUp(
         return { ok: false, message: String((error as Error)?.message ?? error) };
       }
     }
-    source = await coreSource(
-      store,
-      plan
-        ? { node: WORKFLOW_NODE, owner, identity: plan.identity }
-        : { node: args.demo ? "demo" : "local", owner },
-    );
+    source = await coreSource(store, {
+      owner,
+      node: plan ? WORKFLOW_NODE : args.demo ? "demo" : SOLO_CATALOG_NODE,
+      ...(plan && { identity: plan.identity }),
+      autonomyProjections: () => agents?.engine.options.autonomyProjections,
+    });
     if (args.agents) {
       const root = dirname(defaultStateDir(rt.cwd));
       if (!isDir(join(root, ".factory"))) {
@@ -454,7 +490,7 @@ export async function startUp(
       const changeGroups = !args.demo && rt.changeGroups;
       const project = dirname(defaultStateDir(rt.cwd));
       const generate = (request: ConfigGeneration) => generateConfig(project, request);
-      server = await startServer({
+      const options: StartOptions = {
         ...(!args.demo && {
           workspace: workspaceHost(
             source,
@@ -533,7 +569,12 @@ export async function startUp(
         me: owner,
         port: args.port,
         webDir,
-      });
+      };
+      const scopes = agents?.engine.options.autonomyProjections;
+      server =
+        !options.ownerSocket && scopes && Object.keys(scopes).length
+          ? await startSoloAutonomy(options, ownerSocketPath(dirname(storePath)), warn)
+          : await startServer(options);
     } catch (error) {
       if (error instanceof PortInUseError) {
         await cleanup();

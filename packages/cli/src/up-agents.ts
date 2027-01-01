@@ -117,7 +117,6 @@ import {
   workflowEngine,
 } from "@agentrail/workflow";
 import { agentLoader } from "./agent-loader.ts";
-import { ownerSocketPath } from "./coordinator-identity.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
 import { githubSlug, gitRemote } from "./init.ts";
 import { compileUnderPolicy, previewPolicy, wireAdmission } from "./up-admission.ts";
@@ -176,6 +175,8 @@ export type {
 
 /** The workflow engine's node id: every Phase 1 store's writer (ADR-0018), and a team's. */
 export const WORKFLOW_NODE = "workflow";
+/** Solo catalog events advance the cursor but never supply autonomy evidence. */
+export const SOLO_CATALOG_NODE = "local";
 
 const fail = (message: string): never => {
   throw new Error(message);
@@ -566,12 +567,15 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
     const scopes = Object.entries(autonomy.scopeProjections);
     if (scopes.length)
       await input.store.transaction(async (tx) => {
-        const latest = (await tx.latest(WORKFLOW_NODE))?.seq ?? 0;
+        const writers = plan ? [WORKFLOW_NODE] : [WORKFLOW_NODE, SOLO_CATALOG_NODE];
+        const cursors: [string, number][] = [];
+        for (const node of writers)
+          cursors.push([JSON.stringify([node]), (await tx.latest(node))?.seq ?? 0]);
         for (const [name, projection] of scopes) {
           const raw = await tx.get("projection", JSON.stringify([name]));
           if (!raw) continue;
           const state: AutonomyState = JSON.parse(raw);
-          if ((state.through[JSON.stringify([WORKFLOW_NODE])] ?? 0) === latest) continue;
+          if (cursors.every(([node, seq]) => (state.through[node] ?? 0) === seq)) continue;
           const previous = Number((await tx.get("clock", `projection-version:${name}`)) ?? 0);
           projection.version = Math.max(projection.version, previous + 1);
         }
@@ -1033,8 +1037,7 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
     sessions,
     effectors: wiredEffectors,
   });
-  const operators: Pick<StartOptions, "autonomy" | "ownerSocket"> = {
-    ...(!plan && { ownerSocket: ownerSocketPath(input.stateDir) }),
+  const operators: Pick<StartOptions, "autonomy"> = {
     autonomy: {
       ...team,
       controls: gated(gate, authority.controls),
@@ -1048,8 +1051,12 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
           }
         : {
             async operator(c) {
-              if (c.env?.listener !== "owner_socket" || owner.kind !== "user") return;
-              return { ...team, userId: owner.id, roles: ["admin"], factoryOperator: true };
+              if (owner.kind !== "user") return;
+              // The solo browser has an identity, but only the private socket
+              // holds operator privileges. A 401 would invalidate its session.
+              if (c.env?.listener === "loopback") return { ...team, userId: owner.id, roles: [] };
+              if (c.env?.listener === "owner_socket")
+                return { ...team, userId: owner.id, roles: ["admin"], factoryOperator: true };
             },
           }),
     },

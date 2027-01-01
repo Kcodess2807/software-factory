@@ -10,9 +10,9 @@ import {
   validate,
   validateRef,
 } from "@agentrail/contracts";
-import { type Domain, type EngineOptions, engine, type Handled } from "@agentrail/core";
+import { type Domain, type EngineOptions, engine, type Handled, type Views } from "@agentrail/core";
 import type { EventStore } from "@agentrail/store";
-import { accessIn, sameStageInstance } from "@agentrail/workflow";
+import { accessIn, sameStageInstance, type WorkflowEngineOptions } from "@agentrail/workflow";
 import type { PolicyBook } from "./projection.ts";
 import {
   type AttemptContextProvenance,
@@ -61,10 +61,13 @@ export interface CoreSourceOptions {
   onError?: (error: unknown) => void;
   /** Pinned configurations' approval policies (see `ReadModelSource.usePolicies`). */
   policies?: PolicyBook;
+  /** The coordinator is prepared after the source, before the first catalog append.
+   * Share its scope reducers so catalog facts advance the same journal cursors. */
+  autonomyProjections?: () => WorkflowEngineOptions["autonomyProjections"];
 }
 
 /** A domain whose commands each carry one catalog fact, validated against the catalog. */
-const passThrough: Domain<Body, Record<string, never>> = {
+const passThrough: Domain<Body, Views> = {
   projections: {},
   decide: (command) => [command.body],
   accepts: (event) => validate("Event", event).ok,
@@ -99,13 +102,16 @@ interface Checkpoint {
 
 export async function coreSource(store: EventStore, options: CoreSourceOptions = {}) {
   let at: number | undefined;
-  const writer = engine(
-    store,
-    options.node ?? "local",
-    passThrough as never,
-    () => at ?? Date.now(),
-    options.identity ? { identity: options.identity } : {},
-  );
+  const openWriter = (projections: WorkflowEngineOptions["autonomyProjections"] = {}) =>
+    engine(
+      store,
+      options.node ?? "local",
+      { ...passThrough, projections },
+      () => at ?? Date.now(),
+      options.identity ? { identity: options.identity } : {},
+    );
+  const reader = openWriter();
+  let writer = reader;
   const projectionOptions = {
     validateEvents: false,
     ...(options.owner ? { owner: options.owner } : {}),
@@ -118,7 +124,7 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
   async function* historyThrough(end: number | string) {
     let position: number | string = 0;
     while (BigInt(position) < BigInt(end)) {
-      const page = await writer.historyPage(position, 256);
+      const page = await reader.historyPage(position, 256);
       if (!page.length) throw new Error("Checkpoint exceeds stored history");
       for (const row of page) {
         position = row.position;
@@ -129,7 +135,7 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
   }
   async function restore() {
     try {
-      const raw = await writer.checkpoint(CHECKPOINT);
+      const raw = await reader.checkpoint(CHECKPOINT);
       if (raw !== undefined) {
         const { cursor, skipped, state }: Checkpoint = JSON.parse(
           gunzipSync(Buffer.from(raw, "base64")).toString(),
@@ -153,7 +159,7 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
   async function checkpoint() {
     if (pending === 0 || options.readOnly) return;
     try {
-      await writer.saveCheckpoint(CHECKPOINT, cursor, () => {
+      await reader.saveCheckpoint(CHECKPOINT, cursor, () => {
         const data: Checkpoint = { cursor, skipped, state: inner.snapshot() };
         return gzipSync(JSON.stringify(data), { level: 1 }).toString("base64");
       });
@@ -177,7 +183,7 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
       queued = false;
       let added = 0;
       while (true) {
-        const page = await writer.historyPage(cursor, 256);
+        const page = await reader.historyPage(cursor, 256);
         const events: FactoryEvent[] = [];
         for (const { event } of page) {
           // The engine's own events (effect results) are not catalog events; skip them.
@@ -197,6 +203,10 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
   /** Appends catalog facts, one command each, in order, then syncs. Keys make it idempotent. */
   function append(facts: readonly (CatalogFact & { key: string })[]) {
     return serial(async () => {
+      // The shared store notifies the reader of commits by either engine. Register
+      // projections on the appender only, never on read-only checkpoint operations.
+      const scopes = options.autonomyProjections?.();
+      if (writer === reader && scopes && Object.keys(scopes).length) writer = openWriter(scopes);
       const ids: string[] = [];
       for (const fact of facts) {
         at = fact.at;
@@ -229,7 +239,7 @@ export async function coreSource(store: EventStore, options: CoreSourceOptions =
     queued = true;
     void sync().catch((error) => options.onError?.(error));
   }
-  const unsubscribe = writer.subscribe(wake);
+  const unsubscribe = reader.subscribe(wake);
   try {
     await sync();
     await serial(checkpoint);

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import { runAsync } from "../src/main.ts";
 import { runPhase4Command } from "../src/phase4/index.ts";
 import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
 import { earnedAutonomy } from "../src/up-agents.ts";
-import { checkout, OWNER, workflowYaml } from "./wave4/support.ts";
+import { allEvents, checkout, clockFrom, OWNER, workflowYaml } from "./wave4/support.ts";
 
 const benchCase = { id: "fix", title: "Repair a typo", expected_gates: { tests: "pass" } } as const;
 const suite: BenchmarkSuite = {
@@ -110,10 +110,9 @@ it("runs live against a loopback executor without transmitting answer labels", a
   }
 });
 
-it("serves ledger scopes over the owner socket, checks evidence, and persists revocation across startup", async () => {
-  const workflow =
-    workflowYaml() +
-    `    - {id: review, kind: approval, policy: human}
+const workflow =
+  workflowYaml() +
+  `    - {id: review, kind: approval, policy: human}
     - {id: merge, kind: effect, input: change, effector: github.merge_pull_request}
   approvals:
     human: {binds_to: change, approvers: {static: ["user:reviewer"]}}
@@ -124,6 +123,80 @@ it("serves ledger scopes over the owner socket, checks evidence, and persists re
     demote_on: [revert, incident, failed_audit, policy_tightening, audit_backlog]
     audit_sample: 1
 `;
+
+it("serves the solo browser without control privileges or an unconfigured owner socket", async () => {
+  const repo = await checkout({ short: true });
+  try {
+    const started = await repo.start();
+    expect(existsSync(join(repo.stateDir, "owner.sock"))).toBe(false);
+    const response = await fetch(`${started.url}/api/v0/operator`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      operator: false,
+      canControl: false,
+      canControlFactory: false,
+    });
+  } finally {
+    await repo.dispose();
+  }
+}, 30000);
+
+it("keeps solo autonomy controls on the owner socket and tolerates an unavailable socket", async () => {
+  const repo = await checkout({ short: true, files: { "workflows/acme.yaml": workflow } });
+  const socketPath = join(repo.stateDir, "owner.sock");
+  try {
+    const first = await repo.start();
+    expect(existsSync(socketPath)).toBe(true);
+    const response = await fetch(`${first.url}/api/v0/operator`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ operator: false, canControl: false, scopes: [] });
+    const denied = await fetch(`${first.url}/api/v0/operator/switch`, {
+      method: "POST",
+      headers: { origin: first.url, "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(denied.status).toBe(403);
+    await first.close();
+    writeFileSync(socketPath, "not a socket");
+    const occupied = await repo.start();
+    expect((await fetch(`${occupied.url}/api/v0/operator`)).status).toBe(200);
+    expect(repo.warnings.some((w) => w.includes("owner socket") && w.includes("EADDRINUSE"))).toBe(
+      true,
+    );
+    await occupied.close();
+    rmSync(socketPath);
+    chmodSync(repo.stateDir, 0o755);
+    const loose = await repo.start();
+    expect(existsSync(socketPath)).toBe(false);
+    expect(repo.warnings.some((w) => w.includes("owner socket") && w.includes("0700"))).toBe(true);
+    await loose.close();
+    const long = await repo.start({ args: { stateDir: join(repo.checkout, "long".repeat(30)) } });
+    expect((await fetch(`${long.url}/api/v0/operator`)).status).toBe(200);
+    expect(repo.warnings.some((w) => w.includes("owner socket") && w.includes("103"))).toBe(true);
+  } finally {
+    await repo.dispose();
+  }
+}, 30000);
+
+it("replays solo catalog events recorded while an autonomy scope was absent", async () => {
+  const repo = await checkout({ short: true });
+  try {
+    for (const [week, contents] of [workflow, workflowYaml(), workflow].entries()) {
+      writeFileSync(join(repo.checkout, ".factory/workflows/acme.yaml"), contents);
+      const now = clockFrom(Date.parse("2026-11-25T10:00:00Z") + week * 7 * 86400000);
+      const started = await repo.start({ rt: { now } });
+      expect(await started.agents?.findings.tick()).toMatchObject({ status: "reported" });
+      expect((await allEvents(started)).filter((e) => e.type === "findings.reported")).toHaveLength(
+        week + 1,
+      );
+      await started.close();
+    }
+  } finally {
+    await repo.dispose();
+  }
+}, 30000);
+
+it("serves ledger scopes over the owner socket, checks evidence, and persists revocation across startup", async () => {
   const repo = await checkout({ short: true, files: { "workflows/acme.yaml": workflow } });
   const socketPath = join(repo.stateDir, "owner.sock");
   async function call(
@@ -160,6 +233,10 @@ it("serves ledger scopes over the owner socket, checks evidence, and persists re
   }
   try {
     const first = await repo.start({ team: true });
+    // The catalog writer shares the team's writer ID. Its first report must be
+    // visible to the next directory/policy command in the same ledger sequence.
+    expect(await first.agents?.findings.tick()).toMatchObject({ status: "reported" });
+    expect((await allEvents(first)).some((e) => e.type === "findings.reported")).toBe(true);
     const config = first.agents?.factory.get("acme.triage");
     if (!config) throw Error("Missing triage workflow");
     expect(() =>
@@ -216,6 +293,23 @@ it("serves ledger scopes over the owner socket, checks evidence, and persists re
     expect(shadow.fence.mode).toBe("shadow");
     await autonomy("demote", scope.key, "operator review");
     expect((await autonomy("status", scope.key)).fence.mode).toBe("approve");
+    await second.source.append([
+      {
+        key: "check-expired:example",
+        type: "effect.failed",
+        typeVersion: 1,
+        stream: "check-publications",
+        actor: { kind: "system", component: "verifier" },
+        payload: {
+          runId: "r_example",
+          effect: "github.publish_check",
+          kind: "outbox",
+          idempotencyKey: "r_example:checks:1:github.publish_check",
+          error: { code: "check_publication_expired", message: "Check expired" },
+          retryable: false,
+        },
+      },
+    ]);
     await autonomy("kill", scope.key, "0", "review");
     await second.close();
     const file = join(repo.checkout, ".factory/workflows/acme.yaml");
