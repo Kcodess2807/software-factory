@@ -125,6 +125,8 @@ it("scrubs bare and labeled credentials and formatted domestic phone numbers", (
     "Bearer abc123def456",
     "Bearer abcdefghijklmnop",
     "access_token=test-token",
+    "Basic dGVzdDp0ZXN0",
+    "Basic dXNlcjpwYXNz",
     "Basic dGVzdDp0ZXN0MTIz",
     "Basic abcdefghijklmnop",
     "Bearer test-token-value",
@@ -135,6 +137,18 @@ it("scrubs bare and labeled credentials and formatted domestic phone numbers", (
     expect(pii.redact(value)).toBe(mask);
 });
 
+it("keeps punctuation around Basic credentials in text and streamed JSON", async () => {
+  const auth = "Basic dXNlcjpwYXNzd29yZA==";
+  expect(pii.redact(`\`${auth}\``)).toBe(`\`${mask}\``);
+  for (const suffix of [".", ")", "]", "}", ":", "|"]) {
+    expect(pii.redact(`Authorization: ${auth}${suffix}`)).toBe(`Authorization: ${mask}${suffix}`);
+  }
+  const message = { result: { text: `Authorization: ${auth}. Basic dXNlcjpwYXNz)` } };
+  expect(JSON.parse(await filter(JSON.stringify(message), "json"))).toEqual({
+    result: { text: `Authorization: ${mask}. ${mask})` },
+  });
+});
+
 it("preserves authentication prose and type declarations", () => {
   for (const text of [
     "This is a basic example",
@@ -142,7 +156,8 @@ it("preserves authentication prose and type declarations", () => {
     "uses bearer tokens",
     "Basic authentication",
     "Basic authentication/authorization",
-    "Basic dGVzdDp0ZXN0",
+    "Basic example",
+    "Basic AAo6AA==",
     "Basic invalid-base64-token",
     "access_token: string",
     "interface Grant { access_token: string; api_key: string; }",

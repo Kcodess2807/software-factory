@@ -21,7 +21,8 @@ const CREDENTIAL = new RegExp(
   [
     /\b(?:(?:x[-_])?api[-_]?(?:key|token)|(?:access[-_]?|refresh[-_]?|auth[-_]?)?token|secret)["']?\s*(?<separator>[:=])\s*(?<quote>["']?)(?<value>[^\s"',;&<>]+)/
       .source,
-    /\b(?<scheme>bearer|basic)[ \t]+(?=(?<auth>[^\s"',;&<>]+))/.source,
+    /\bbearer[ \t]+(?=(?<bearer>[^\s"',;&<>]+))/.source,
+    /\bbasic[ \t]+(?=(?<basic>[a-z0-9+/]+={0,2}))/.source,
     /\b(?:gh[pousr]_|github_pat_|sk-|sk_live_|glpat-|xox[baprs]-)[a-z0-9_.-]+|\bAKIA[A-Z0-9]{16}\b/
       .source,
     /(?<header>eyJ[\w-]+)(?<tail>\.eyJ[\w-]+\.[\w-]+)?/.source,
@@ -55,13 +56,11 @@ function luhn(number: string): boolean {
 }
 
 function isBasic(value: string): boolean {
-  if (value.length < 16 || value.length % 4 !== 0 || !/^[a-z0-9+/]+={0,2}$/i.test(value))
-    return false;
-  const bytes = Buffer.from(value, "base64");
-  // Slash-separated words like "authentication/authorization" can be valid
-  // base64 too. In that ambiguous case require the Basic user:password separator.
-  if (/^[a-z]+(?:\/[a-z]+)+$/i.test(value) && !bytes.includes(0x3a)) return false;
-  return bytes.toString("base64") === value;
+  // Short values and prose like "authentication/authorization" need evidence
+  // of a printable user:password pair. Invalid UTF-8 decodes to U+FFFD.
+  if (value.length >= 16 && !/^[a-z]+(?:\/[a-z]+)+$/i.test(value)) return true;
+  const decoded = Buffer.from(value, "base64").toString("utf8");
+  return decoded.includes(":") && !/[\p{C}\p{Zl}\p{Zp}\uFFFD]/u.test(decoded);
 }
 
 function scrubCredentials(text: string): string {
@@ -69,12 +68,12 @@ function scrubCredentials(text: string): string {
   let start = 0;
   const scanner = new RegExp(CREDENTIAL);
   for (let match = scanner.exec(text); match; match = scanner.exec(text)) {
-    const { separator, quote, value, scheme, auth, header, tail } = match.groups ?? {};
+    const { separator, quote, value, basic, bearer, header, tail } = match.groups ?? {};
     if (header && !tail) continue;
     if (separator === ":" && !quote && value && TYPE_WORDS.has(value)) continue;
-    if (scheme && auth) {
-      const credential =
-        scheme.toLowerCase() === "basic" ? isBasic(auth) : auth.length >= 16 || /\d/.test(auth);
+    const auth = basic ?? bearer;
+    if (auth) {
+      const credential = basic ? isBasic(basic) : auth.length >= 16 || /\d/.test(auth);
       // Only consume the next word if it is a credential. It may itself be
       // a label such as "token=" following ordinary prose.
       if (!credential) continue;
