@@ -1,4 +1,10 @@
 export {
+  type CliCommand,
+  type CliTool,
+  type GatewayCall,
+  projectToolsAsCli,
+} from "./cli-projection.ts";
+export {
   GATEWAY_CONFIG_PATH,
   GATEWAY_SIGNING_KEY_PATH,
   type GatewayDeployment,

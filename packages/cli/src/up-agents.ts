@@ -63,13 +63,25 @@ import {
 import { approvalPolicies } from "@agentrail/approvals";
 import { openEncryptedVault } from "@agentrail/broker";
 import { budgetPolicy, costEstimator } from "@agentrail/budgets";
-import type { Limits, Principal } from "@agentrail/contracts";
+import { autonomyScopeKey, type Limits, type Principal } from "@agentrail/contracts";
 import { composeDomains, engine, type Fact, type Json } from "@agentrail/core";
+import { assertMetaNoAutonomy } from "@agentrail/evals";
 import { factorySessions, sessionMismatch } from "@agentrail/factory-mcp";
 import { reader } from "@agentrail/intake";
+import {
+  type AutonomyPolicy,
+  type AutonomyState,
+  decisionAuthoritySnapshot,
+  KNOWN_LABELS,
+} from "@agentrail/ledger";
 import { createGitProxyClient, createNetClient } from "@agentrail/net";
-import type { ReplaceRevision } from "@agentrail/server";
-import type { EventStore } from "@agentrail/store";
+import {
+  createPhase4Authority,
+  type Phase4Authority,
+  type ReplaceRevision,
+  type StartOptions,
+} from "@agentrail/server";
+import type { EventStore, StoreTransaction } from "@agentrail/store";
 import { FILTERED_BOOTSTRAP_STREAM } from "@agentrail/sync";
 import {
   buildEvaluators,
@@ -86,6 +98,7 @@ import {
   createCoordinator,
   createScheduler,
   currentChange,
+  digestOf,
   type GitProxy,
   gitChangeHash,
   gitChangeOf,
@@ -107,10 +120,10 @@ import {
 import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
 import { githubSlug, gitRemote } from "./init.ts";
-import { previewPolicy, wireAdmission } from "./up-admission.ts";
+import { compileUnderPolicy, previewPolicy, wireAdmission } from "./up-admission.ts";
 import { loadAgentsConfig } from "./up-agents-config.ts";
 import { runEvents, wireAgentEffectors } from "./up-agents-effectors.ts";
-import { inputGate } from "./up-agents-input.ts";
+import { gated, inputGate } from "./up-agents-input.ts";
 import { startAgentsRuntime } from "./up-agents-runtime.ts";
 import type { AgentsInput, AgentsStarted } from "./up-agents-types.ts";
 import { wireContext, workItemContextSeeds } from "./up-context.ts";
@@ -163,6 +176,8 @@ export type {
 
 /** The workflow engine's node id: every Phase 1 store's writer (ADR-0018), and a team's. */
 export const WORKFLOW_NODE = "workflow";
+/** Solo catalog events advance the cursor but never supply autonomy evidence. */
+export const SOLO_CATALOG_NODE = "local";
 
 const fail = (message: string): never => {
   throw new Error(message);
@@ -188,6 +203,141 @@ export function workerId(): string {
 export type WorkspaceAgents = AgentsStarted & {
   workspaceRepository: { slug: string; root: string; origin: string } | undefined;
 };
+
+/** Check both the effective template and its immutable identity, including recovered runs. */
+function humanOnly(workflow: CompiledWorkflow) {
+  const { pin, definition, source, gates } = workflow;
+  const meta =
+    pin.name === "meta.improve" ||
+    definition.metadata.name === "meta.improve" ||
+    source.extends?.split("@")[0] === "meta.improve" ||
+    Object.values(gates).some((g) => g.kind === "builtin.no_loosening");
+  if (meta) assertMetaNoAutonomy({ metadata: { name: "meta.improve" }, spec: definition.spec });
+  return meta;
+}
+
+type Team = { tenantId: string; teamId: string };
+type ContextPins = AutonomyPolicy["behavior"]["contextRecords"];
+
+// Work-item classes are open strings. Cover the standard triage vocabulary and
+// the ledger's known classifications, with independent evidence for each class.
+// Workflows can name additional classes explicitly in their scope.
+const classifiedTasks = new Set([
+  "bugfix",
+  "feature",
+  "docs",
+  "deps",
+  "ci",
+  "test",
+  "refactor",
+  "chore",
+  ...Object.values(KNOWN_LABELS),
+]);
+
+async function currentPolicy(tx: StoreTransaction) {
+  const raw = await tx.get("projection", JSON.stringify(["teamPolicy"]));
+  return raw ? teamPolicyView({ teamPolicy: JSON.parse(raw) }) : undefined;
+}
+
+/** The ledger folds one global, versioned projection per exact policy and action.
+ * Scope construction happens before the writer starts, never from a worker request. */
+export function earnedAutonomy(
+  workflows: readonly CompiledWorkflow[],
+  team: Team,
+  contextRecords: ContextPins,
+) {
+  const policies = new Map<string, AutonomyPolicy>();
+  const keys = new Map<string, string>();
+  const identity = (config: string, stage: string, tier: string, taskClass: string) =>
+    JSON.stringify([config, stage, tier, taskClass]);
+  const digests = (items: Record<string, unknown>) =>
+    Object.fromEntries(Object.entries(items).map(([name, value]) => [name, digestOf(value)]));
+  for (const workflow of workflows) {
+    if (humanOnly(workflow)) continue;
+    const { definition, configDigest, pin, policy, teamPolicy } = workflow;
+    const settings = definition.spec.autonomy;
+    if (!settings?.scope) continue;
+    const { stages } = definition.spec;
+    const behavior: AutonomyPolicy["behavior"] = {
+      // Include the entire compiled config (defaults, routers, agent instructions,
+      // stage models, harnesses, gate and rubric settings), not just the YAML pin.
+      template: digestOf({ pin, configDigest }),
+      agents: digests(workflow.agents),
+      profiles: digests(workflow.profiles),
+      gates: digests(workflow.gates),
+      stages: {},
+      rubrics: {},
+      contextRecords,
+    };
+    const actions = new Map<string, string>();
+    for (const [i, stage] of stages.entries()) {
+      if (stage.kind !== "approval") continue;
+      // Refuse to guess when another approval intervenes or several actions are bound.
+      const later = stages.slice(i + 1);
+      const end = later.findIndex((s) => s.kind === "approval");
+      const effects = later
+        .slice(0, end < 0 ? later.length : end)
+        .filter((s) => s.kind === "effect");
+      if (effects.length === 1 && effects[0]) actions.set(stage.id, effects[0].effector);
+    }
+    for (const [stage, action] of actions)
+      for (const riskTier of settings.scope.tiers)
+        for (const taskClass of settings.scope.classes ?? classifiedTasks) {
+          if (taskClass === "unclassified") continue;
+          const scope = {
+            ...team,
+            action,
+            riskTier,
+            taskClass,
+            policyDigest: teamPolicy?.digest ?? digestOf(null),
+          };
+          const key = autonomyScopeKey(scope, behavior, digestOf);
+          keys.set(identity(configDigest, stage, riskTier, taskClass), key);
+          if (policies.has(key)) continue;
+          const floor = policy?.floors?.autonomy;
+          policies.set(key, {
+            scope,
+            behavior,
+            settings,
+            workflow: pin.name,
+            authorityNodes: [WORKFLOW_NODE],
+            ...(floor && { floor }),
+          });
+        }
+  }
+  const setup = createPhase4Authority([...policies.values()], digestOf, [WORKFLOW_NODE]);
+  return {
+    ...setup,
+    async snapshot(
+      authority: Phase4Authority,
+      workflow: CompiledWorkflow,
+      run: Pick<RunView, "template" | "risk" | "workClass" | "configDigest">,
+      stage: string,
+    ) {
+      if (
+        run.template.name === "meta.improve" ||
+        humanOnly(workflow) ||
+        !run.risk ||
+        !run.workClass ||
+        run.template.name !== workflow.pin.name ||
+        run.template.version !== workflow.pin.version ||
+        run.template.digest !== workflow.pin.digest ||
+        run.configDigest !== workflow.configDigest
+      )
+        return;
+      const key = keys.get(identity(run.configDigest, stage, run.risk.tier, run.workClass));
+      if (!key) return;
+      return authority.controls.withScope(key, async (view, tx) => {
+        if ((await currentPolicy(tx))?.digest !== workflow.teamPolicy?.digest) return;
+        const raw = await tx.get("projection", JSON.stringify([`autonomy:${key}`]));
+        if (!raw || view.teamSwitchActive || view.globalSwitchActive) return;
+        const state: AutonomyState = JSON.parse(raw);
+        if (state.fence.mode === "auto" && !view.eligible) return;
+        return decisionAuthoritySnapshot(state, { wouldAutoApprove: true, vetoes: [] }, state);
+      });
+    },
+  };
+}
 
 export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents> {
   const { args, rt, source, owner, warn } = input;
@@ -219,6 +369,17 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
     forge,
     domains,
   } = config;
+
+  const admission = { documents, loadAgent: agentLoader(factoryDir), effectors: effectorNames };
+  const team = {
+    tenantId: plan?.identity.coordinator ?? "local",
+    teamId: plan?.identity.coordinator ?? "local",
+  };
+  const head = plan && (await input.store.transaction(currentPolicy));
+  // Never project the pre-overlay template as though it had the team's approval.
+  const overlay = head?.version ? await compileUnderPolicy(admission, head) : undefined;
+  const effective = overlay ? (overlay.ok ? overlay.value.workflows : []) : factory.workflows;
+  for (const workflow of factory.workflows) humanOnly(workflow);
 
   // The team's current directory for MCP, requesters, reviews and Slack.
   const directory = directoryNow(input.store, owner);
@@ -403,7 +564,46 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
     },
     close: () => input.store.close(),
   };
+  const contextPins = async (): Promise<ContextPins> => {
+    await context.reader.sync();
+    return Object.fromEntries(
+      context.reader.model
+        .view()
+        .records()
+        // Notes and related run summaries can both enter a prompt pack.
+        .filter((r) => r.status === "active")
+        .map((r) => [r.id, r.digest]),
+    );
+  };
+  let pins: ContextPins;
+  let autonomy: ReturnType<typeof earnedAutonomy>;
+  try {
+    pins = effective.some((w) => w.definition.spec.autonomy) ? await contextPins() : {};
+    autonomy = earnedAutonomy(effective, team, pins);
+    // When a config is restored after being absent, its saved cursor can lag the
+    // writer. Let core replay that scope once before any decision uses the row.
+    const scopes = Object.entries(autonomy.scopeProjections);
+    if (scopes.length)
+      await input.store.transaction(async (tx) => {
+        const writers = plan ? [WORKFLOW_NODE] : [WORKFLOW_NODE, SOLO_CATALOG_NODE];
+        const cursors: [string, number][] = [];
+        for (const node of writers)
+          cursors.push([JSON.stringify([node]), (await tx.latest(node))?.seq ?? 0]);
+        for (const [name, projection] of scopes) {
+          const raw = await tx.get("projection", JSON.stringify([name]));
+          if (!raw) continue;
+          const state: AutonomyState = JSON.parse(raw);
+          if (cursors.every(([node, seq]) => (state.through[node] ?? 0) === seq)) continue;
+          const previous = Number((await tx.get("clock", `projection-version:${name}`)) ?? 0);
+          projection.version = Math.max(projection.version, previous + 1);
+        }
+      });
+  } catch (error) {
+    await stopProxies();
+    throw error;
+  }
   const engine = workflowEngine({
+    autonomyProjections: autonomy.scopeProjections,
     store,
     restrictedArtifacts: !!plan,
     node: WORKFLOW_NODE,
@@ -418,6 +618,7 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
     domains: [
       ...context.domains,
       ...policy.domains,
+      ...autonomy.domains,
       ...(plan
         ? [{ prefix: FILTERED_BOOTSTRAP_STREAM, domain: coordinatorFilteredDomain(store) }]
         : []),
@@ -445,6 +646,10 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
     await stopProxies();
     throw error;
   }
+  const authority = autonomy.bind({
+    handle: (cmd) => engine.core.handle(cmd),
+    underAuthority: engine.core.retentionTransaction,
+  });
   const contextService = context.attach(engine.core.handle);
   const policyService = policy.attach(engine.core);
   // Live sessions (ADR-0020 §5): one ring for this coordinator.
@@ -728,6 +933,19 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
     return view !== null && isTerminal(view);
   });
   const scheduler = createScheduler({
+    async authoritySnapshot(run, stage) {
+      const workflow = engine.config(run.configDigest);
+      // Legacy pins and workflows without an exact current scope always require a human.
+      if (!workflow || run.template.name === "meta.improve" || !workflow.definition.spec.autonomy)
+        return;
+      try {
+        if (digestOf(await contextPins()) !== digestOf(pins)) return;
+        return await autonomy.snapshot(authority, workflow, run, stage.id);
+      } catch {
+        warn("Earned autonomy unavailable. Requiring human approval.");
+        return;
+      }
+    },
     engine,
     executor,
     gates,
@@ -793,7 +1011,7 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
     onError: (error) =>
       warn(`scheduler: ${error instanceof Error ? error.message : String(error)}`),
   });
-  const admission = { documents, loadAgent: agentLoader(factoryDir), effectors: effectorNames };
+
   const coordinator = createCoordinator({
     engine,
     factory,
@@ -837,6 +1055,31 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
     sessions,
     effectors: wiredEffectors,
   });
+  const operators: Pick<StartOptions, "autonomy"> = {
+    autonomy: {
+      ...team,
+      controls: gated(gate, authority.controls),
+      views: {
+        team,
+        authority: gated(gate, { ...authority, controls: gated(gate, authority.controls) }),
+      },
+      ...(plan
+        ? {
+            factoryOperator: async (id: string) => (await started.team?.directory())?.owner === id,
+          }
+        : {
+            async operator(c) {
+              if (owner.kind !== "user") return;
+              // The solo browser has an identity, but only the private socket
+              // holds operator privileges. A 401 would invalidate its session.
+              if (c.env?.listener === "loopback") return { ...team, userId: owner.id, roles: [] };
+              if (c.env?.listener === "owner_socket")
+                return { ...team, userId: owner.id, roles: ["admin"], factoryOperator: true };
+            },
+          }),
+    },
+  };
+  Object.assign(started.server, operators);
   // Bind the worktree once to the same repository the coordinator admitted. A matching
   // slug at a different forge never authorizes the local checkout.
   const remote = local ? undefined : gitRemote(input.root);
@@ -879,6 +1122,8 @@ export async function replaceWorkspaceRevision(
     ...(directory ? [{ prefix: directory.prefix ?? "directory", domain: directory.domain }] : []),
     ...(domains ?? []),
   ]);
+  // This writer also appends run facts. Keep the global ledger cursor contiguous.
+  Object.assign(domain.projections, workflow.options.autonomyProjections);
   const conflict = new Error("stale workspace revision");
   const writer = engine(
     workflow.options.store,

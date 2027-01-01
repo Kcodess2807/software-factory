@@ -7,6 +7,7 @@ import {
   type BaselineArgs,
   parseBaselineArgs,
 } from "./baseline-args.ts";
+import type { BenchArgs } from "./bench.ts";
 import { parseChangeGroupArgs } from "./change-group.ts";
 import {
   COMPLETION_USAGE,
@@ -139,7 +140,20 @@ import {
   type WorkerArgs,
 } from "./worker-args.ts";
 
+export const BENCH_USAGE_LINE =
+  "factory bench [dir] [--suite <path>] [--mode replay|live] [--json]";
+export const BENCH_USAGE = `${BENCH_USAGE_LINE}
+  Compare variants by pass rate, median USD cost and latency.
+  Select a suite relative to dir, or use the only YAML suite in .factory/benchmarks.
+  Replay (default) reads <suite>.cassettes.json beside the suite without credentials.
+  Each {key, response} records a benchmarkKey and a BenchmarkObservation.
+  A manifest_ref requires its adjacent .sha256 digest file.
+  Live posts each case and variant to FACTORY_BENCH_URL for a BenchmarkObservation.
+`;
+
 export type Parsed =
+  | { command: "bench-help" }
+  | { command: "bench"; args: BenchArgs }
   | { command: "export"; args: ExportArgs }
   | { command: "import"; args: ImportArgs }
   | { command: "import-symphony"; args: ImportSymphonyArgs }
@@ -406,6 +420,38 @@ export function parseArgs(argv: readonly string[]): Parsed {
       ? { command: "explain", args: explain.args }
       : { command: "error", message: explain.message };
   }
+  if (command === "bench") {
+    if (args.includes("--help") || args.includes("-h")) return { command: "bench-help" };
+    try {
+      const { values, positionals } = parseOptions({
+        args,
+        allowPositionals: true,
+        strict: true,
+        options: {
+          suite: { type: "string" },
+          mode: { type: "string", default: "replay" },
+          json: { type: "boolean" },
+        },
+      });
+      if (
+        positionals.length > 1 ||
+        values.suite === "" ||
+        (values.mode !== "live" && values.mode !== "replay")
+      )
+        return { command: "error", message: BENCH_USAGE_LINE };
+      return {
+        command: "bench",
+        args: {
+          mode: values.mode,
+          json: !!values.json,
+          ...(positionals[0] && { dir: positionals[0] }),
+          ...(values.suite && { suite: values.suite }),
+        },
+      };
+    } catch (error) {
+      return { command: "error", message: String(error) };
+    }
+  }
   if (command === "simulate") {
     const simulate = parseSimulateArgs(args);
     if (simulate === "help") return { command: "help" };
@@ -483,6 +529,7 @@ Usage:
   ${BASELINE_USAGE_LINE}
   ${PLAN_USAGE_LINE}
   ${EXPLAIN_USAGE_LINE}
+  ${BENCH_USAGE_LINE}
   ${SIMULATE_USAGE_LINE}
   ${RUN_USAGE_LINE}
   ${REPLAY_USAGE_LINE}
@@ -555,6 +602,7 @@ ${IMPORT_SYMPHONY_USAGE}
 ${BASELINE_USAGE}
 ${PLAN_USAGE}
 ${EXPLAIN_USAGE}
+${BENCH_USAGE}
 ${SIMULATE_USAGE}
 ${RUN_USAGE}
 ${REPLAY_USAGE}

@@ -8,7 +8,7 @@ import {
   type UsageBasis,
   type UsageRecord,
 } from "./types.ts";
-import { extractUsage, SseUsageTracker, totalTokens, ZERO_USAGE } from "./usage.ts";
+import { extractUsage, SseUsageTracker, settledCache, totalTokens, ZERO_USAGE } from "./usage.ts";
 
 type WebBody = NonNullable<ConstructorParameters<typeof Response>[0]>;
 
@@ -20,6 +20,10 @@ export interface Upstream {
    * self-hosted providers (`ollama`, `openai-compatible`) that do not require authentication.
    */
   apiKey?: string;
+  /** Defaults for API-key requests. Explicit per-request settings take precedence. */
+  anthropicCacheTtl?: "5m" | "1h";
+  promptCacheKey?: string;
+  promptCacheRetention?: "in_memory" | "24h";
 }
 
 export interface ProxyOptions {
@@ -154,6 +158,10 @@ const STRIP_REQUEST_HEADERS = new Set([
 ]);
 
 const STRIP_RESPONSE_HEADERS = new Set([
+  "x-api-key",
+  "x-goog-api-key",
+  "authorization",
+  "proxy-authorization",
   "connection",
   "keep-alive",
   "transfer-encoding",
@@ -163,6 +171,80 @@ const STRIP_RESPONSE_HEADERS = new Set([
   "trailer",
   "upgrade",
 ]);
+
+const EXTENDED_TTL = "extended-cache-ttl-2025-04-11";
+
+function cacheSettings(
+  provider: Provider,
+  upstream: Upstream,
+  body: Record<string, unknown>,
+  token: string,
+) {
+  let requested = false;
+  let changed = false;
+  let extended = false;
+  if (provider === "anthropic") {
+    // Only visit vendor-defined breakpoints. Never rewrite tool input, schemas or user data.
+    let shortSeen = false;
+    function breakpoint(block: unknown) {
+      if (!block || typeof block !== "object" || !("cache_control" in block)) return;
+      const control = block.cache_control;
+      if (control == null) return;
+      if (typeof control !== "object" || !("type" in control) || control.type !== "ephemeral")
+        throw Error("Invalid cache control");
+      const explicit = "ttl" in control ? control.ttl : undefined;
+      if (explicit === "5m") shortSeen = true;
+      // Longer cache entries must precede shorter ones in prompt order.
+      const ttl =
+        explicit ??
+        (shortSeen && upstream.anthropicCacheTtl === "1h" ? undefined : upstream.anthropicCacheTtl);
+      if (ttl !== undefined && ttl !== "5m" && ttl !== "1h") throw Error("Invalid TTL");
+      if (ttl && (!("ttl" in control) || control.ttl !== ttl)) {
+        Object.assign(control, { ttl });
+        changed = true;
+      }
+      requested = true;
+      extended ||= ttl === "1h";
+    }
+    if (Array.isArray(body.tools)) body.tools.forEach(breakpoint);
+    if (Array.isArray(body.system)) body.system.forEach(breakpoint);
+    if (Array.isArray(body.messages))
+      for (const message of body.messages)
+        if (Array.isArray(message?.content)) message.content.forEach(breakpoint);
+    // Automatic caching places the top-level breakpoint at the end.
+    breakpoint(body);
+  } else if (provider === "openai") {
+    const key =
+      body.prompt_cache_key === undefined ? upstream.promptCacheKey : body.prompt_cache_key;
+    const retention =
+      body.prompt_cache_retention === undefined
+        ? upstream.promptCacheRetention
+        : body.prompt_cache_retention;
+    if (key != null) {
+      if (
+        typeof key !== "string" ||
+        !key.trim() ||
+        key.includes(token) ||
+        (upstream.apiKey && key.includes(upstream.apiKey.trim()))
+      )
+        throw Error("Invalid cache key");
+      if (body.prompt_cache_key !== key) {
+        body.prompt_cache_key = key;
+        changed = true;
+      }
+      requested = true;
+    }
+    if (retention != null) {
+      if (retention !== "in_memory" && retention !== "24h") throw Error("Invalid retention");
+      if (body.prompt_cache_retention !== retention) {
+        body.prompt_cache_retention = retention;
+        changed = true;
+      }
+      requested = true;
+    }
+  }
+  return { requested, extended, changed };
+}
 
 function jsonError(status: number, type: string, message: string): Response {
   return new Response(JSON.stringify({ type: "error", error: { type, message } }), {
@@ -389,6 +471,7 @@ function chargeFor(
   }
   return {
     usage: {
+      ...reported,
       inputTokens:
         reported !== undefined && reported.inputTokens > 0
           ? reported.inputTokens
@@ -516,6 +599,8 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
       return jsonError(403, "permission_error", "path or method not allowed");
     }
 
+    const apiKey = upstream.apiKey?.trim();
+    let cache = { requested: false, extended: false, changed: false };
     let bodyBytes: Uint8Array | undefined;
     let model: string | null = null;
     let reservation: Reservation | undefined;
@@ -554,6 +639,15 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
           if (error) {
             record({ ...base, model, status: 400, outcome: "refused_body" });
             return jsonError(400, "invalid_request_error", error);
+          }
+        }
+        if (apiKey && route.billable && (provider === "anthropic" || provider === "openai")) {
+          try {
+            cache = cacheSettings(provider, upstream, parsed, token);
+            if (cache.changed) bodyBytes = new TextEncoder().encode(JSON.stringify(parsed));
+          } catch {
+            record({ ...base, model, status: 400, outcome: "refused_body" });
+            return jsonError(400, "invalid_request_error", "invalid prompt cache settings");
           }
         }
         // OpenAI-compatible servers (OpenAI, Ollama, vLLM) only report usage on a streamed
@@ -596,7 +690,13 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
         const reserved = opts.registry.reserve(
           runId,
           model,
-          route.billable ? Math.ceil(raw.byteLength / bytesPerToken) : 0,
+          route.billable
+            ? Math.ceil(
+                (cache.requested
+                  ? Math.max(raw.byteLength, bodyBytes.byteLength)
+                  : raw.byteLength) / bytesPerToken,
+              )
+            : 0,
           requestedOut,
           provider,
           found.lease?.id,
@@ -624,7 +724,17 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
       if (!STRIP_REQUEST_HEADERS.has(k.toLowerCase())) headers.set(k, v);
     }
     headers.set("accept-encoding", "identity");
-    const apiKey = upstream.apiKey?.trim();
+    if (apiKey && provider === "anthropic" && cache.extended) {
+      const betas = new Set(
+        headers
+          .get("anthropic-beta")
+          ?.split(",")
+          .map((b) => b.trim())
+          .filter(Boolean),
+      );
+      betas.add(EXTENDED_TTL);
+      headers.set("anthropic-beta", [...betas].join(","));
+    }
     if (apiKey) {
       if (provider === "anthropic") headers.set("x-api-key", apiKey);
       else if (provider === "gemini") headers.set("x-goog-api-key", apiKey);
@@ -656,6 +766,8 @@ export function createModelProxy(opts: ProxyOptions): (req: Request) => Promise<
       const charge = reservation
         ? chargeFor(reservation, answered && route.billable, reported, final)
         : { usage: reported ?? ZERO_USAGE, usageBasis: "reported" as const };
+      if (apiKey && (provider === "anthropic" || provider === "openai") && reported)
+        charge.usage = settledCache(charge.usage, cache.requested);
       if (reservation) opts.registry.settle(reservation, model, charge.usage, provider);
       record({ ...base, model, status, outcome, streamed, ...charge });
     };

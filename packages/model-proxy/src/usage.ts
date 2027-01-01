@@ -33,21 +33,45 @@ export function extractUsage(provider: Provider, value: unknown): Usage | undefi
   if (!candidate) return undefined;
   const promptDetails = pickObject(candidate.prompt_tokens_details);
   const inputDetails = pickObject(candidate.input_tokens_details);
-  const cacheReadTokens =
-    num(candidate.cache_read_input_tokens) ||
-    num(promptDetails?.cached_tokens) ||
-    num(inputDetails?.cached_tokens);
-  const cacheWriteTokens = num(candidate.cache_creation_input_tokens);
-  // OpenAI-style counts include cached input inside prompt/input tokens; Anthropic's do not.
-  // Normalize to the Anthropic shape (input excludes cache) so totals never double-count.
-  const openAiCached = num(promptDetails?.cached_tokens) || num(inputDetails?.cached_tokens);
   const rawInput = num(candidate.input_tokens) || num(candidate.prompt_tokens);
+  const creation = pickObject(candidate.cache_creation);
+  const cacheWriteTokens =
+    num(candidate.cache_creation_input_tokens) ||
+    num(creation?.ephemeral_5m_input_tokens) + num(creation?.ephemeral_1h_input_tokens);
+  // OpenAI reports a subset of prompt tokens. Anthropic reports disjoint buckets.
+  const included = Math.min(
+    rawInput,
+    num(promptDetails?.cached_tokens) || num(inputDetails?.cached_tokens),
+  );
+  const cacheReadTokens =
+    provider === "anthropic" ? num(candidate.cache_read_input_tokens) : included;
+  const hasCache =
+    provider === "anthropic"
+      ? candidate.cache_read_input_tokens !== undefined ||
+        candidate.cache_creation_input_tokens !== undefined ||
+        !!creation
+      : promptDetails?.cached_tokens !== undefined || inputDetails?.cached_tokens !== undefined;
   return {
-    inputTokens: openAiCached > 0 ? Math.max(0, rawInput - openAiCached) : rawInput,
+    inputTokens: provider === "anthropic" ? rawInput : rawInput - included,
     outputTokens: num(candidate.output_tokens) || num(candidate.completion_tokens),
     cacheTokens: cacheWriteTokens + cacheReadTokens,
+    ...(hasCache && !cacheReadTokens && !cacheWriteTokens ? { cacheReadTokens: 0 } : {}),
     ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
     ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
+  };
+}
+
+/** Derive the ratio once, after all cumulative stream fragments have been merged. */
+export function settledCache(usage: Usage, requested: boolean): Usage {
+  if (!requested && usage.cacheReadTokens === undefined && usage.cacheWriteTokens === undefined)
+    return usage;
+  const prompt = usage.inputTokens + usage.cacheTokens;
+  const cacheReadTokens = usage.cacheReadTokens ?? 0;
+  return {
+    ...usage,
+    cacheReadTokens,
+    cacheWriteTokens: usage.cacheWriteTokens ?? 0,
+    cacheHitRate: prompt ? cacheReadTokens / prompt : 0,
   };
 }
 
@@ -101,8 +125,10 @@ export function mergeUsage(a: Usage, b: Usage): Usage {
   return {
     inputTokens: Math.max(a.inputTokens, b.inputTokens),
     outputTokens: Math.max(a.outputTokens, b.outputTokens),
-    cacheTokens: Math.max(a.cacheTokens, b.cacheTokens),
-    ...(cacheReadTokens > 0 ? { cacheReadTokens } : {}),
+    cacheTokens: Math.max(a.cacheTokens, b.cacheTokens, cacheReadTokens + cacheWriteTokens),
+    ...(a.cacheReadTokens !== undefined || b.cacheReadTokens !== undefined
+      ? { cacheReadTokens }
+      : {}),
     ...(cacheWriteTokens > 0 ? { cacheWriteTokens } : {}),
   };
 }

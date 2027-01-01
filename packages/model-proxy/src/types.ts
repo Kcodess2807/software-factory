@@ -48,6 +48,8 @@ export interface Usage {
   cacheReadTokens?: number;
   /** Cache write tokens when reported separately (Anthropic `cache_creation_input_tokens`). */
   cacheWriteTokens?: number;
+  /** Fraction of all prompt tokens served from cache, excluding generated tokens. */
+  cacheHitRate?: number;
 }
 
 export type Outcome =
