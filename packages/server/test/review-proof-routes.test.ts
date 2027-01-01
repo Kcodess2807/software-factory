@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -21,9 +22,17 @@ import {
 import { directoryBlobStore, type ReviewProof } from "@agentrail/verify";
 import { gitChangeHash, hashBytes } from "@agentrail/workflow";
 import { afterEach, expect, it } from "vitest";
-import { type AppOptions, memorySource, startServer, toEvents } from "../src/index.ts";
+import {
+  type AppOptions,
+  createProjection,
+  memorySource,
+  startServer,
+  toEvents,
+} from "../src/index.ts";
+import { saveRule } from "../src/review-proof-routes.ts";
 import { serveBun } from "../src/serve-bun.ts";
 import { serveNode } from "../src/serve-node.ts";
+import { workspaceState } from "../src/workspace-state.ts";
 import { demoApp, demoEvents, NOW, ORIGIN, OWNER } from "./helpers.ts";
 import { ALICE, teamApp } from "./team-app.ts";
 
@@ -430,6 +439,113 @@ it("rechecks authorization after reading bytes and rejects corrupt content", asy
   const restricted = demoApp({ ...options, readRights: () => ({ restricted: false }) });
   expect((await restricted.request(raw(hash))).status).toBe(403);
   expect((await restricted.request(rules, post(rule))).status).toBe(403);
+});
+it("selects the live review reference after thousands of expired references", () => {
+  const seed = demoEvents();
+  const projection = createProjection({ owner: OWNER, now: () => NOW });
+  for (const event of seed) projection.apply(event);
+  const image = (runId: string) => {
+    const row = seed.find((e) => e.type === "gate.result_recorded" && e.payload.runId === runId);
+    if (row?.type !== "gate.result_recorded") throw Error("missing gate");
+    return {
+      type: row.type,
+      typeVersion: 1,
+      stream: row.stream,
+      actor: row.actor,
+      payload: {
+        ...row.payload,
+        evidence: [{ kind: "screenshot", mediaType: "image/png", hash }],
+      },
+      at: NOW - 86400000,
+    };
+  };
+  const old = image("r_demo861");
+  const refs = toEvents([...Array.from({ length: 3999 }, () => old), image(id)], "images");
+  const expired = toEvents(
+    refs.map((ref) => ({
+      type: "artifact.tombstoned" as const,
+      typeVersion: 2,
+      stream: ref.stream,
+      actor: { kind: "system" as const, component: "retention" },
+      payload: {
+        refEvent: ref.id,
+        sha256: hash,
+        reason: "retention",
+        policy: { class: "previews", maxAgeDays: 1 },
+        tombstonedAt: new Date(NOW).toISOString(),
+      },
+      at: NOW,
+    })),
+    "expiry",
+  );
+  for (const event of refs) projection.apply(event);
+  for (const event of expired.slice(0, -1)) projection.apply(event);
+  expect(projection.blobAvailability(hash, true)).toEqual({ state: "live", reviewRunId: id });
+  const last = expired.at(-1);
+  if (!last) throw Error("missing expiry");
+  projection.apply(last);
+  expect(projection.blobAvailability(hash, true)?.state).toBe("tombstoned");
+});
+it("recovers a dead writer and its config backup but leaves a live writer alone", async () => {
+  const { repo, options } = setup();
+  const { request } = demoApp(options);
+  const guard = join(repo, ".factory-write-lock");
+  mkdirSync(guard);
+  const owner = (pid: string) => join(guard, `owner-${pid}-00000000-0000-4000-8000-000000000001`);
+  const live = owner(String(process.pid));
+  writeFileSync(live, "");
+  expect((await request(rules, post(rule))).status).toBe(409);
+  expect(existsSync(live)).toBe(true);
+  expect(existsSync(join(repo, rule.targetFile))).toBe(false);
+  const pid = execFileSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
+    encoding: "utf8",
+  });
+  renameSync(live, owner(pid));
+  writeFileSync(join(repo, ".factory", "keep"), "original");
+  renameSync(join(repo, ".factory"), join(guard, "previous"));
+  writeFileSync(join(guard, "rule"), "abandoned");
+  expect((await request(rules, post(rule))).status).toBe(200);
+  expect(readFileSync(join(repo, ".factory", "keep"), "utf8")).toBe("original");
+  expect(readFileSync(join(repo, rule.targetFile), "utf8")).toBe(`${rule.ruleText}\n`);
+  expect(existsSync(guard)).toBe(false);
+});
+it("reconciles interrupted rule saves before and after the file rename", async () => {
+  for (const phase of ["before", "after", "unrelated"]) {
+    const { dir, repo, options } = setup();
+    const path = join(repo, rule.targetFile);
+    const state = workspaceState(join(dir, "state"));
+    const original = "Existing";
+    const next = `${original}\n${rule.ruleText}\n`;
+    writeFileSync(path, original);
+    const req = { ...rule, expectedDigest: hashBytes(original) };
+    const key = JSON.stringify(["rule", repo, OWNER.kind, OWNER.id, req.idempotencyKey]);
+    const interrupted = {
+      ...state,
+      write(k: string, value: unknown) {
+        if (readFileSync(path, "utf8") === next) throw Error("crash after rename");
+        state.write(k, value);
+        if (phase === "before") throw Error("crash before rename");
+      },
+    };
+    expect(() => saveRule(repo, req, false, interrupted, key)).toThrow(
+      phase === "before" ? "crash before rename" : "crash after rename",
+    );
+    expect(readFileSync(path, "utf8")).toBe(phase === "before" ? original : next);
+    const { request } = demoApp(options);
+    expect((await request(rules, post({ ...req, ruleText: "Different" }))).status).toBe(409);
+    if (phase === "unrelated") {
+      writeFileSync(path, "Another writer");
+      expect((await request(rules, post(req))).status).toBe(409);
+      expect(readFileSync(path, "utf8")).toBe("Another writer");
+      continue;
+    }
+    for (let retry = 0; retry < 2; retry++) {
+      const response = await request(rules, post(req));
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ ok: true, mode: "direct", digest: hashBytes(next) });
+      expect(readFileSync(path, "utf8")).toBe(next);
+    }
+  }
 });
 it("limits paths, rejects links, serializes competing writers and proposes protected files", async () => {
   const { options, repo, dir } = setup();

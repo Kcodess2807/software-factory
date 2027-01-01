@@ -2,7 +2,7 @@ import type { FactoryEvent, MeResponse } from "@agentrail/contracts";
 import { API_ROUTES, parseCognitiveTour } from "@agentrail/contracts";
 import { beforeEach, describe, expect, it } from "vitest";
 import { REFUSAL_TEXT } from "../src/data/actions.ts";
-import { NOT_AVAILABLE, type RunAction } from "../src/data/client.ts";
+import { NOT_AVAILABLE, type RunAction, sha256Bytes } from "../src/data/client.ts";
 import { createDemoBackend } from "../src/data/demo/backend.ts";
 import { BLOB_HASH, BLOB_TEXT } from "../src/data/demo/blobs.ts";
 import { inviteCaptures } from "../src/data/demo/invite-captures.ts";
@@ -1340,6 +1340,54 @@ describe("review proof and calibration", () => {
     expect(await fixture.getFindingFeedback(inviteRun)).toMatchObject({
       counts: { useful: 0, not_useful: 1 },
     });
+  });
+  it("drops stale proof facts and stops while invite gates rerun", async () => {
+    const client = createFixtureClient({ latency: 0 });
+    const proof = async () => (await client.getRun(inviteRun))?.reviewProof;
+    const before = await proof();
+    expect(before?.pyramid.facts.map((f) => f.gate)).toContain("tests");
+    expect((await client.act(inviteRun, { kind: "rerun_gate", gate: "tests" })).ok).toBe(true);
+    const rerun = await proof();
+    expect(rerun?.tour.hash).not.toBe(before?.tour.hash);
+    expect(rerun?.pyramid.facts.map((f) => f.gate)).toEqual(["invite_teammate", "ai_review"]);
+    expect(rerun?.tour.stops.flatMap((s) => s.gate ?? [])).toEqual(["invite_teammate"]);
+    expect(rerun?.pyramid.rationale.some((r) => r.text.includes("7 of 7"))).toBe(false);
+    expect((await client.act(inviteRun, { kind: "rerun_gate" })).ok).toBe(true);
+    const all = await proof();
+    expect(all?.pyramid.facts).toEqual([]);
+    expect(all?.tour.stops.some((s) => s.kind === "proof")).toBe(false);
+  });
+  it("matches Web Crypto at SHA-256 block and padding boundaries", async () => {
+    const input = Uint8Array.from({ length: 131 }, (_, i) => i);
+    for (const size of [0, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128]) {
+      const bytes = input.subarray(3, 3 + size);
+      const expected = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      const hex = Array.from(expected, (n) => n.toString(16).padStart(2, "0")).join("");
+      expect(sha256Bytes(bytes)).toBe(`sha256:${hex}`);
+    }
+  });
+  it("verifies PNG bytes on HTTP team origins without SubtleCrypto", async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+    if (!original) throw Error("missing crypto");
+    const shot = inviteCaptures[0];
+    const image = Uint8Array.from(atob(shot.base64), (c) => c.charCodeAt(0));
+    const client = createHttpClient({
+      baseUrl: "http://mini:7347",
+      me: ME,
+      EventSource: FakeEventSource,
+      fetch: async () => new Response(image.slice(), { headers: { "content-type": "image/png" } }),
+    });
+    try {
+      Object.defineProperty(globalThis, "crypto", { configurable: true, value: {} });
+      expect((await client.getBlobBytes(shot.hash)).ok).toBe(true);
+      image[20] = (image[20] ?? 0) ^ 1;
+      expect(await client.getBlobBytes(shot.hash)).toMatchObject({
+        ok: false,
+        error: "Invalid screenshot evidence",
+      });
+    } finally {
+      Object.defineProperty(globalThis, "crypto", original);
+    }
   });
   it("reads raw bytes without a text conversion or cache and rejects a changed byte", async () => {
     const shot = inviteCaptures[0];

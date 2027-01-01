@@ -83,7 +83,7 @@ import type {
   Unsubscribe,
   WorkspaceClient,
 } from "./client.ts";
-import { NO_TEAM, NOT_AVAILABLE } from "./client.ts";
+import { byteDigest, NO_TEAM, NOT_AVAILABLE } from "./client.ts";
 import { CONFIG_REHEARSE_ROUTE, type ConfigTreeWithRevision } from "./config-rehearse.ts";
 import {
   principalsOf,
@@ -982,11 +982,10 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
           return { ok: false, error: "PNG evidence required" };
         const bytes = await res.arrayBuffer();
         const signature = new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 8));
-        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+        const digest = await byteDigest(bytes);
         if (
           signal?.aborted ||
-          `sha256:${Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("")}` !==
-            hash ||
+          digest !== hash ||
           ![137, 80, 78, 71, 13, 10, 26, 10].every((b, i) => signature[i] === b)
         )
           return { ok: false, error: "Invalid screenshot evidence" };
