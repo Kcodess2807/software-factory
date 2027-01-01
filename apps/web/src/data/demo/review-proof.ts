@@ -147,7 +147,10 @@ export function inviteProof(card: EvidenceCard): ReviewProof {
 }
 
 export function demoCalibration() {
-  const entries = new Map<string, { key: string; record: FindingFeedbackRecord }[]>();
+  const entries = new Map<
+    string,
+    { key: string; aliases?: string[]; record: FindingFeedbackRecord }[]
+  >();
   const rules = new Map<string, { text: string; digest: string }>();
   const saved = new Map<string, { request: string; response: SaveRepoRuleResponse }>();
   return {
@@ -181,20 +184,21 @@ export function demoCalibration() {
         if (!req.idempotencyKey.trim() || (req.reason === "other" && !req.note?.trim()))
           return { ok: false, error: "Invalid feedback" };
         const { idempotencyKey, ...fields } = req;
+        const keyed = rows.find(
+          (e) => e.key === idempotencyKey || e.aliases?.includes(idempotencyKey),
+        );
         const old = rows.find(
-          (e) =>
-            e.key === idempotencyKey ||
-            (e.record.findingId === req.findingId && e.record.artifactHash === req.artifactHash),
+          (e) => e.record.findingId === req.findingId && e.record.artifactHash === req.artifactHash,
         );
         if (
-          old &&
-          (old.record.value !== fields.value ||
-            old.record.reason !== fields.reason ||
-            old.record.note !== fields.note ||
-            old.record.findingId !== fields.findingId ||
-            old.record.artifactHash !== fields.artifactHash)
+          (keyed && keyed !== old) ||
+          (old &&
+            (old.record.value !== fields.value ||
+              old.record.reason !== fields.reason ||
+              old.record.note !== fields.note))
         )
           return { ok: false, error: "Conflicting feedback" };
+        if (old && !keyed) old.aliases = [...(old.aliases ?? []), idempotencyKey];
         if (!old) {
           if (
             !card ||
@@ -225,7 +229,7 @@ export function demoCalibration() {
     },
     async save(actor: Principal, req: SaveRepoRuleRequest): Promise<SaveRepoRuleResponse> {
       const key = JSON.stringify([actor.id, req.idempotencyKey]);
-      const request = JSON.stringify(req);
+      const request = canonical(req);
       const old = saved.get(key);
       if (old)
         return old.request === request

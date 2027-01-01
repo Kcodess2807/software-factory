@@ -2092,6 +2092,30 @@ describe("budgets, leases and cancel", () => {
     expectCleanedUp();
   });
 
+  test("aborts a sandbox that is still being created when the attempt is canceled", async () => {
+    const fake = await triageHarness();
+    const controller = new AbortController();
+    let aborted = false;
+    // Like a Docker sandbox waiting on a sidecar: creation settles only when it is told to stop.
+    const create: typeof provider.create = (_spec, signal) =>
+      new Promise((_, reject) => {
+        signal?.addEventListener("abort", () => {
+          aborted = true;
+          reject(signal.reason);
+        });
+        controller.abort();
+      });
+    const base = deps(fake.factory);
+    const local = base.sandboxes.local;
+    if (!local) throw new Error("missing local provider");
+    const outcome = await createAgentStageExecutor({
+      ...base,
+      sandboxes: { local: { ...local, provider: { ...provider, create } } },
+    }).run(triageRequest(), hooks({ signal: controller.signal }));
+    expect(outcome.kind).toBe("canceled");
+    expect(aborted).toBe(true);
+  });
+
   test("returns canceled without starting anything when the signal is already aborted", async () => {
     const fake = await triageHarness();
     const controller = new AbortController();

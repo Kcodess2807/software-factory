@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { API_ROUTES, validate } from "@agentrail/contracts";
 import { engine } from "@agentrail/core";
 import { type EventStore, openSqlite } from "@agentrail/store";
@@ -349,7 +349,7 @@ it("resumes 2,000 committed catalog events with a single tail read", async () =>
     const coldMs = performance.now() - coldStart;
     await cold.close();
     const raw = await store.transaction((tx) =>
-      tx.get("checkpoint", JSON.stringify(["snapshot", "server-read-models/v6"])),
+      tx.get("checkpoint", JSON.stringify(["snapshot", "server-read-models/v7"])),
     );
     const payload = gunzipSync(Buffer.from(raw ?? "", "base64")).toString();
     const { projection } = JSON.parse(payload).state;
@@ -397,6 +397,48 @@ it("skips all checkpoint writes for a read-only source on a writable coordinator
   expect(await source.head()).toBe(event.id);
   await source.close();
   expect(writes).toBe(0);
+  await store.close();
+});
+
+it("keeps finding ids when the only checkpoint predates finding events", async () => {
+  const store = memoryStore();
+  const key = (version: number) => JSON.stringify(["snapshot", `server-read-models/v${version}`]);
+  const findingIds = async (source: Pick<ReturnType<typeof memorySource>, "listRuns" | "getRun">) =>
+    (await Promise.all((await source.listRuns()).map((run) => source.getRun(run.id))))
+      .flatMap(
+        (run) => run?.evidence.flatMap((c) => c.gates.flatMap((g) => g.findings ?? [])) ?? [],
+      )
+      .map((f) => f.findingId);
+  const { seed, live } = demo();
+  const writer = await coreSource(store, { owner: OWNER });
+  await writer.append(keyed([...seed, ...live], "setup"));
+  const expected = await findingIds(writer);
+  expect(expected.length).toBeGreaterThan(0);
+  await writer.close();
+  // What an earlier build left behind: its own key, and cards without finding events.
+  await store.transaction(async (tx) => {
+    const raw = await tx.get("checkpoint", key(7));
+    if (raw === undefined) throw Error("missing checkpoint");
+    const old = JSON.stringify(
+      JSON.parse(gunzipSync(Buffer.from(raw, "base64")).toString()),
+      (k, v) => (k === "findingEvents" ? undefined : v),
+    );
+    await tx.put("checkpoint", key(6), gzipSync(old).toString("base64"));
+  });
+  const upgraded: EventStore = {
+    ...store,
+    transaction: (work) =>
+      store.transaction((tx) =>
+        work({
+          ...tx,
+          get: async (bucket, name) =>
+            bucket === "checkpoint" && name === key(7) ? undefined : tx.get(bucket, name),
+        }),
+      ),
+  };
+  const source = await coreSource(upgraded, { owner: OWNER });
+  expect(await findingIds(source)).toEqual(expected);
+  await source.close();
   await store.close();
 });
 

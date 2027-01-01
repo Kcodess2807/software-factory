@@ -1332,6 +1332,11 @@ describe("review proof and calibration", () => {
     const direct = await fixture.saveRepoRule(rule);
     expect(direct).toMatchObject({ ok: true, mode: "direct" });
     expect(await fixture.saveRepoRule(rule)).toEqual(direct);
+    const reordered = Object.fromEntries(Object.entries(rule).reverse()) as typeof rule;
+    expect(await fixture.saveRepoRule(reordered)).toEqual(direct);
+    expect(await fixture.saveRepoRule({ ...reordered, ruleText: "Other." })).toMatchObject({
+      ok: false,
+    });
     expect(await fixture.saveRepoRule({ ...rule, idempotencyKey: "next" })).toMatchObject({
       ok: false,
     });

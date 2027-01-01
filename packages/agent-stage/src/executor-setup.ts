@@ -538,7 +538,7 @@ export async function createSandbox(
   try {
     const box = await this.wait("sandbox_timeout", "create sandbox", () =>
       this.provision(
-        () => entry.provider.create(spec),
+        () => entry.provider.create(spec, this.halt.signal),
         (created) => created.destroy(),
       ),
     );

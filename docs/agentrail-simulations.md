@@ -68,6 +68,9 @@ Use `target: candidate` for a PR preview. It also supports `soft_mandatory` and
 short-lived grant for this run, Git head and port. A missing or stale preview
 cannot pass. Keep the preview address and bearer token out of YAML.
 
+`factory up` does not publish that preview yet, so a live candidate gate reports an error
+and a mandatory one blocks the change. Use `target: deployed` until it does.
+
 For a holdout, set `holdout: true` and use the saved scenario mode only. Factory
 omits the prompt, rubric, behavior labels and trace link from gate evidence and
 agent feedback. For example, a candidate holdout can use this configuration.
