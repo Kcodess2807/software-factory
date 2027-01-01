@@ -59,7 +59,7 @@ class Provisioned extends Error {
 function setup(
   hasImage = true,
   dockerUp = true,
-  onCreate?: (spec: SandboxSpec, routes: Routes) => Promise<void>,
+  onCreate?: (spec: SandboxSpec, routes: Routes, signal?: AbortSignal) => Promise<void>,
 ) {
   let resolve: ResolveSandboxSecret | undefined;
   const sandboxes = dockerGatewaySandboxes({
@@ -72,9 +72,9 @@ function setup(
         id: "docker",
         capabilities: () => ({ ...noCapabilities, egressControl: true, secretInjection: true }),
         list: async () => [],
-        async create(spec) {
+        async create(spec, signal) {
           const { routes } = await gatewayRoutes(spec, r);
-          await onCreate?.(spec, routes);
+          await onCreate?.(spec, routes, signal);
           throw new Provisioned(routes);
         },
       };
@@ -263,6 +263,25 @@ describe("factory up --agents on Docker: the egress gateway", () => {
       expect(await resolved(first)).toBe("refused: Missing or invalid gateway binding");
     });
   }
+
+  it("lets a canceled attempt stop the sandbox it is creating", async () => {
+    const signals: unknown[] = [];
+    const { sandboxes } = setup(true, true, async (_spec, _routes, signal) => {
+      signals.push(signal);
+    });
+    const { signal } = new AbortController();
+    const lane = await sandboxes.open(context("r_1", "sfrun_test-one"), signal);
+    if (!lane.ok) throw new Error(lane.error.message);
+    try {
+      const attempt = new AbortController().signal;
+      const spec = specFor(lane.value, "r_1");
+      const created = lane.value.sandboxes.docker?.provider.create(spec, attempt);
+      await expect(created).rejects.toBeInstanceOf(Provisioned);
+      expect(signals).toEqual([attempt]);
+    } finally {
+      await lane.value.close();
+    }
+  });
 
   it("refuses with the build command when the gateway image isn't built", async () => {
     const { sandboxes } = setup(false);
