@@ -137,6 +137,26 @@ function fakeSandboxes(stdoutBytes = 0) {
   return { provider, specs };
 }
 
+it("forwards runner services into each Docker verification sandbox", async () => {
+  const fixture = await twoCommits();
+  const boxes = fakeSandboxes();
+  const services = { cache: { image: "redis:7.2" } };
+  const workspace = await createVerifierProvider({
+    evidence: evidenceRecorder().evidence,
+    sandboxProvider: boxes.provider,
+    resolveRunner: () => ({ services }),
+    namePrefix: "sf-p2-04-verifier",
+  })(fixture.change, { signal: new AbortController().signal });
+  try {
+    await workspace.exec("head", { argv: ["true"] });
+    await workspace.exec("base", { argv: ["true"] });
+    expect(boxes.specs.map((s) => s.services)).toEqual([services, services]);
+  } finally {
+    await workspace.dispose();
+    await fixture.dispose();
+  }
+});
+
 describe("VFR-01: command output is held in memory and stored without a limit", () => {
   it("VFR-01: one command's output is bounded before it reaches memory and evidence", async () => {
     const emitted = 64 * MiB;

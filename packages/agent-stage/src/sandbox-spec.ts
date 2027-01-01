@@ -45,6 +45,8 @@ export function chooseProvider(
   for (const candidate of pool.providers) {
     const entry = sandboxes[candidate.type];
     if (!entry) continue;
+    if (runner.services && Object.keys(runner.services).length && candidate.type !== "docker")
+      continue;
     if (accepted && !accepted.includes(candidate.isolation)) continue;
     return ok({
       type: candidate.type,
@@ -213,6 +215,11 @@ export function sandboxSpec(input: {
     ttlMs: input.ttlMs,
     labels: input.labels,
   };
+  if (runner.services && Object.keys(runner.services).length) {
+    if (input.providerType !== "docker")
+      throw new SandboxError("unsupported", "Runner services require Docker");
+    spec.services = runner.services;
+  }
   if (input.network) spec.network = input.network;
   if (input.secretBindings?.length) spec.secretBindings = input.secretBindings;
   if (runner.environment?.image) spec.image = runner.environment.image;

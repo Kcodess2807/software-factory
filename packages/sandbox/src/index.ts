@@ -1,3 +1,4 @@
+import type { RunnerSpec } from "@agentrail/contracts";
 export type Labels = Readonly<Record<string, string>>;
 
 export type SandboxCapabilities = Readonly<{
@@ -39,6 +40,8 @@ export type SandboxSpec = {
   image?: string;
   devcontainer?: string;
   snapshot?: SnapshotRef;
+  /** Docker only. Each sandbox owns a private internal network and its services. */
+  services?: RunnerSpec["services"];
   resources?: {
     cpus?: number;
     pids?: number;
@@ -150,6 +153,12 @@ export class SandboxError extends Error {
   }
 }
 
+export {
+  type SidecarExec,
+  type SidecarGroup,
+  type SidecarOptions,
+  startSidecarServices,
+} from "./services.ts";
 export {
   type CacheExecFn,
   dirSizeBytes,

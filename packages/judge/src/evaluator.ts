@@ -1,7 +1,7 @@
 /**
  * The `llm_judge` GateEvaluator (tier "judge"). See README.md.
  */
-import type { LlmJudgeGate } from "@agentrail/contracts";
+import type { JudgeRetryRecord, LlmJudgeGate } from "@agentrail/contracts";
 import type {
   Change,
   EvidenceLink,
@@ -22,6 +22,7 @@ import {
   type CatalogEntry,
   type JudgeModel,
   type JudgementReason,
+  type JudgeOutcome,
   type JudgeOutput,
   modelId,
   type Price,
@@ -82,7 +83,12 @@ export const baseRubricLoader: RubricLoader = async (path, ctx) => {
   return { ok: true, text: new TextDecoder().decode(bytes) };
 };
 
-export function createJudgeEvaluator(opts: JudgeEvaluatorOptions): GateEvaluator {
+export function createJudgeEvaluator(opts: JudgeEvaluatorOptions): Omit<
+  GateEvaluator,
+  "evaluate"
+> & {
+  evaluate(ctx: GateContext): Promise<JudgeOutcome>;
+} {
   return {
     kinds: ["llm_judge"],
     tier: "judge",
@@ -97,7 +103,7 @@ async function resolveAuthor(change: Change, lookup: JudgeEvaluatorOptions["auth
   return lookedUp?.vendor || lookedUp?.model ? lookedUp : authorFromChange(change);
 }
 
-async function evaluate(opts: JudgeEvaluatorOptions, ctx: GateContext): Promise<GateOutcome> {
+async function evaluate(opts: JudgeEvaluatorOptions, ctx: GateContext): Promise<JudgeOutcome> {
   const spec = ctx.gate.spec as LlmJudgeGate;
   if (spec.kind !== "llm_judge") {
     return { result: "error", summary: `llm_judge evaluator got a ${spec.kind} gate` };
@@ -207,7 +213,7 @@ async function evaluate(opts: JudgeEvaluatorOptions, ctx: GateContext): Promise<
     detail.push(`Possible prompt injection: ${injection.map((h) => h.id).join(", ")}`);
   }
 
-  const findings = output ? mapFindings(output, change) : [];
+  const findings = output ? mapFindings(output, change, rubric.text) : [];
   if (injection.length > 0) findings.unshift(injectionFinding(injection));
 
   // --- Evidence and calibration. --------------------------------------------------------------
@@ -232,11 +238,22 @@ async function evaluate(opts: JudgeEvaluatorOptions, ctx: GateContext): Promise<
     detail.push(`Evidence not stored: ${errorText(err)}`);
   }
 
+  // A malformed-answer retry is still one judgement. Only the run projection knows
+  // how many previous author submissions this gate has judged.
+  const judgeRetry: JudgeRetryRecord = {
+    attempt: 1,
+    model: judgeModel,
+    verdict: output?.verdict ?? null,
+    confidence: output?.confidence ?? null,
+    vetoed: result === "fail",
+    findingsCount: findings.length,
+    at: (opts.now?.() ?? new Date()).toISOString(),
+  };
   if (opts.calibration) {
     const record: CalibrationRecord = {
       type: "judge.calibration",
       version: 1,
-      at: (opts.now?.() ?? new Date()).toISOString(),
+      at: judgeRetry.at,
       gate: {
         name: ctx.gate.name,
         definitionDigest: ctx.gate.definitionDigest,
@@ -268,13 +285,17 @@ async function evaluate(opts: JudgeEvaluatorOptions, ctx: GateContext): Promise<
     }
   }
 
-  const outcome: GateOutcome = {
+  const outcome: JudgeOutcome = {
+    judgeRetry,
     result,
     summary,
     detail: detail.join("\n"),
     findings,
     evidence,
     metrics: {
+      // The closed gate event carries judge.model/confidence, findings, result and
+      // timestamp. Preserve the raw verdict separately from the policy decision.
+      [`judge_verdict_${judgeRetry.verdict ?? "missing"}`]: 1,
       input_tokens: usage.inputTokens + usage.cacheTokens,
       output_tokens: usage.outputTokens,
       attempts: raws.length,
@@ -326,14 +347,23 @@ async function decide(
 }
 
 /** Findings keep path/line only when the path is one of the changed files. */
-function mapFindings(output: JudgeOutput, change: Change): GateFinding[] {
+function mapFindings(output: JudgeOutput, change: Change, rubric: string): GateFinding[] {
+  const privateLines = rubric
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
   const paths = new Set<string>();
   for (const f of change.files) {
     paths.add(f.path);
     if (f.previousPath) paths.add(f.previousPath);
   }
   return output.findings.map((f) => {
-    const out: GateFinding = { severity: f.severity, message: f.message };
+    // A model may quote its instructions. Never put a verbatim rubric line in
+    // the public finding (including the feedback a repair attempt receives).
+    const message = privateLines.some((line) => f.message.includes(line))
+      ? "The change does not meet a review criterion."
+      : f.message;
+    const out: GateFinding = { severity: f.severity, message };
     if (f.path !== null && paths.has(f.path)) {
       out.path = f.path;
       if (f.line !== null) out.line = f.line;

@@ -39,6 +39,7 @@
  */
 import type {
   DecisionAuthoritySnapshot,
+  GateFinding,
   NodeId,
   Principal,
   StageInstance,
@@ -49,6 +50,7 @@ import type { StoreTransaction } from "@agentrail/store";
 import { dispatchGatePass } from "./bench-dispatch.ts";
 import { digestOf, gitChangeHash } from "./canonical.ts";
 import { type ChangeStats, UNKNOWN_CHANGE } from "./cel.ts";
+import { type CompiledWorkflow, judgeRetryPolicy } from "./compile.ts";
 import type {
   AgentStageExecutor,
   ArtifactPassRequest,
@@ -60,7 +62,6 @@ import type {
   GatePassRequest,
   GatePassRunner,
   IntegrationResult,
-  Result,
 } from "./contract.ts";
 import { changeStats, recordableStats } from "./decide.ts";
 import {
@@ -107,6 +108,41 @@ import {
 import { WithdrawalRefused } from "./withdrawal/engine.ts";
 import { createWorkerRunner } from "./worker.ts";
 import type { PreviewPublisher } from "./worker-preview.ts";
+
+/** Rebuild the feedback from the recorded pass, including after a scheduler
+ * restart. Never forward the verifier's Markdown, evidence, test names or prompt. */
+function judgeFeedback(v: RunView, pass: PassRecord, config: CompiledWorkflow) {
+  const findings: GateFinding[] = [];
+  let vetoed = false;
+  for (const name of passGatesOf(config.definition.spec.stages, pass.stage)) {
+    const policy = judgeRetryPolicy(config.gates[name]);
+    const result = pass.results[name];
+    if (!policy || result?.result !== "fail") continue;
+    if (
+      Object.values(v.passes).some(
+        (p) => p.artifactHash === pass.artifactHash && p.results[name]?.result === "waived",
+      )
+    )
+      continue;
+    vetoed = true;
+    if (policy.pass_findings === false || result.judgeIndex === undefined) continue;
+    for (const finding of v.judgeFeedback?.[name] ?? []) {
+      const { severity, path, line } = finding;
+      const message = finding.message
+        .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+        .replace(/\s+/gu, " ")
+        .trim();
+      if (!message || !["info", "low", "medium", "high"].includes(severity)) continue;
+      const clean: GateFinding = { severity, message };
+      if (path && !/^[/]|[\\\p{Cc}\p{Cf}]/u.test(path) && !path.split("/").includes("..")) {
+        clean.path = path;
+        if (line !== undefined && Number.isSafeInteger(line) && line > 0) clean.line = line;
+      }
+      findings.push(clean);
+    }
+  }
+  return vetoed ? JSON.stringify(findings) : undefined;
+}
 
 export type SchedulerOptions = {
   /** Additional hosted relay/process revocations. Reject until they are acknowledged. */
@@ -845,7 +881,11 @@ export function createScheduler(options: SchedulerOptions) {
           .map(([gate]) => gate);
         const change = gitChangeOf(v, pass.artifactHash);
         const text = `${failed.length > 0 ? failed.join(", ") : "A gate"} failed on ${change?.git.headSha.slice(0, 12) ?? "the change"}. The verifier's detailed report wasn't kept across a restart of the factory: run the checks to see the failures.`;
-        feedback = await engine.options.blobs.put(text, "text/markdown");
+        const repair = config && judgeFeedback(v, pass, config);
+        feedback =
+          repair === undefined
+            ? await engine.options.blobs.put(text, "text/markdown")
+            : await engine.options.blobs.put(repair, "application/json");
       }
       await engine.handle({
         key: `pass-finished:${pass.passId}`,
@@ -886,7 +926,15 @@ export function createScheduler(options: SchedulerOptions) {
     // A person's rerun bypasses the cache: the gates they named, or all of them. The pass's
     // trigger is in the log, so a rerun the scheduler lost (a restart) runs every gate fresh.
     const inputs = options.gatePassInputs?.(v, pass.stage);
-    const extra = rerun.get(passId) ?? (pass.trigger === "rerun_gate" ? [] : undefined);
+    const requested = rerun.get(passId) ?? (pass.trigger === "rerun_gate" ? [] : undefined);
+    const judges =
+      pass.stage.branch === undefined ? gates.filter((g) => judgeRetryPolicy(config.gates[g])) : [];
+    // A re-submission may have the same patch hash. Judge it in a new context
+    // while preserving the cache policy of unrelated gates and manual reruns.
+    const extra =
+      requested?.length === 0 || !judges.length
+        ? requested
+        : [...new Set([...(requested ?? []), ...judges])];
     const done = (async () => {
       const common = {
         runId: v.runId,
@@ -924,14 +972,27 @@ export function createScheduler(options: SchedulerOptions) {
             options.benchPlacement,
             request,
             controller.signal,
-          )
+          ).catch((error: unknown) => {
+            if (!judges.length) throw error;
+            return {
+              ok: false as const,
+              error: { code: "gate_pass_failed", message: "Judge pass failed." },
+            };
+          })
         : {
             ok: false as const,
             error: { code: "missing_gate_subject", message: "Gate subject is missing." },
           };
       if (controller.signal.aborted) return;
       let feedback: string | undefined;
-      if (result.ok && result.value.feedback)
+      if (result.ok && result.value.outcome === "failed" && judges.length) {
+        const recorded = await engine.view(v.runId);
+        if (recorded?.current.kind !== "gates" || recorded.current.passId !== passId) return;
+        const repair = judgeFeedback(recorded, recorded.passes[passId] as PassRecord, config);
+        if (repair !== undefined)
+          feedback = await engine.options.blobs.put(repair, "application/json");
+      }
+      if (!feedback && result.ok && result.value.feedback)
         feedback = await engine.options.blobs.put(result.value.feedback.text, "text/markdown");
       await engine.handle({
         key: `pass-finished:${passId}`,

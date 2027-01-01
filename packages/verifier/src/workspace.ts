@@ -245,6 +245,8 @@ function sandboxSpec(runner: VerifierRunnerSpec, local: boolean): DockerSandboxS
   if (runner.isolation && !runner.isolation.includes(local ? "direct" : "container")) {
     throw new VerifierError("The runner does not permit this verifier isolation tier");
   }
+  if (local && runner.services && Object.keys(runner.services).length)
+    throw new VerifierError("Runner services require Docker");
   const { devcontainer, image } = runner.environment ?? {};
   if (devcontainer && !image)
     throw new VerifierError("Resolve the runner devcontainer to an image first");
@@ -264,6 +266,7 @@ function sandboxSpec(runner: VerifierRunnerSpec, local: boolean): DockerSandboxS
     ...(!local
       ? {
           image: image ?? DEFAULT_VERIFIER_IMAGE,
+          ...(runner.services && { services: runner.services }),
           network: allowed.length ? { mode: "allowlist", allow: allowed } : { mode: "deny-all" },
           resources: {
             cpus: resources?.cpu ?? 2,

@@ -307,7 +307,13 @@ export function retryAgent(
   m: DecisionContext,
   target: AgentStage,
   cause: "gate_failed" | "changes_requested" | "guidance" | "error",
-  extra: { gate?: string; fingerprint?: string; feedback?: string; retriesUsed?: number } = {},
+  extra: {
+    gate?: string;
+    fingerprint?: string;
+    feedback?: string;
+    retriesUsed?: number;
+    retriesMax?: number;
+  } = {},
 ) {
   const attempt = (m.s.attempts[target.id] ?? 0) + 1;
   emit(m, "stage.retry_scheduled", {
@@ -318,7 +324,7 @@ export function retryAgent(
     ...(extra.fingerprint === undefined ? {} : { fingerprint: extra.fingerprint }),
     ...(extra.feedback === undefined ? {} : { feedback: extra.feedback }),
     retriesUsed: extra.retriesUsed ?? m.s.gateRetries[target.id]?.used ?? 0,
-    retriesMax: maxGateRetries(m, target),
+    retriesMax: extra.retriesMax ?? maxGateRetries(m, target),
   });
   startAgent(m, target, attempt);
 }

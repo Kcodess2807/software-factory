@@ -1,5 +1,6 @@
 import type { GateStage, StageInstance } from "@agentrail/contracts";
 import { artifactProblem } from "../cel.ts";
+import { judgeRetryPolicy } from "../compile.ts";
 import type { ProducedArtifact } from "../contract.ts";
 import { passGatesOf } from "../fanout.ts";
 import { own } from "../gate-evidence.ts";
@@ -9,6 +10,7 @@ import type { GateRecord, PassRecord } from "../state.ts";
 import { ownerOf } from "./access.ts";
 import { maxGateRetries, retryAgent } from "./agent-attempt.ts";
 import { recordArtifact, stageCompleted } from "./artifacts.ts";
+import { runLimits } from "./budget.ts";
 import type { RunCommand } from "./commands.ts";
 import { type DecisionContext, refuse, stageDef, stages } from "./context.ts";
 import { block, status, wait } from "./status.ts";
@@ -295,6 +297,35 @@ function passSatisfied(m: DecisionContext, pass: PassRecord) {
   m.advance(m, pass.stage.id);
 }
 
+/** A separate gate may have checked an explicitly named output. Never send its
+ * findings to a different agent or replay an intervening effect, spawn or fanout. */
+function changeAuthor(m: DecisionContext, pass: PassRecord) {
+  const list = stages(m);
+  const index = list.findIndex((s) => s.id === pass.stage.id);
+  const stage = list[index];
+  if (stage?.kind === "agent") return stage;
+  if (stage?.kind !== "gate") return;
+  const binding = m.s.gateInputs?.[stage.id];
+  const producer = stage.input?.includes(".")
+    ? stage.input.slice(0, stage.input.lastIndexOf("."))
+    : undefined;
+  for (let i = index - 1; i >= 0; i--) {
+    const prior = list[i];
+    if (!prior || prior.kind === "gate" || prior.kind === "approval") continue;
+    if (prior.kind !== "agent" || (producer && prior.id !== producer)) return;
+    if (
+      prior.outputs.some(
+        (name) =>
+          (!binding || name === binding.name) &&
+          m.config.definition.spec.artifacts?.[name]?.type === "git/change" &&
+          m.s.produced?.[prior.id]?.[name] === pass.artifactHash,
+      )
+    )
+      return prior;
+    return;
+  }
+}
+
 export function passFailed(
   m: DecisionContext,
   pass: PassRecord,
@@ -319,6 +350,66 @@ export function passFailed(
       code: "gate_failed",
       message: `${gate} failed.`,
     });
+  }
+  // Only a recorded model decision can authorize a repair. In particular the
+  // gate engine also calls a timeout "fail", without a model verdict.
+  const waived = waivedGates(m, pass.artifactHash);
+  const vetoes = gatesOf(m, pass.stage).filter(
+    (name) =>
+      judgeRetryPolicy(m.config.gates[name]) &&
+      pass.results[name]?.result === "fail" &&
+      !waived.has(name),
+  );
+  const veto = vetoes[0];
+  if (veto) {
+    const author = changeAuthor(m, pass);
+    const used = author ? (m.s.gateRetries[author.id]?.used ?? 0) : 0;
+    const max = Math.min(
+      author?.limits?.max_gate_retries ?? runLimits(m).max_gate_retries ?? 3,
+      ...vetoes.map((name) => judgeRetryPolicy(m.config.gates[name])?.max_attempts ?? 0),
+    );
+    const valid =
+      pass.outcome === "failed" &&
+      vetoes.every((name) => {
+        const result = pass.results[name];
+        const index = result?.judgeIndex;
+        return (
+          result?.kind === "llm_judge" &&
+          result.enforcement === "soft_mandatory" &&
+          index !== undefined &&
+          m.s.judgeHistory?.[index]?.vetoed &&
+          m.s.judgeHistory[index]?.verdict !== null
+        );
+      });
+    if (
+      !valid ||
+      Object.values(pass.results).some((r) => mandatory(r.enforcement) && r.result === "error")
+    )
+      return block(m, "gate_error", `${veto} did not return a usable judge decision.`, {
+        stage: pass.stage,
+        blocked: { gate: veto },
+      });
+    if (!author || used >= max || !feedback)
+      return block(
+        m,
+        "gate_failed",
+        used >= max
+          ? `${veto} exhausted its repair retries.`
+          : `${veto} has no safe repair target or feedback.`,
+        {
+          stage: pass.stage,
+          blocked: { gate: veto, retriesUsed: used },
+        },
+      );
+    return retryAgent(m, author, "gate_failed", {
+      gate: veto,
+      fingerprint,
+      feedback,
+      retriesUsed: used + 1,
+      retriesMax: max,
+    });
+  }
+  if (st?.kind === "gate") {
     if (st.on_fail === "no_op")
       return status(m, "no_op", {
         reason: "gate_failed",
