@@ -1,7 +1,11 @@
 /**
  * Types for the advisory LLM judge (architecture plan §2.2 and §5.5, "LLM judge").
  */
-import type { GateResult } from "@agentrail/gates";
+import type { JudgeRetryRecord } from "@agentrail/contracts";
+import type { GateOutcome, GateResult } from "@agentrail/gates";
+
+/** One evaluation, including a transport failure after model selection. */
+export type JudgeOutcome = GateOutcome & { judgeRetry?: JudgeRetryRecord };
 
 /** A concrete model: `vendor` as in a ModelSelector ("openai", "anthropic"), `model` its id. */
 export type ModelRef = { vendor: string; model: string };

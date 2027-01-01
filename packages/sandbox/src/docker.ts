@@ -16,6 +16,7 @@ import {
 import { noCapabilities, SandboxError, type SandboxProvider, type SandboxSpec } from "./index.ts";
 import { type DockerPreview, prepareDockerPreview, previewNamespace } from "./preview.ts";
 import { positiveNumber, referenceProvider, unsupported } from "./reference.ts";
+import { type SidecarGroup, startSidecarServices } from "./services.ts";
 import { capture, TRANSPORT_TIMEOUT_MS } from "./transport.ts";
 
 /** Baseline flags. A provider with a resolver also advertises secretInjection. */
@@ -158,6 +159,24 @@ export function createDockerProvider(options: {
       if (!id || !/^[a-f0-9]{64}$/.test(id) || !owner || !isDeadDockerOwner(owner)) continue;
       await remove(id, `id=${id}`);
     }
+    const networks = await capture(
+      docker([
+        "network",
+        "ls",
+        "--filter",
+        "label=sf-sidecar",
+        "--filter",
+        `label=${scopeLabel}=${prefix}`,
+        "--no-trunc",
+        "--format",
+        `{{.ID}} {{.Label "${ownerLabel}"}}`,
+      ]),
+    );
+    for (const line of networks.toString().trim().split("\n")) {
+      const [id, owner] = line.split(" ");
+      if (!id || !/^[a-f0-9]{64}$/.test(id) || !owner || !isDeadDockerOwner(owner)) continue;
+      await capture(docker(["network", "rm", "--force", id]));
+    }
     const volumes = await capture(
       docker([
         "volume",
@@ -215,7 +234,7 @@ export function createDockerProvider(options: {
       ...dockerCapabilities,
       secretInjection: !!options.resolveSecret,
     }),
-    async provision(id, spec: DockerSandboxSpec) {
+    async provision(id, spec: DockerSandboxSpec, signal) {
       const allowlist = spec.network?.mode === "allowlist";
       if (spec.devcontainer !== undefined && spec.image === undefined) {
         throw new SandboxError("invalid", "Resolve devcontainer to an image before provisioning");
@@ -234,10 +253,15 @@ export function createDockerProvider(options: {
       if (options.untrusted) {
         args.push("--user", "65534:65534", "--env", "HOME=/tmp");
       }
-      if (options.untrusted || allowlist)
+      const services =
+        spec.services && Object.keys(spec.services).length ? spec.services : undefined;
+      const networkName = "sf-p2-04-" + id;
+      if (services && spec.network?.mode === "allow-all")
+        throw new SandboxError("invalid", "Sidecars require an isolated Docker network");
+      if (options.untrusted || allowlist || services)
         args.push("--cap-drop=ALL", "--security-opt=no-new-privileges");
       if (spec.network?.mode !== "allow-all")
-        args.push(...emptyProxyEnvironment, "--network", "none");
+        args.push(...emptyProxyEnvironment, "--network", services ? networkName : "none");
       const pids = spec.resources?.pids ?? (options.untrusted ? 512 : undefined);
       if (pids !== undefined) {
         positiveNumber(pids, "pids");
@@ -263,6 +287,7 @@ export function createDockerProvider(options: {
       const hasGateway = routes.length > 0 || !!connect;
       const seconds = Math.ceil(spec.ttlMs / 1000) + 5;
       let preview: DockerPreview | undefined;
+      let sidecars: SidecarGroup | undefined;
       let released = false;
       const destroy = async () => {
         if (released) return;
@@ -276,6 +301,7 @@ export function createDockerProvider(options: {
         const cleanup = await Promise.allSettled([
           hasGateway ? removeGatewayVolume(gatewayName) : undefined,
           preview?.close(),
+          sidecars?.destroy(),
         ]);
         for (const result of [...results, ...cleanup])
           if (result.status === "rejected") throw result.reason;
@@ -285,6 +311,27 @@ export function createDockerProvider(options: {
         // The reference timer starts after provision returns. Leave a grace period for provision
         // so very short leases still start, then let Docker enforce crash-time expiration.
         let activate: (() => Promise<void>) | undefined;
+        if (services) {
+          // After readiness only destroy() can detach the workload before removing its network.
+          signal?.throwIfAborted();
+          const startup = new AbortController();
+          const cancel = () => startup.abort(signal?.reason);
+          signal?.addEventListener("abort", cancel, { once: true });
+          try {
+            sidecars = await startSidecarServices(
+              networkName,
+              services,
+              {
+                runId: spec.labels?.["io.agentrail.run"] ?? id,
+                labels: dockerOwnerLabels(prefix),
+              },
+              startup.signal,
+            );
+          } finally {
+            signal?.removeEventListener("abort", cancel);
+          }
+          signal?.throwIfAborted();
+        }
         if (spec.ports?.length) {
           try {
             const os = (
@@ -385,6 +432,7 @@ export function createDockerProvider(options: {
         await capture(invoke(["mkdir", "-m", "700", root], { stdin: false }));
         // The gateway lease begins after a potentially slow sandbox image pull.
         await activate?.();
+        signal?.throwIfAborted();
       } catch (error) {
         await destroy();
         throw error;
@@ -403,7 +451,7 @@ export function createDockerProvider(options: {
               }
             : {}),
         async stop() {
-          if (hasGateway || preview) return destroy();
+          if (hasGateway || preview || sidecars) return destroy();
           await capture(docker(["stop", "--time", "0", name]));
         },
         destroy,

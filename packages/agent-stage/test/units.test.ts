@@ -365,6 +365,21 @@ describe("sandbox spec", () => {
       ok: true,
       value: { type: "docker", reach: "loopback" },
     });
+    const services = { cache: { image: "redis:7.2" } };
+    expect(chooseProvider("p", pool, { services }, { local, docker })).toMatchObject({
+      ok: true,
+      value: { type: "docker" },
+    });
+    expect(chooseProvider("p", pool, { services }, { local }).ok).toBe(false);
+    expect(
+      sandboxSpec({
+        providerType: "docker",
+        runner: { services },
+        ttlMs: 1000,
+        network: undefined,
+        labels: {},
+      }).services,
+    ).toEqual(services);
     const none = chooseProvider("p", pool, { isolation: ["vm"] }, { local, docker });
     expect(none.ok ? "" : none.error.message).toBe(
       "pool p offers e2b (microvm), local (direct), docker (container); none is configured on this worker with isolation vm",

@@ -25,6 +25,7 @@ describe("p1-r2c verifier sandbox hardening", () => {
         [
           "#!/bin/sh",
           'if [ "$1" = "info" ]; then echo 4; exit 0; fi',
+          'if [ "$1 $2" = "network ls" ]; then exit 0; fi',
           'if [ "$1" = "ps" ] || [ "$1" = "rm" ] || [ "$1" = "volume" ] || [ "$1" = "inspect" ]; then exit 0; fi',
           'if [ "$1" = "run" ]; then',
           `  printf "%s\\n" "$@" > ${JSON.stringify(logFile)}`,

@@ -24,8 +24,10 @@ import type {
   EffectRequestedPayload,
   EventEnvelope,
   FactoryEvent,
+  GateFinding,
   GitPointer,
   HandoffBinding,
+  JudgeRetryRecord,
   Limits,
   Principal,
   RiskTier,
@@ -114,6 +116,8 @@ export type ArtifactRecord = {
 };
 
 export type GateRecord = {
+  /** Index in the run's event-ordered history, preserving the gate and artifact binding. */
+  judgeIndex?: number;
   result: "pass" | "fail" | "inconclusive" | "error" | "waived";
   enforcement: string;
   kind: string;
@@ -519,9 +523,15 @@ export type RunView = WaitJournal & {
   lastComment?: string;
   lastGuidance?: string;
   passes: Record<string, PassRecord>;
+  judgeHistory?: JudgeRetryRecord[];
+  /** Only the active pass needs these, including during recovery after pass_completed. */
+  judgeFeedback?: Record<string, GateFinding[]>;
   passCount: Record<string, number>;
   lastPassId?: string;
-  gateRetries: Record<string, { used: number; last?: string }>;
+  gateRetries: Record<
+    string,
+    { used: number; last?: string; judgeRepairs?: Record<string, number> }
+  >;
   errorRetries: Record<string, number>;
   approvals: Record<string, ApprovalRecord>;
   effects: Record<string, EffectRecord>;
@@ -790,6 +800,7 @@ export function reduceRun(
   switch (e.type) {
     case "run.status_changed": {
       const p = e.payload;
+      if (s.current.kind === "gates") delete s.judgeFeedback;
       s.status = p.to;
       if (p.reason === undefined) delete s.reason;
       else s.reason = p.reason;
@@ -1063,8 +1074,23 @@ export function reduceRun(
       const getOwn = <T>(record: Record<string, T>, key: string): T | undefined =>
         Object.hasOwn(record, key) ? record[key] : undefined;
       if (p.cause === "gate_failed") {
+        // Charge only scheduled repairs, never a raw veto or a manual rerun.
+        // Multiple vetoes in a single pass share the same author attempt.
+        let judgeRepairs = getOwn(s.gateRetries, id)?.judgeRepairs;
+        const pass = s.current.kind === "gates" ? s.passes[s.current.passId] : undefined;
+        if (pass && p.gate && pass.results[p.gate]?.judgeIndex !== undefined) {
+          judgeRepairs = { ...judgeRepairs };
+          for (const [name, result] of Object.entries(pass.results))
+            if (
+              result.judgeIndex !== undefined &&
+              result.enforcement === "soft_mandatory" &&
+              result.result === "fail"
+            )
+              setOwn(judgeRepairs, name, (getOwn(judgeRepairs, name) ?? 0) + 1);
+        }
         setOwn(s.gateRetries, id, {
           used: p.retriesUsed,
+          ...(judgeRepairs && { judgeRepairs }),
           ...(p.fingerprint === undefined ? {} : { last: p.fingerprint }),
         });
         setOwn(s.pending, id, {
@@ -1293,6 +1319,40 @@ export function reduceRun(
       // What a branch's gates measured is what selection ranks it by.
       const branch = pass?.stage.branch !== undefined;
       const confidence = branch ? p.judge?.confidence : undefined;
+      let judgeIndex: number | undefined;
+      // Older per-stream rows must replay byte-for-byte. Only new verdicts carry
+      // this metric. The event's result can differ from the model's verdict.
+      const verdict = (["pass", "fail", "inconclusive", "missing"] as const).find(
+        (v) => p.metrics?.[`judge_verdict_${v}`] === 1,
+      );
+      if (
+        pass &&
+        p.kind === "llm_judge" &&
+        p.judge &&
+        verdict &&
+        p.artifactHash === pass.artifactHash &&
+        same(p.stage, pass.stage)
+      ) {
+        s.judgeHistory ??= [];
+        const history = s.judgeHistory;
+        // Store serialization can reorder the pass keys. Use event order.
+        let last = -1;
+        for (const other of Object.values(s.passes))
+          if (other.stage.id === pass.stage.id && other.stage.branch === pass.stage.branch)
+            last = Math.max(last, other.results[p.gate]?.judgeIndex ?? -1);
+        judgeIndex = history.length;
+        history.push({
+          attempt: (history[last]?.attempt ?? 0) + 1,
+          model: p.judge.model,
+          confidence: p.judge.confidence ?? null,
+          verdict: verdict === "missing" ? null : verdict,
+          vetoed: p.result === "fail",
+          findingsCount: p.findings?.length ?? 0,
+          at: e.occurredAt,
+        });
+        if (s.current.kind === "gates" && s.current.passId === p.passId && p.result === "fail")
+          s.judgeFeedback = { ...s.judgeFeedback, [p.gate]: p.findings ?? [] };
+      }
       if (pass)
         pass.results[p.gate] = {
           result: p.result,
@@ -1301,6 +1361,7 @@ export function reduceRun(
           ...(p.fingerprint === undefined ? {} : { fingerprint: p.fingerprint }),
           ...(branch && p.metrics !== undefined ? { metrics: { ...p.metrics } } : {}),
           ...(confidence === undefined ? {} : { confidence }),
+          ...(judgeIndex === undefined ? {} : { judgeIndex }),
         };
       break;
     }

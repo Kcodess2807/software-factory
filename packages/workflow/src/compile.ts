@@ -83,6 +83,20 @@ import { builtinTemplates } from "./templates.ts";
 import { integersAsBigint } from "./typed-yaml.ts";
 import { waitScope } from "./wait.ts";
 
+/** Only a blocking judge can send work back. A pinned config may predate validation. */
+export function judgeRetryPolicy(gate: GateSpec | undefined) {
+  if (gate?.kind !== "llm_judge" || gate.enforcement !== "soft_mandatory") return;
+  const policy = gate.veto_retry;
+  if (
+    !policy ||
+    !Number.isInteger(policy.max_attempts) ||
+    policy.max_attempts < 1 ||
+    policy.max_attempts > 3
+  )
+    return;
+  return policy;
+}
+
 /** One parsed YAML document of a `.factory/` directory. */
 export type FactoryDocument = {
   file: string;
@@ -1264,6 +1278,28 @@ async function compileOne(
       ...(out.raises.length === 0 ? {} : { floors: out.raises }),
       ...(out.harnessModels === undefined ? {} : { harnessModels: out.harnessModels }),
     };
+  }
+  // A standalone retry must be able to return to a change author in the same scope.
+  // The decider checks the actual producer after conditions and input binding.
+  for (const [i, stage] of stages.entries()) {
+    if (stage.kind !== "gate") continue;
+    const judge = stage.gates.find((g) => judgeRetryPolicy(effectiveGates[g]));
+    if (!judge) continue;
+    const scope = stage.id.slice(0, stage.id.lastIndexOf(".") + 1);
+    const prior = stages
+      .slice(0, i)
+      .some(
+        (s) =>
+          s.kind === "agent" &&
+          s.id.slice(0, s.id.lastIndexOf(".") + 1) === scope &&
+          s.outputs.some((name) => artifacts[name]?.type === "git/change"),
+      );
+    if (!prior)
+      ctx.err(
+        at(i, "gates"),
+        "judge-retry-author",
+        `Gate ${judge} needs a preceding change author for veto_retry.`,
+      );
   }
   const classes: Record<string, string> = Object.create(null);
   const floors = floored.policy?.floors;

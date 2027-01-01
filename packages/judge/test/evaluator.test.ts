@@ -28,6 +28,16 @@ describe("llm_judge evaluator", () => {
     }).evaluate(c);
 
     expect(out.result).toBe("pass");
+    expect(out.judgeRetry).toEqual({
+      attempt: 1,
+      model: "openai/gpt-6.2",
+      verdict: "pass",
+      confidence: 0.9,
+      vetoed: false,
+      findingsCount: 0,
+      at: "2026-11-24T10:00:00.000Z",
+    });
+    expect(out.metrics?.judge_verdict_pass).toBe(1);
     // Author is claude[bot] (anthropic), so the openai model is chosen.
     expect(out.judge).toEqual({ model: "openai/gpt-6.2", confidence: 0.9 });
     expect(model.requests[0]?.model).toEqual({ vendor: "openai", model: "gpt-6.2" });
@@ -71,6 +81,58 @@ describe("llm_judge evaluator", () => {
     expect(out.fingerprint).toMatch(/^[0-9a-f]{32}$/);
     // The summary is factory-written; no model text in it.
     expect(out.summary).toBe("judge: fail (confidence 0.80, 2 findings)");
+  });
+
+  it("reports policy vetoes independently of the model verdict and removes rubric echoes", async () => {
+    const model = createFakeJudgeModel(() => ({
+      ...PASS,
+      findings: [{ severity: "high" as const, message: RUBRIC, path: null, line: null }],
+    }));
+    const out = await judge({ model, passWhen: async () => ({ ok: true, value: false }) }).evaluate(
+      ctx({
+        spec: {
+          enforcement: "soft_mandatory",
+          pass_when: "false",
+          veto_retry: { max_attempts: 1 },
+        },
+      }),
+    );
+    expect(out.judgeRetry).toMatchObject({ verdict: "pass", vetoed: true, findingsCount: 1 });
+    expect(out.findings?.[0]?.message).not.toContain("Code review rubric");
+  });
+
+  it("redacts reformatted rubric criteria without hiding findings about short headings", async () => {
+    const rubric = [
+      "# Tests",
+      "- Check the empty input case",
+      "* Preserve every existing field",
+      "1. Require the original ordering",
+      "### Verify the parser returns an error",
+    ].join("\n");
+    const messages = [
+      "Missing: CHECK the   empty input case.",
+      "Preserve every existing field",
+      "Require the original\nordering",
+      "verify the parser returns an error",
+      "Tests fail on empty strings.",
+    ];
+    const model = createFakeJudgeModel(() => ({
+      ...FAIL,
+      findings: messages.map((message) => ({
+        severity: "high" as const,
+        message,
+        path: null,
+        line: null,
+      })),
+    }));
+    const out = await judge({
+      model,
+      loadRubric: async () => ({ ok: true, text: rubric }),
+    }).evaluate(ctx());
+    expect(out.findings?.map((f) => f.message)).toEqual([
+      ...Array(4).fill("The change does not meet a review criterion."),
+      messages[4],
+    ]);
   });
 
   it("returns inconclusive when the judge says so", async () => {
@@ -148,6 +210,8 @@ describe("llm_judge evaluator", () => {
     const out = await judge({ model }).evaluate(ctx());
     expect(out.result).toBe("error");
     expect(out.summary).toContain("502");
+    expect(out.judgeRetry).toMatchObject({ verdict: null, confidence: null, vetoed: false });
+    expect(out.metrics?.judge_verdict_missing).toBe(1);
     expect(model.requests).toHaveLength(1);
     expect(out.costUsd).toBeCloseTo((10 * 2) / 1e6, 12);
   });

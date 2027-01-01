@@ -1,5 +1,6 @@
 import type { GateStage, StageInstance } from "@agentrail/contracts";
 import { artifactProblem } from "../cel.ts";
+import { judgeRetryPolicy } from "../compile.ts";
 import type { ProducedArtifact } from "../contract.ts";
 import { passGatesOf } from "../fanout.ts";
 import { own } from "../gate-evidence.ts";
@@ -9,6 +10,7 @@ import type { GateRecord, PassRecord } from "../state.ts";
 import { ownerOf } from "./access.ts";
 import { maxGateRetries, retryAgent } from "./agent-attempt.ts";
 import { recordArtifact, stageCompleted } from "./artifacts.ts";
+import { runLimits } from "./budget.ts";
 import type { RunCommand } from "./commands.ts";
 import { type DecisionContext, refuse, stageDef, stages } from "./context.ts";
 import { block, status, wait } from "./status.ts";
@@ -295,6 +297,35 @@ function passSatisfied(m: DecisionContext, pass: PassRecord) {
   m.advance(m, pass.stage.id);
 }
 
+/** A separate gate may have checked an explicitly named output. Never send its
+ * findings to a different agent or replay an intervening effect, spawn or fanout. */
+function changeAuthor(m: DecisionContext, pass: PassRecord) {
+  const list = stages(m);
+  const index = list.findIndex((s) => s.id === pass.stage.id);
+  const stage = list[index];
+  if (stage?.kind === "agent") return stage;
+  if (stage?.kind !== "gate") return;
+  const binding = m.s.gateInputs?.[stage.id];
+  const producer = stage.input?.includes(".")
+    ? stage.input.slice(0, stage.input.lastIndexOf("."))
+    : undefined;
+  for (let i = index - 1; i >= 0; i--) {
+    const prior = list[i];
+    if (!prior || prior.kind === "gate" || prior.kind === "approval") continue;
+    if (prior.kind !== "agent" || (producer && prior.id !== producer)) return;
+    if (
+      prior.outputs.some(
+        (name) =>
+          (!binding || name === binding.name) &&
+          m.config.definition.spec.artifacts?.[name]?.type === "git/change" &&
+          m.s.produced?.[prior.id]?.[name] === pass.artifactHash,
+      )
+    )
+      return prior;
+    return;
+  }
+}
+
 export function passFailed(
   m: DecisionContext,
   pass: PassRecord,
@@ -319,23 +350,80 @@ export function passFailed(
       code: "gate_failed",
       message: `${gate} failed.`,
     });
-    if (st.on_fail === "no_op")
-      return status(m, "no_op", {
+  }
+  function finishFailure(name: string, retriesUsed = 0, detail = `${name} failed.`) {
+    if (st?.kind === "gate" && (st.on_fail === "no_op" || st.on_fail === "fail"))
+      return status(m, st.on_fail === "fail" ? "failed" : "no_op", {
         reason: "gate_failed",
-        detail: `${gate} failed.`,
+        detail,
         stage: pass.stage,
       });
-    if (st.on_fail === "fail")
-      return status(m, "failed", {
-        reason: "gate_failed",
-        detail: `${gate} failed.`,
-        stage: pass.stage,
-      });
-    return block(m, "gate_failed", `${gate} failed.`, {
+    return block(m, "gate_failed", detail, {
       stage: pass.stage,
-      blocked: { gate, retriesUsed: 0 },
+      blocked: { gate: name, retriesUsed },
     });
   }
+  // Only a recorded model decision can authorize a repair. In particular the
+  // gate engine also calls a timeout "fail", without a model verdict.
+  const waived = waivedGates(m, pass.artifactHash);
+  const vetoes = gatesOf(m, pass.stage).filter(
+    (name) =>
+      judgeRetryPolicy(m.config.gates[name]) &&
+      pass.results[name]?.result === "fail" &&
+      !waived.has(name),
+  );
+  const veto = vetoes[0];
+  if (veto) {
+    const author = changeAuthor(m, pass);
+    const retries = author && own(m.s.gateRetries, author.id);
+    const used = retries?.used ?? 0;
+    // The event reports total gate retries. Translate each judge's remaining
+    // repairs into that same unit before applying the overall stage/run limit.
+    const max = Math.min(
+      author?.limits?.max_gate_retries ?? runLimits(m).max_gate_retries ?? 3,
+      ...vetoes.map(
+        (name) =>
+          used +
+          (judgeRetryPolicy(m.config.gates[name])?.max_attempts ?? 0) -
+          (own(retries?.judgeRepairs, name) ?? 0),
+      ),
+    );
+    const valid =
+      pass.outcome === "failed" &&
+      vetoes.every((name) => {
+        const result = pass.results[name];
+        const index = result?.judgeIndex;
+        return (
+          result?.kind === "llm_judge" &&
+          result.enforcement === "soft_mandatory" &&
+          index !== undefined &&
+          m.s.judgeHistory?.[index]?.vetoed &&
+          m.s.judgeHistory[index]?.verdict !== null
+        );
+      });
+    if (
+      !valid ||
+      Object.values(pass.results).some((r) => mandatory(r.enforcement) && r.result === "error")
+    )
+      return block(m, "gate_error", `${veto} did not return a usable judge decision.`, {
+        stage: pass.stage,
+        blocked: { gate: veto },
+      });
+    if (used >= max) return finishFailure(veto, used, `${veto} exhausted its repair retries.`);
+    if (!author || !feedback)
+      return block(m, "gate_failed", `${veto} has no safe repair target or feedback.`, {
+        stage: pass.stage,
+        blocked: { gate: veto, retriesUsed: used },
+      });
+    return retryAgent(m, author, "gate_failed", {
+      gate: veto,
+      fingerprint,
+      feedback,
+      retriesUsed: used + 1,
+      retriesMax: max,
+    });
+  }
+  if (st?.kind === "gate") return finishFailure(gate);
   const targetId = st?.kind === "agent" ? st.on_gate_fail?.feedback_to : undefined;
   const target = targetId === undefined ? undefined : stageDef(m, targetId);
   const used = target ? (m.s.gateRetries[target.id]?.used ?? 0) : 0;
