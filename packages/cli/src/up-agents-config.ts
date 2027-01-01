@@ -14,6 +14,7 @@ import {
   readFactoryDir,
 } from "@agentrail/workflow";
 import { agentLoader } from "./agent-loader.ts";
+import { needsBuiltins } from "./checks/extends.ts";
 import { intakeCel } from "./intake-cel.ts";
 import { EFFECTOR_SHAPES } from "./up-agents-effectors.ts";
 import type { AgentsInput, AgentsRuntime } from "./up-agents-types.ts";
@@ -46,6 +47,7 @@ import { agentSandboxes, poolRefusal } from "./up-sandboxes.ts";
 import { platformSecretStore } from "./up-secrets.ts";
 import { planServeWorkers } from "./up-serve-workers.ts";
 import { upConnection } from "./up-verify.ts";
+import { loadWorkspace } from "./workspace.ts";
 
 const fail = (message: string): never => {
   throw new Error(message);
@@ -189,9 +191,13 @@ export async function loadAgentsConfig(
     ? [...forgeShapes, ...domainShapes]
     : [...EFFECTOR_SHAPES, ...extraShapes, ...domainShapes];
   const effectorNames = catalog.map((e) => e.name);
+  // The built-in templates use GitHub's effectors, so a forge compiles them only where `.factory/`
+  // uses one, as `factory validate` does (#540).
+  const builtins = !args.forge || needsBuiltins(loadWorkspace(factoryDir));
   const compiled = await compileFactory(documents, {
     loadAgent: agentLoader(factoryDir),
     effectors: effectorNames,
+    builtins,
   });
   if (!compiled.ok)
     return fail(
@@ -446,6 +452,7 @@ export async function loadAgentsConfig(
   return {
     documents,
     effectorNames,
+    builtins,
     factoryDir,
     factoryDoc,
     configured,

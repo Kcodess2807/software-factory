@@ -354,6 +354,7 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
     configured,
     documents,
     effectorNames,
+    builtins,
     transport,
     prices,
     integrations,
@@ -370,7 +371,12 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
     domains,
   } = config;
 
-  const admission = { documents, loadAgent: agentLoader(factoryDir), effectors: effectorNames };
+  const admission = {
+    documents,
+    loadAgent: agentLoader(factoryDir),
+    effectors: effectorNames,
+    builtins,
+  };
   const team = {
     tenantId: plan?.identity.coordinator ?? "local",
     teamId: plan?.identity.coordinator ?? "local",

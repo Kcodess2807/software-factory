@@ -54,6 +54,8 @@ export type AdmissionInput = {
   loadAgent: LoadAgent;
   /** The effector names `factory up` compiles with (`effectorNames`). */
   effectors: readonly string[];
+  /** Whether to compile the built-in templates too, as `factory up` did at start. Default: true. */
+  builtins?: boolean;
   /**
    * Told once per compile of each built-in workflow the team policy refuses and so leaves out
    * (P2-F82), with a sentence naming the built-in and the policy's rules.
@@ -96,6 +98,7 @@ export function compileUnderPolicy(
   return compileFactory(input.documents, {
     loadAgent: input.loadAgent,
     effectors: input.effectors,
+    ...(input.builtins === undefined ? {} : { builtins: input.builtins }),
     teamPolicy: policy,
     harnessModel: defaultHarnessModel,
     ...(report.onFloor === undefined ? {} : { onFloor: report.onFloor }),

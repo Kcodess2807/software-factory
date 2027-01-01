@@ -19,6 +19,7 @@ import {
 import { stringify } from "yaml";
 import type { Reporter } from "../report.ts";
 import { parseSource, typedData } from "../source.ts";
+import { isRec } from "../util.ts";
 import { type DocEntry, entriesOf, type Workspace } from "../workspace.ts";
 
 export type { Effective };
@@ -74,6 +75,20 @@ export function extendsBuiltin(ws: Workspace, entry: DocEntry): boolean {
   const ref = typeof ext === "string" ? parseExtends(ext) : undefined;
   const base = ref === undefined ? undefined : findBase(ws, ref);
   return base !== undefined && isBuiltin(base);
+}
+
+/** Whether compiling needs the built-in templates: a workflow extends one, or intake names one. */
+export function needsBuiltins(ws: Workspace): boolean {
+  const own = new Set(entriesOf(ws, "WorkflowTemplate").flatMap((e) => (e.name ? [e.name] : [])));
+  if (entriesOf(ws, "WorkflowTemplate").some((e) => extendsBuiltin(ws, e))) return true;
+  const factory = entriesOf(ws, "Factory")[0]?.data;
+  const intake = isRec(factory) && isRec(factory.spec) ? factory.spec.intake : undefined;
+  const sources = isRec(intake) && Array.isArray(intake.sources) ? intake.sources : [];
+  const builtinNames = new Set(builtinEntries().flatMap((b) => (b.name ? [b.name] : [])));
+  return sources.some((s) => {
+    const name = isRec(s) && typeof s.workflow === "string" ? s.workflow.split("@")[0] : "";
+    return name !== undefined && builtinNames.has(name) && !own.has(name);
+  });
 }
 
 export function resolveExtends(

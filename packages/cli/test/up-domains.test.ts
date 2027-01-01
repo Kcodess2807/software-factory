@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,8 +14,10 @@ import {
   scriptedEffectors,
 } from "@agentrail/workflow";
 import { describe, expect, it, vi } from "vitest";
+import { parse, stringify } from "yaml";
 import { agentLoader } from "../src/agent-loader.ts";
 import { runAsync } from "../src/main.ts";
+import { compileUnderPolicy } from "../src/up-admission.ts";
 import { loadAgentsConfig } from "../src/up-agents-config.ts";
 import { EFFECTOR_SHAPES } from "../src/up-agents-effectors.ts";
 import type { AgentsInput } from "../src/up-agents-types.ts";
@@ -688,25 +690,8 @@ const fakeGitLab = (async (url: URL) => {
     : new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
 }) as NonNullable<AgentsInput["rt"]["forgeFetch"]>;
 
-/**
- * A forge factory's own `dev.issue-to-pr@1`, in place of the built-in one, whose GitHub
- * effectors a forge can't run (as a `--forge` user's .factory/ does).
- */
-const FORGE_DEV = {
-  apiVersion: "factory/v1beta1",
-  kind: "WorkflowTemplate",
-  metadata: { name: "dev.issue-to-pr", version: 1 },
-  spec: {
-    artifacts: { change: { type: "git/change" } },
-    stages: [
-      { id: "implement", kind: "agent", agent: "implement", outputs: ["change"] },
-      { id: "publish", kind: "effect", effector: "gitlab.open_merge_request", input: "change" },
-    ],
-  },
-};
-
 /** A repository with factory.yaml, a runner and the given packs installed. */
-async function workspace(packs: readonly string[], forge = false) {
+async function workspace(packs: readonly string[]) {
   const repo = await mkdtemp(join(tmpdir(), "sf-domains-"));
   const dir = join(repo, ".factory");
   await mkdir(join(dir, "runners"), { recursive: true });
@@ -726,10 +711,6 @@ async function workspace(packs: readonly string[], forge = false) {
       },
     }),
   );
-  if (forge) {
-    await mkdir(join(dir, "workflows"), { recursive: true });
-    await writeFile(join(dir, "workflows/dev.issue-to-pr.yaml"), JSON.stringify(FORGE_DEV));
-  }
   for (const pack of packs) {
     const added = await runAsync(["pack", "add", fileURLToPath(new URL(`packs/${pack}`, root))], {
       cwd: repo,
@@ -739,10 +720,20 @@ async function workspace(packs: readonly string[], forge = false) {
   return { repo, close: () => rm(repo, { recursive: true, force: true }) };
 }
 
-async function load(repo: string, argv: string[], domains?: DomainPorts) {
+async function load(
+  repo: string,
+  argv: string[],
+  domains?: DomainPorts,
+  forgeFetch: AgentsInput["rt"]["forgeFetch"] = fakeGitLab,
+) {
   const parsed = parseUpArgs(["--agents", "--dev-unsafe-local-sandbox", ...argv]);
   if (parsed === "help" || !parsed.ok) throw Error("bad test arguments");
-  const env = { GITLAB_TOKEN: "test-token-gitlab" };
+  const env = {
+    GITLAB_TOKEN: "test-token-gitlab",
+    FORGEJO_TOKEN: "test-token-forgejo",
+    BITBUCKET_TOKEN: "test-token-bitbucket",
+    AZURE_DEVOPS_TOKEN: "test-token-azure",
+  };
   const warnings: string[] = [];
   const warn = (m: string) => void warnings.push(m);
   const stateDir = join(repo, "state");
@@ -758,7 +749,7 @@ async function load(repo: string, argv: string[], domains?: DomainPorts) {
     source: {} as never,
     owner: { kind: "user", id: "owner" },
     version: "0.0.0",
-    rt: { env, forgeFetch: fakeGitLab, ...(domains && { domains }) },
+    rt: { env, forgeFetch, ...(domains && { domains }) },
     warn,
   };
   const config = await loadAgentsConfig(
@@ -783,7 +774,7 @@ const MODES = [
 describe("factory up --agents with an installed domain pack", () => {
   for (const { mode, argv, base } of MODES) {
     it(`refuses devops without its ports, with ${mode}`, async () => {
-      const ws = await workspace(["devops"], mode !== "--local");
+      const ws = await workspace(["devops"]);
       try {
         await expect(load(ws.repo, [...argv])).rejects.toThrow(
           /pack devops: workflow devops\.plan-apply@\d+, stage apply: effector terraform\.apply needs AgentsRuntime\.domains\.devops\.apply/,
@@ -794,7 +785,7 @@ describe("factory up --agents with an installed domain pack", () => {
     }, 30_000);
 
     it(`compiles and wires devops with its ports, with ${mode}`, async () => {
-      const ws = await workspace(["devops"], mode !== "--local");
+      const ws = await workspace(["devops"]);
       try {
         const { config } = await load(ws.repo, [...argv], devopsPorts());
         expect(config.effectorNames).toEqual([...base.map((s) => s.name), "terraform.apply"]);
@@ -893,6 +884,185 @@ spec:
       expect(config.effectorNames).toEqual(EFFECTOR_SHAPES.map((s) => s.name));
       expect(config.domains).toEqual({ effectors: [], warnings: [] });
       expect(warnings.some((w) => w.includes("domains") || w.includes("pack "))).toBe(false);
+    } finally {
+      await ws.close();
+    }
+  }, 30_000);
+});
+
+// --- #540: the workflow `factory init` writes, on each forge, without replacing the built-in ---
+
+const uuid = (c: string) =>
+  `${c.repeat(8)}-${c.repeat(4)}-${c.repeat(4)}-${c.repeat(4)}-${c.repeat(12)}`;
+const answers = (routes: Record<string, unknown>) =>
+  (async (url: URL) => {
+    const body = routes[decodeURIComponent(url.pathname)];
+    return new Response(JSON.stringify(body ?? {}), {
+      status: body === undefined ? 404 : 200,
+      headers: { "content-type": "application/json" },
+    });
+  }) as NonNullable<AgentsInput["rt"]["forgeFetch"]>;
+
+const FORGES = [
+  {
+    kind: "gitlab",
+    argv: ["--forge-url", ORIGIN, "--repo", "acme/tools"],
+    fetch: fakeGitLab,
+    effectors: {
+      "github.open_pull_request": "gitlab.open_merge_request",
+      "github.mark_ready": "gitlab.mark_ready",
+      "github.merge_pull_request": "gitlab.merge_merge_request",
+    },
+  },
+  {
+    kind: "forgejo",
+    argv: ["--forge-url", "https://forgejo.example", "--repo", "acme/tools"],
+    fetch: answers({
+      "/api/v1/user": { id: 6, login: "factory-bot" },
+      "/api/v1/repos/acme/tools": { id: 17, full_name: "acme/tools", default_branch: "main" },
+    }),
+    effectors: {
+      "github.open_pull_request": "forgejo.open_pull_request",
+      "github.mark_ready": "forgejo.mark_ready",
+      "github.merge_pull_request": "forgejo.merge_pull_request",
+    },
+  },
+  {
+    // Bitbucket has no mark_ready effector, so its workflow has no such stage.
+    kind: "bitbucket",
+    argv: ["--repo", "acme/tools"],
+    fetch: answers({
+      "/2.0/user": { uuid: `{${uuid("c")}}`, nickname: "factory-bot" },
+      "/2.0/repositories/acme/tools": {
+        uuid: `{${uuid("a")}}`,
+        full_name: "acme/tools",
+        workspace: { uuid: `{${uuid("b")}}`, slug: "acme" },
+        mainbranch: { name: "main", type: "branch" },
+      },
+    }),
+    effectors: {
+      "github.open_pull_request": "bitbucket.open_pull_request",
+      "github.merge_pull_request": "bitbucket.merge_pull_request",
+    },
+  },
+  {
+    kind: "azure-devops",
+    argv: ["--repo", "contoso/tools/widget"],
+    fetch: answers({
+      "/contoso/_apis/connectionData": {
+        authenticatedUser: { id: uuid("4"), providerDisplayName: "Factory Bot" },
+        instanceId: uuid("1"),
+      },
+      "/contoso/tools/_apis/git/repositories/widget": {
+        id: uuid("3"),
+        name: "widget",
+        project: { id: uuid("2"), name: "tools" },
+        defaultBranch: "refs/heads/main",
+      },
+    }),
+    effectors: {
+      "github.open_pull_request": "azure_devops.open_pull_request",
+      "github.mark_ready": "azure_devops.mark_ready",
+      "github.merge_pull_request": "azure_devops.merge_pull_request",
+    },
+  },
+] as const;
+
+const WORKFLOW = ".factory/workflows/dev.issue-to-pr.yaml";
+
+/** What `factory init` writes, with its effect stages moved to `effectors` and the rest dropped. */
+async function initialised(effectors?: Readonly<Record<string, string>>) {
+  const repo = await mkdtemp(join(tmpdir(), "sf-forge-init-"));
+  const made = await runAsync(["init", "--no-editor"], { cwd: repo });
+  if (made.code !== 0) throw Error(made.stderr);
+  // init's pools run agents in Docker; the tests have none.
+  const factory = join(repo, ".factory/factory.yaml");
+  const config = parse(await readFile(factory, "utf8"));
+  for (const pool of Object.values<{ providers: unknown }>(config.spec.pools))
+    pool.providers = [{ type: "local", isolation: "direct" }];
+  await writeFile(factory, stringify(config));
+  if (effectors) {
+    const file = join(repo, WORKFLOW);
+    const doc = parse(await readFile(file, "utf8"));
+    doc.spec.stages = doc.spec.stages.flatMap((s: { effector?: string }) => {
+      if (!s.effector?.startsWith("github.")) return [s];
+      const effector = effectors[s.effector];
+      return effector ? [{ ...s, effector }] : [];
+    });
+    await writeFile(file, stringify(doc));
+  }
+  return { repo, close: () => rm(repo, { recursive: true, force: true }) };
+}
+
+describe("factory up --agents --forge with the workflow factory init writes (#540)", () => {
+  for (const { kind, argv, fetch, effectors } of FORGES) {
+    it(`starts on ${kind}, and compiles again under a team policy`, async () => {
+      const ws = await initialised(effectors);
+      try {
+        const { config } = await load(ws.repo, ["--forge", kind, ...argv], undefined, fetch);
+        const pins = (f: { workflows: readonly { pin: { name: string; version: unknown } }[] }) =>
+          f.workflows.map((w) => `${w.pin.name}@${w.pin.version}`);
+        expect(pins(config.factory)).toContain("dev.issue-to-pr@2");
+        expect(pins(config.factory)).not.toContain("dev.issue-to-pr@1");
+
+        const again = await compileUnderPolicy(
+          {
+            documents: config.documents,
+            loadAgent: agentLoader(config.factoryDir),
+            effectors: config.effectorNames,
+            builtins: config.builtins,
+          },
+          { version: 0 },
+        );
+        if (!again.ok) throw Error(JSON.stringify(again.error));
+        expect(pins(again.value)).toEqual(pins(config.factory));
+      } finally {
+        await ws.close();
+      }
+    }, 30_000);
+  }
+
+  const gitlab = ["--forge", "gitlab", "--forge-url", ORIGIN, "--repo", "acme/tools"];
+
+  it("still refuses a workflow that names GitHub's effectors, blaming only that file", async () => {
+    const ws = await initialised();
+    try {
+      const error = await load(ws.repo, gitlab).then(
+        () => "",
+        (e: Error) => e.message,
+      );
+      expect(error).toContain("effector github.open_pull_request isn't installed");
+      expect(error).not.toContain("builtin:");
+    } finally {
+      await ws.close();
+    }
+  }, 30_000);
+
+  it("still compiles a built-in that a workflow extends", async () => {
+    const ws = await initialised(FORGES[0].effectors);
+    try {
+      await writeFile(
+        join(ws.repo, ".factory/workflows/team.yaml"),
+        stringify({
+          apiVersion: "factory/v1beta1",
+          kind: "WorkflowTemplate",
+          metadata: { name: "team.issue-to-pr", version: 1 },
+          extends: "dev.issue-to-pr@1",
+        }),
+      );
+      await expect(load(ws.repo, gitlab)).rejects.toThrow(
+        /builtin:dev\.issue-to-pr@1 .*github\.open_pull_request isn't installed/,
+      );
+    } finally {
+      await ws.close();
+    }
+  }, 30_000);
+
+  it("keeps the built-in without --forge", async () => {
+    const ws = await initialised();
+    try {
+      const { config } = await load(ws.repo, ["--local"]);
+      expect(config.factory.get("dev.issue-to-pr", 1)).toBeDefined();
     } finally {
       await ws.close();
     }
