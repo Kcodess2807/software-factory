@@ -61,6 +61,88 @@ function readGatewayTools(grants: readonly McpGrant[]): string[] {
   return names;
 }
 
+const PATCH_FLAGS = ["-p", "--patch", "--stat", "--name-only", "--name-status", "-w"];
+const INSPECTION_FLAGS = new Map([
+  ["diff", new Set(PATCH_FLAGS)],
+  ["log", new Set([...PATCH_FLAGS, "--oneline"])],
+  ["show", new Set([...PATCH_FLAGS, "--oneline"])],
+  ["grep", new Set(["-n", "-i", "-w", "-l", "-c", "--line-number", "--ignore-case", "--count"])],
+]);
+
+/** Parse only the plain argv subset. No quoting, expansion, redirection or shell evaluation. */
+function gitInspection(command: string): string | undefined {
+  if (/["'\\$`{}();|&<>\n\r]/.test(command)) return undefined;
+  const [program, verb, ...args] = command.trim().split(/[ \t]+/);
+  if (program !== "git" || !verb) return undefined;
+  const flags = INSPECTION_FLAGS.get(verb);
+  if (!flags) return undefined;
+  let paths = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? "";
+    if (paths || !arg.startsWith("-")) {
+      if (!/^[a-zA-Z0-9_./@:+-][a-zA-Z0-9_./@:+~-]*$/.test(arg)) return undefined;
+      continue;
+    }
+    if (arg === "--") {
+      paths = true;
+      continue;
+    }
+    if (flags.has(arg) || arg === "--no-color" || arg === "--no-pager") continue;
+    if (verb !== "grep" && /^(?:--unified=|-U)\d+$/.test(arg)) continue;
+    if (verb === "log") {
+      if (/^(?:-|-n|--max-count=)\d+$/.test(arg)) continue;
+      if (arg === "-n" && /^\d+$/.test(args[i + 1] ?? "")) {
+        i++;
+        continue;
+      }
+    }
+    return undefined;
+  }
+  return verb;
+}
+
+// Drivers with no live permission callback can only express literal inspections.
+// Never translate the agent's Git wildcard directly into a native shell grant.
+const NATIVE_INSPECTIONS = [
+  "git diff",
+  "git diff --stat",
+  "git diff --name-only",
+  "git diff main...HEAD --stat",
+  "git log -1",
+  "git log --oneline",
+  "git log -p -- OWNERS",
+  "git show HEAD",
+  "git show HEAD --name-only",
+  "git grep -n TODO",
+  "git grep -n FIXME",
+];
+
+function inspectionPolicy(allow: readonly string[], baseSha?: string) {
+  const verbs = new Set<string>();
+  const exact = new Set<string>();
+  for (const rule of allow) {
+    const verb = /^Bash\(git (diff|log|show|grep) \*\)$/.exec(rule)?.[1];
+    if (verb) verbs.add(verb);
+    else if (rule.startsWith("Bash(") && rule.endsWith(")")) {
+      const command = rule.slice(5, -1);
+      if (gitInspection(command)) exact.add(command);
+    }
+  }
+  if (!verbs.size && !exact.size) return undefined;
+  const allowInspection = (command: string) => {
+    const verb = gitInspection(command);
+    return !!verb && (verbs.has(verb) || exact.has(command));
+  };
+  // The review prompt names the pinned base even when its branch has moved.
+  const native = [...NATIVE_INSPECTIONS];
+  if (baseSha && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(baseSha)) {
+    const range = `${baseSha}...HEAD`;
+    native.push(`git diff ${range}`, `git diff --name-only ${range}`, `git log ${baseSha}..HEAD`);
+  }
+  const rules = [...native.filter(allowInspection), ...exact].map((command) => `Bash(${command})`);
+  return { rules, allowInspection };
+}
+
 /** Rules that let any agent write its outputs and ask its question, and nothing more. */
 export function outputRules(): string[] {
   return [`Write(./${OUTPUT_DIR}/**)`, `Edit(./${OUTPUT_DIR}/**)`, ASK_TOOL];
@@ -78,50 +160,25 @@ export function permissionPolicy(
   agent: Agent,
   permissions: Permissions,
   grants: readonly McpGrant[] = [],
+  baseSha?: string,
 ): PermissionPolicy {
   const deny = [...(agent.tools?.deny ?? [])];
   const allow = agent.tools?.allow;
   if (permissions === "workspace_write" && allow === undefined) {
     return { mode: "sandbox-boundary", allowTools: [], denyTools: deny, onDenied: "continue" };
   }
-  // Only explicit inspection rules from the agent file, never bare Bash or a wildcard.
   const inspection =
-    allow?.filter((rule) => /^Bash\(git (?:diff|log|show|grep) \*\)$/.test(rule)) ?? [];
-  if (permissions === "read_only" && inspection.length) {
-    // The harness matches shell arguments as globs. Exclude command composition,
-    // redirection, external helpers and Git flags that can write to disk.
-    for (const part of [
-      ";",
-      "&",
-      "|",
-      ">",
-      "<",
-      "\n",
-      '"',
-      "'",
-      "\\",
-      "`",
-      "$",
-      // Git accepts abbreviated long options and grouped short options.
-      "--ou",
-      "--op",
-      " -*O",
-      "\t-*O",
-      "--ext-diff",
-      "--textconv",
-    ]) {
-      deny.push(`Bash(git *${part}*)`);
-    }
-  }
+    permissions === "read_only" && allow ? inspectionPolicy(allow, baseSha) : undefined;
   const base =
     permissions === "read_only"
-      ? [...READ_ONLY_TOOLS, ...inspection, ...readGatewayTools(grants)].filter(
+      ? [...READ_ONLY_TOOLS, ...readGatewayTools(grants)].filter(
           (tool) => !allow || allow.includes(tool),
         )
       : (allow ?? []);
   return {
     mode: "allowlist",
-    allowTools: [...new Set([...base, ...outputRules()])],
+    allowTools: [...new Set([...base, ...(inspection?.rules ?? []), ...outputRules()])],
+    ...(inspection && { allowInspection: inspection.allowInspection }),
     denyTools: deny,
     onDenied: "continue",
   };

@@ -208,6 +208,43 @@ it("preserves only explicit Git inspections on read-only stages", () => {
     decidePermission(policy, { tool: "Bash", input: { command } }).decision;
   for (const verb of inspections) expect(decision(`git ${verb} HEAD`)).toBe("allow");
   for (const command of [
+    "git grep -n TODO",
+    "git log -p -- OWNERS",
+    "git diff main...HEAD --stat",
+    "git show HEAD --name-only",
+  ]) {
+    expect(decision(command)).toBe("allow");
+    expect(policy.allowTools).toContain(`Bash(${command})`);
+  }
+  expect(policy.allowTools.some((rule) => rule.startsWith("Bash(") && rule.includes("*"))).toBe(
+    false,
+  );
+  for (const command of [
+    "git diff -U4 HEAD~1...HEAD -- src/file.ts",
+    "git show --unified=1 HEAD:README.md",
+    "git log --oneline -n 10 --name-status",
+    "git grep -i -w -l TODO",
+    "git grep -c TODO -- -file",
+    "git grep -n OTHER",
+  ])
+    expect(decision(command)).toBe("allow");
+  for (const command of [
+    "git diff --o{utput,utput}=x",
+    "git diff --{output,output}=x HEAD",
+    "git grep --o{pen-files-in-pager,pen-files-in-pager}=touch foo",
+    "git diff =(touch x)",
+    "git diff --unknown-option",
+    "git -c color.ui=true log",
+    "git show -c",
+    "git grep --stat",
+    "git log --exec",
+    "git log -n --output",
+    "git diff --unified=invalid",
+    "git diff --ext-diff",
+    "git diff --textconv",
+    "git diff *",
+    "git diff HEAD\r",
+    "git diff HEAD\n",
     "git push origin main",
     "git checkout main",
     "git add .",
@@ -232,6 +269,29 @@ it("preserves only explicit Git inspections on read-only stages", () => {
     "touch file",
   ])
     expect(decision(command)).toBe("deny");
+});
+
+it("keeps exact Git grants narrow and honors explicit denials on the live path", () => {
+  const policy = permissionPolicy(
+    {
+      name: "review",
+      description: "Review",
+      tools: {
+        allow: ["Bash(git log *)", "Bash(git diff stable...HEAD)", "Bash(git diff --output=x)"],
+        deny: ["Bash(git log private)"],
+      },
+    },
+    "read_only",
+  );
+  const check = (command: string) =>
+    decidePermission(policy, { tool: "Bash", input: { command } }).decision;
+  expect(check("git log public")).toBe("allow");
+  expect(check("git log   private")).toBe("deny");
+  expect(check("git diff stable...HEAD")).toBe("allow");
+  expect(check("git diff HEAD")).toBe("deny");
+  expect(check("git show HEAD")).toBe("deny");
+  expect(policy.allowTools).not.toContain("Bash(git diff --output=x)");
+  expect(policy.allowTools).toContain("Bash(git diff stable...HEAD)");
 });
 
 it("agrees on common read tools at the broker and stage boundaries", () => {

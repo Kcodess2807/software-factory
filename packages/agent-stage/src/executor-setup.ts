@@ -191,6 +191,7 @@ export async function run(this: Attempt): Promise<AgentStageOutcome> {
       request.agent.meta,
       stageAccess(request),
       request.profile?.spec.mcp,
+      request.repo.head ? request.repo.baseSha : undefined,
     ),
   });
   if (this.reason) return this.stopped();

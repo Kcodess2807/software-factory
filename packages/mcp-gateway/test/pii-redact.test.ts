@@ -100,7 +100,7 @@ it("preserves repository identifiers and numeric data across 1,000 random record
 });
 
 it("preserves tools/list schemas and masks string values under sensitive keys", async () => {
-  const keys = ["token", "api_key", "authorization", "access_token"];
+  const keys = ["token", "api_key", "authorization", "access_token", "auth_token", "secret"];
   const properties = Object.fromEntries(
     keys.map((key) => [key, { type: "string", description: "optional" }]),
   );
@@ -116,14 +116,17 @@ it("preserves tools/list schemas and masks string values under sensitive keys", 
 
 it("scrubs bare and labeled credentials and formatted domestic phone numbers", () => {
   for (const value of [
-    "eyJtest.test-token.test-signature",
+    "eyJtest.eyJtest-token.test-signature",
     "glpat-test-token",
     `AKIA${"TEST".repeat(4)}`,
     "sk_live_test_token",
     "access_token=test-token-1",
     "api_key: test-token-example",
-    "Basic dGVzdDp0ZXN0",
+    "Bearer abc123def456",
+    "Bearer abcdefghijklmnop",
+    "access_token=test-token",
     "Basic dGVzdDp0ZXN0MTIz",
+    "Basic abcdefghijklmnop",
     "Bearer test-token-value",
     "212-555-0100",
     "(212) 555-0100",
@@ -138,14 +141,48 @@ it("preserves authentication prose and type declarations", () => {
     "Basic auth is supported",
     "uses bearer tokens",
     "Basic authentication",
+    "Basic authentication/authorization",
+    "Basic dGVzdDp0ZXN0",
+    "Basic invalid-base64-token",
     "access_token: string",
     "interface Grant { access_token: string; api_key: string; }",
-    "access_token=test-token",
   ])
     expect(pii.redact(text)).toBe(text);
   expect(pii.redact("Basic auth is supported. Bearer test-token-example")).toBe(
     `Basic auth is supported. ${mask}`,
   );
+  expect(pii.redact("Basic token=test%2Fvalue:tail")).toBe(`Basic ${mask}`);
+});
+
+it("masks full assignment values including URL escapes and internal punctuation", () => {
+  for (const key of ["access_token", "api_key", "auth_token", "secret", "token"]) {
+    for (const separator of ["=", ": "]) {
+      const text = `${key}${separator}test%2Fshort:tail&other=value`;
+      expect(pii.redact(text)).toBe(`${mask}&other=value`);
+    }
+    for (const word of [
+      "string",
+      "number",
+      "boolean",
+      "null",
+      "undefined",
+      "object",
+      "unknown",
+      "any",
+    ]) {
+      expect(pii.redact(`${key}: ${word}`)).toBe(`${key}: ${word}`);
+      expect(pii.redact(`${key}=${word}`)).toBe(mask);
+    }
+    expect(pii.redact(`${key}: alpha`)).toBe(mask);
+  }
+});
+
+it("finds JWTs embedded inside token runs", () => {
+  const jwt = "eyJheader.eyJpayload.test-signature";
+  for (const prefix of ["", "x-", "x_", "text:"]) {
+    expect(pii.redact(`${prefix}${jwt} next`)).toBe(`${prefix}${mask} next`);
+  }
+  expect(pii.redact("eyJdoc.example.com")).toBe("eyJdoc.example.com");
 });
 
 it("preserves SSH Git remotes while redacting email addresses in the same text", () => {
@@ -155,6 +192,12 @@ it("preserves SSH Git remotes while redacting email addresses in the same text",
     "git@bitbucket.org:o/r",
     "ssh://git@code.example.com:2222/o/r.git",
   ]) {
+    for (const quote of ["'", '"', "`", ""]) {
+      const quoted = `${quote}${remote}${quote}`;
+      expect(pii.redact(quoted)).toBe(quoted);
+      const url = `url=${quoted}`;
+      expect(pii.redact(url)).toBe(url);
+    }
     expect(pii.redact(`clone ${remote} for test@example.com`)).toBe(`clone ${remote} for ${mask}`);
   }
   expect(pii.redact("git@example.com")).toBe(mask);
@@ -166,13 +209,13 @@ it("preserves a Luhn-valid millisecond timestamp in text and masks a 13-digit Vi
   expect(pii.redact("4222222222222")).toBe(mask);
 });
 
-it("scans 160 KiB of repeated JWT prefixes within 200 ms", () => {
+it("scans 160 KiB of repeated JWT prefixes within 10 ms", () => {
   const text = "eyJ-".repeat(40 * 1024);
   const start = performance.now();
   const output = pii.redact(text);
   const elapsed = performance.now() - start;
   expect(output === text).toBe(true);
-  expect(elapsed).toBeLessThan(200);
+  expect(elapsed).toBeLessThan(10);
 });
 
 it("redacts multi-megabyte JSON and SSE messages and bounds individual messages", async () => {

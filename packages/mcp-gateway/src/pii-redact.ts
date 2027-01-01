@@ -3,13 +3,31 @@ import type { GatewayPiiPolicy } from "./config.ts";
 
 const MASK = "[REDACTED]";
 const SECRET_KEY =
-  /^(?:authorization|bearer|(?:x[-_])?api[-_]?key|(?:access[-_]?|refresh[-_]?|auth[-_]?|api[-_]?)?token)$/i;
-const AUTH = /\b(bearer|basic)[ \t]+([\w.~+/-]+=*)/gi;
-const ASSIGNMENT =
-  /\b(?:(?:x[-_])?api[-_]?(?:key|token)|(?:access|refresh|auth)[-_]?token)["']?\s*([:=])\s*["']?([\w.~+/-]{12,}=*)/gi;
-// A hyphen belongs to the JWT alphabet. Don't restart inside the same candidate.
-const CREDENTIAL =
-  /\b(?:gh[pousr]_|github_pat_|sk-|sk_live_|glpat-|xox[baprs]-)[a-z0-9_.-]+|\bAKIA[A-Z0-9]{16}\b|(?<![\w-])eyJ[\w-]+\.[\w-]+\.[\w-]+/gi;
+  /^(?:authorization|bearer|secret|(?:x[-_])?api[-_]?key|(?:access[-_]?|refresh[-_]?|auth[-_]?|api[-_]?)?token)$/i;
+const TYPE_WORDS = new Set([
+  "string",
+  "number",
+  "boolean",
+  "null",
+  "undefined",
+  "object",
+  "unknown",
+  "any",
+]);
+
+// Consume a candidate header even when it has no JWT tail. Searching again at
+// each embedded eyJ in the same base64url run would repeatedly scan its suffix.
+const CREDENTIAL = new RegExp(
+  [
+    /\b(?:(?:x[-_])?api[-_]?(?:key|token)|(?:access[-_]?|refresh[-_]?|auth[-_]?)?token|secret)["']?\s*(?<separator>[:=])\s*(?<quote>["']?)(?<value>[^\s"',;&<>]+)/
+      .source,
+    /\b(?<scheme>bearer|basic)[ \t]+(?=(?<auth>[^\s"',;&<>]+))/.source,
+    /\b(?:gh[pousr]_|github_pat_|sk-|sk_live_|glpat-|xox[baprs]-)[a-z0-9_.-]+|\bAKIA[A-Z0-9]{16}\b/
+      .source,
+    /(?<header>eyJ[\w-]+)(?<tail>\.eyJ[\w-]+\.[\w-]+)?/.source,
+  ].join("|"),
+  "gi",
+);
 const EMAIL =
   /(?<![\w.+%-])[\w.!#$%&'*+/=?^`{|}~-]{1,64}@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,63}(?![\w-])/gi;
 const SSN = /(?<![a-z0-9])\d{3}([- ])\d{2}\1\d{4}(?![a-z0-9])/gi;
@@ -36,18 +54,36 @@ function luhn(number: string): boolean {
   return sum % 10 === 0;
 }
 
-function redactAuth(match: string, scheme: string, value: string): string {
-  if (value.length >= 16) return MASK;
-  // Short Basic credentials still encode a user/password separator. Ordinary
-  // words following "basic" or "bearer" should survive in documentation.
-  if (
-    scheme.toLowerCase() === "basic" &&
-    /^[a-z0-9+/]+={0,2}$/i.test(value) &&
-    value.length % 4 === 0 &&
-    Buffer.from(value, "base64").includes(0x3a)
-  )
-    return MASK;
-  return match;
+function isBasic(value: string): boolean {
+  if (value.length < 16 || value.length % 4 !== 0 || !/^[a-z0-9+/]+={0,2}$/i.test(value))
+    return false;
+  const bytes = Buffer.from(value, "base64");
+  // Slash-separated words like "authentication/authorization" can be valid
+  // base64 too. In that ambiguous case require the Basic user:password separator.
+  if (/^[a-z]+(?:\/[a-z]+)+$/i.test(value) && !bytes.includes(0x3a)) return false;
+  return bytes.toString("base64") === value;
+}
+
+function scrubCredentials(text: string): string {
+  let output = "";
+  let start = 0;
+  const scanner = new RegExp(CREDENTIAL);
+  for (let match = scanner.exec(text); match; match = scanner.exec(text)) {
+    const { separator, quote, value, scheme, auth, header, tail } = match.groups ?? {};
+    if (header && !tail) continue;
+    if (separator === ":" && !quote && value && TYPE_WORDS.has(value)) continue;
+    if (scheme && auth) {
+      const credential =
+        scheme.toLowerCase() === "basic" ? isBasic(auth) : auth.length >= 16 || /\d/.test(auth);
+      // Only consume the next word if it is a credential. It may itself be
+      // a label such as "token=" following ordinary prose.
+      if (!credential) continue;
+      scanner.lastIndex += auth.length;
+    }
+    output += text.slice(start, match.index) + MASK;
+    start = scanner.lastIndex;
+  }
+  return start ? output + text.slice(start) : text;
 }
 
 function redactEmail(address: string, offset: number, source: string): string {
@@ -55,7 +91,7 @@ function redactEmail(address: string, offset: number, source: string): string {
   const end = offset + address.length;
   if (
     address.toLowerCase() === "git@github.com" ||
-    (/^git@/i.test(address) && /^:\S/.test(source.slice(end, end + 2))) ||
+    (/(?:^|[='"`])git@/i.test(address) && /^:\S/.test(source.slice(end, end + 2))) ||
     (/^\/\/git@/i.test(address) && source.slice(offset - 4, offset).toLowerCase() === "ssh:")
   )
     return address;
@@ -63,12 +99,7 @@ function redactEmail(address: string, offset: number, source: string): string {
 }
 
 function scrub(text: string): string {
-  return text
-    .replace(AUTH, redactAuth)
-    .replace(ASSIGNMENT, (match, separator: string, value: string) =>
-      separator === "=" || /[^a-z]/i.test(value) ? MASK : match,
-    )
-    .replace(CREDENTIAL, MASK)
+  return scrubCredentials(text)
     .replace(EMAIL, redactEmail)
     .replace(SSN, MASK)
     .replace(CARD, (candidate) => (luhn(candidate) ? MASK : candidate))
@@ -80,7 +111,7 @@ export function safeRepoIdentifier(value: unknown): value is string {
   return (
     typeof value === "string" &&
     /^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*$/i.test(value) &&
-    value.replace(CREDENTIAL, MASK).replace(SSN, MASK).replace(CARD, MASK) === value
+    scrubCredentials(value).replace(SSN, MASK).replace(CARD, MASK) === value
   );
 }
 

@@ -334,17 +334,20 @@ describe("triage", () => {
     const [turn] = await fake.recorded();
     if (!turn) throw new Error("no turn recorded");
     const allowed = turn.args.slice(turn.args.indexOf("--allowedTools") + 1);
-    expect(allowed.slice(0, 9)).toEqual([
-      "Read",
-      "Glob",
-      "Grep",
-      "Bash(git log *)",
-      "Bash(git show *)",
-      "Bash(git grep *)",
-      "Write(./.factory-out/**)",
-      "Edit(./.factory-out/**)",
-      "mcp__factory__ask",
-    ]);
+    expect(allowed).toEqual(
+      expect.arrayContaining([
+        "Read",
+        "Glob",
+        "Grep",
+        "Bash(git log -1)",
+        "Bash(git show HEAD)",
+        "Bash(git grep -n TODO)",
+        "Write(./.factory-out/**)",
+        "Edit(./.factory-out/**)",
+        "mcp__factory__ask",
+      ]),
+    );
+    expect(allowed.some((rule) => rule.startsWith("Bash(") && rule.includes("*"))).toBe(false);
     expect(turn.args).toEqual(
       expect.arrayContaining(["--permission-mode", "dontAsk", "--model", "claude-sonnet-5-5"]),
     );
@@ -458,7 +461,8 @@ describe("triage", () => {
     expect(proxy.opened[0]?.pushRefs).toEqual([]);
     const [turn] = await fake.recorded();
     expect(turn?.args).toContain("--allowedTools");
-    expect(turn?.args).toContain("Bash(git log *)");
+    expect(turn?.args).toContain("Bash(git log -1)");
+    expect(turn?.args).not.toContain("Bash(git log *)");
     expect(turn?.args).not.toContain("Bash(git push *)");
   });
 
@@ -1225,10 +1229,19 @@ describe("a pull request head (#380)", () => {
         run: `${writeOutput(triage, "triage.json")} && { git rev-parse HEAD; git cat-file -e ${forge.baseSha} && echo base-present; git diff --name-only ${forge.baseSha}...HEAD; } > ${JSON.stringify(probe)} && git commit -q --allow-empty -m sneaky && (git push -q "$(git remote get-url origin)" +HEAD:refs/heads/main || true)`,
       },
     ]);
+    const request = withHead(headSha);
+    const agent = {
+      ...request.agent,
+      meta: { ...request.agent.meta, tools: { allow: ["Bash(git diff *)", "Bash(git log *)"] } },
+    };
     const outcome = kind(
-      await createAgentStageExecutor(deps(fake.factory)).run(withHead(headSha), hooks()),
+      await createAgentStageExecutor(deps(fake.factory)).run({ ...request, agent }, hooks()),
       "failed",
     );
+    const [turn] = await fake.recorded();
+    expect(turn?.args).toContain(`Bash(git diff ${forge.baseSha}...HEAD)`);
+    expect(turn?.args).toContain(`Bash(git log ${forge.baseSha}..HEAD)`);
+    expect(turn?.args).not.toContain("Bash(git diff *)");
     expect(outcome).toMatchObject({ retryable: false, error: { code: "push_refused" } });
     expect((await readFile(probe, "utf8")).trim().split("\n")).toEqual([
       headSha,
