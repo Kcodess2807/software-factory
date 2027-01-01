@@ -195,6 +195,16 @@
           "items": {
             "$ref": "#/$defs/SharedCache"
           }
+        },
+        "services": {
+          "description": "Named sidecars on the run's private network. Ports are container ports only.",
+          "type": "object",
+          "propertyNames": {
+            "$ref": "common.schema.json#/$defs/Name"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/RunnerService"
+          }
         }
       }
     },
@@ -249,6 +259,61 @@
             "hook": {
               "type": "string",
               "pattern": "^[a-z][a-z0-9_]{0,62}$"
+            }
+          }
+        }
+      }
+    },
+    "RunnerService": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["image"],
+      "properties": {
+        "image": {
+          "description": "Use a numeric version tag (optionally prefixed with v) or a SHA-256 digest.",
+          "type": "string",
+          "pattern": "^(?:[a-z0-9][a-z0-9.-]*:[0-9]+/)?(?:[a-z0-9]+(?:[._-]+[a-z0-9]+)*/)*[a-z0-9]+(?:[._-]+[a-z0-9]+)*(?::v?[0-9][A-Za-z0-9_.-]{0,126}|(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?@sha256:[a-f0-9]{64})$"
+        },
+        "env": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "ports": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "uniqueItems": true
+        },
+        "healthcheck": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cmd"],
+          "properties": {
+            "cmd": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "pattern": "\\S"
+              }
+            },
+            "interval": {
+              "$ref": "common.schema.json#/$defs/Duration"
+            },
+            "timeout": {
+              "$ref": "common.schema.json#/$defs/Duration"
+            },
+            "retries": {
+              "type": "integer",
+              "minimum": 1
             }
           }
         }

@@ -152,6 +152,21 @@
         "enforcement": {
           "description": "A judge is advisory until calibrated, and can be promoted to soft_mandatory at most (architecture plan §5.5).",
           "enum": ["shadow", "advisory", "soft_mandatory"]
+        },
+        "veto_retry": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_attempts"],
+          "properties": {
+            "max_attempts": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3
+            },
+            "pass_findings": {
+              "type": "boolean"
+            }
+          }
         }
       },
       "unevaluatedProperties": false
@@ -345,6 +360,43 @@
       "allOf": [
         {
           "$ref": "#/$defs/GateCommon"
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "builtin.agentrail_simulation"
+              }
+            },
+            "required": ["kind"]
+          },
+          "then": {
+            "required": ["with"],
+            "properties": {
+              "with": {
+                "$ref": "#/$defs/AgentrailSimulationParams"
+              }
+            },
+            "if": {
+              "properties": {
+                "with": {
+                  "type": "object",
+                  "properties": {
+                    "target": {
+                      "const": "deployed"
+                    }
+                  }
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "enforcement": {
+                  "enum": ["advisory", "shadow"]
+                }
+              }
+            }
+          }
         }
       ],
       "properties": {
@@ -599,6 +651,135 @@
           "$ref": "common.schema.json#/$defs/RunnerRef"
         }
       }
+    },
+    "SimulationId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "AgentrailSimulationParams": {
+      "type": "object",
+      "required": ["target"],
+      "properties": {
+        "target": {
+          "type": "string",
+          "enum": ["deployed", "candidate"]
+        },
+        "agent_model_id": {
+          "$ref": "#/$defs/SimulationId"
+        },
+        "allow_alternate_route": {
+          "type": "boolean"
+        },
+        "holdout": {
+          "description": "A holdout references a stored scenario only. No inline prompts or rubric.",
+          "type": "boolean"
+        },
+        "preview_port": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "baseline_ref": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "min_score": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        }
+      },
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["scenario_id"],
+          "properties": {
+            "scenario_id": {
+              "$ref": "#/$defs/SimulationId"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["workflow_id", "ask"],
+          "properties": {
+            "workflow_id": {
+              "$ref": "#/$defs/SimulationId"
+            },
+            "ask": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 4000
+            },
+            "judge_instructions": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 4000
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["job", "surface"],
+          "properties": {
+            "job": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 500
+            },
+            "outcome": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 1000
+            },
+            "product_key": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 500
+            },
+            "ask": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 4000
+            },
+            "judge_instructions": {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 4000
+            },
+            "surface": {
+              "type": "string",
+              "enum": [
+                "website",
+                "docs",
+                "api",
+                "api_via_sdk",
+                "sdk",
+                "cli",
+                "mcp_server",
+                "web_app",
+                "sign_up",
+                "platform_app",
+                "agent_skill",
+                "extension",
+                "other"
+              ]
+            }
+          }
+        }
+      ],
+      "if": {
+        "required": ["holdout"],
+        "properties": {
+          "holdout": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": ["scenario_id"]
+      },
+      "unevaluatedProperties": false
     }
   }
 }
