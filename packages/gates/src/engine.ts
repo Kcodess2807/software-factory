@@ -30,7 +30,14 @@ import type {
   VerifierWorkspace,
 } from "./contract.ts";
 import { formatDuration, MAX_TIMER_MS } from "./duration.ts";
-import { autoApprovalOf, decideOutcome, effectOf, gateSummaryOf, rowOf } from "./enforce.ts";
+import {
+  autoApprovalOf,
+  decideOutcome,
+  effectOf,
+  gateSummaryOf,
+  rowOf,
+  timedOutFailure,
+} from "./enforce.ts";
 import { fallbackFingerprint, passFingerprint } from "./fingerprint.ts";
 import { toSha256Ref } from "./hash.ts";
 import { DEFAULT_LIMITS, engineError, normalizeOutcome } from "./normalize.ts";
@@ -418,7 +425,7 @@ export async function runGatePass(
     const finish = (outcome: GateOutcome, flags: { retryable?: boolean; timedOut?: boolean }) => ({
       outcome,
       retryable: flags.retryable ?? false,
-      timedOut: flags.timedOut ?? false,
+      timedOut: flags.timedOut ?? timedOutFailure(gate.name, gate.spec.kind, outcome),
       durationMs: Math.max(0, Math.round(clock.now() - started)),
     });
     if (!evaluator) {
@@ -549,7 +556,12 @@ export async function runGatePass(
       if (hit) {
         const reused = normalizeOutcome(hit.outcome, limits);
         // A store shared with another engine may hold results this evaluator wouldn't keep.
-        if (reused.result === "pass" || (policy === "always" && reused.result !== "error")) {
+        if (
+          reused.result === "pass" ||
+          (policy === "always" &&
+            reused.result !== "error" &&
+            !timedOutFailure(gate.name, gate.spec.kind, reused))
+        ) {
           // The money was spent when the result was first recorded.
           const { costUsd: _spent, ...rest } = reused;
           outcome = rest;
@@ -591,6 +603,7 @@ export async function runGatePass(
     const resolution =
       outcome.result === "inconclusive" ? decisions.resolutions.get(gate.name) : undefined;
     const { effectiveResult, effect } = effectOf(gate.spec.enforcement, outcome.result, {
+      timedOut,
       ...(waiver ? { waiver } : {}),
       ...(resolution ? { resolution } : {}),
     });

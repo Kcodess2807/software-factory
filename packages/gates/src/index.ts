@@ -23,6 +23,7 @@ export {
   gateSummaryOf,
   isMandatory,
   rowOf,
+  timedOutFailure,
 } from "./enforce.ts";
 export { GATE_TIERS, runGatePass } from "./engine.ts";
 export {

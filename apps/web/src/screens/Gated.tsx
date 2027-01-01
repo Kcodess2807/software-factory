@@ -4,9 +4,9 @@
  * plainly instead of showing demo data as if it were real.
  */
 import { Link, type RouteComponent } from "@tanstack/react-router";
-import { EmptyState } from "@/components/ui/empty-state";
-import type { Capabilities } from "@/data/client";
-import { useFactory } from "@/data/react";
+import { EmptyState } from "../components/ui/empty-state.tsx";
+import type { Capabilities } from "../data/client.ts";
+import { useFactory } from "../data/react.tsx";
 
 type Need = keyof Pick<Capabilities, "catalog" | "ledger" | "workItems" | "workflows" | "agents">;
 

@@ -1,5 +1,5 @@
 /** `factory doctor`: every probe is a fake, so no git, Docker daemon or network is needed. */
-import { readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { USAGE } from "../src/args.ts";
@@ -131,10 +131,16 @@ describe("factory doctor", () => {
     const workflow = join(repo.dir, ".factory", "workflows", "dev.issue-to-pr.yaml");
     writeFileSync(
       workflow,
-      readFileSync(workflow, "utf8").replace(
-        "extends: dev.issue-to-pr@1",
+      [
+        "apiVersion: factory/v1beta1",
+        "kind: WorkflowTemplate",
+        "metadata:",
+        "  name: dev.issue-to-pr",
+        "  version: 2",
         "extends: dev.issue-to-pr@9",
-      ),
+        "spec: {}",
+        "",
+      ].join("\n"),
     );
     const outcome = await doctor(repo.dir, ["--json"]);
     expect(outcome.code).toBe(1);

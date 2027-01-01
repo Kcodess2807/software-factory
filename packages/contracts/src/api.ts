@@ -51,6 +51,7 @@ import type {
   FactoryEvent,
   FindingsReportInboxItem,
   GithubIdentity,
+  GitSha,
   Group,
   Identity,
   InboxItem,
@@ -59,8 +60,10 @@ import type {
   Principal,
   PublicDirectory,
   ReviewLink,
+  RiskTier,
   Role,
   RunId,
+  RunStatus,
   RunSummary,
   Sha256,
   SpendScope,
@@ -70,7 +73,8 @@ import type {
   User,
   WorkItem,
 } from "./generated/index.ts";
-import { isBoundedText, isClosedArray, isPlainClosedRecord } from "./mobile.ts";
+import { isBoundedText, isClosedArray, isPlainClosedRecord, isRunId } from "./mobile.ts";
+import type { DaemonTrustTier, WorktreeHookConfig } from "./terminal.ts";
 
 export const API_PREFIX = "/api/v0";
 
@@ -162,6 +166,62 @@ export type ArtifactView = {
   supersededBy?: Sha256;
 };
 
+export type PatchRevision = {
+  runId: RunId;
+  hash: Sha256;
+  baseSha: GitSha;
+  headSha: GitSha;
+};
+
+/** Both selections refer to hunk IDs in the exact artifact the reviewer saw. */
+export type PatchSelectionRequest = {
+  reviewed: PatchRevision;
+  acceptedIds: string[];
+  includedIds: string[];
+};
+
+/** The server computes revision.hash over the new artifact bytes. */
+export type PatchSelectionResult =
+  | { ok: true; revision: PatchRevision; artifact: ArtifactView }
+  | ApiError;
+
+export function isSha256(value: unknown): value is Sha256 {
+  return typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
+}
+
+function isGitSha(value: unknown): value is GitSha {
+  return typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
+}
+
+function isHunkId(value: unknown): value is string {
+  return typeof value === "string" && value.trim() !== "" && !value.includes("\0");
+}
+
+/** The server still checks the current revision and actual hunk membership before applying. */
+export function parsePatchSelectionRequest(value: unknown): PatchSelectionRequest | undefined {
+  if (!isPlainClosedRecord(value, ["reviewed", "acceptedIds", "includedIds"])) return;
+  const { reviewed, acceptedIds, includedIds } = value;
+  if (!isPlainClosedRecord(reviewed, ["runId", "hash", "baseSha", "headSha"])) return;
+  const { runId, hash, baseSha, headSha } = reviewed;
+  if (
+    !isRunId(runId) ||
+    !isSha256(hash) ||
+    !isGitSha(baseSha) ||
+    !isGitSha(headSha) ||
+    !isClosedArray(acceptedIds, Number.MAX_SAFE_INTEGER, isHunkId) ||
+    !isClosedArray(includedIds, Number.MAX_SAFE_INTEGER, isHunkId)
+  )
+    return;
+  const accepted = new Set(acceptedIds);
+  if (
+    accepted.size !== acceptedIds.length ||
+    new Set(includedIds).size !== includedIds.length ||
+    !includedIds.every((id) => accepted.has(id))
+  )
+    return;
+  return { reviewed: { runId, hash, baseSha, headSha }, acceptedIds, includedIds };
+}
+
 /** One approval, with what the current viewer may do about it. */
 export type ApprovalView = {
   approvalId: string;
@@ -234,8 +294,7 @@ function isDiffLineComment(value: unknown): value is DiffLineComment {
     (!Object.hasOwn(value, "endLine") ||
       (typeof endLine === "number" && Number.isSafeInteger(endLine) && endLine >= line)) &&
     isBoundedText(body, 4000) &&
-    (!Object.hasOwn(value, "artifactHash") ||
-      (typeof artifactHash === "string" && /^sha256:[a-f0-9]{64}$/.test(artifactHash)))
+    (!Object.hasOwn(value, "artifactHash") || isSha256(artifactHash))
   );
 }
 
@@ -350,8 +409,83 @@ export type RunActionResponse = { ok: true } | ApiError;
 /** GET work-items: newest first, with the run each one started. */
 export type WorkItemsResponse = { workItem: WorkItem; runIds: string[] }[];
 
+export type CiStewardStatus = {
+  scopeId: string;
+  generation: string;
+  enabled: boolean;
+  canStop: boolean;
+  canEnable: boolean;
+  attempts: {
+    number: number;
+    headSha: GitSha;
+    artifactHash: Sha256 | null;
+    outcome: string;
+    summary: string;
+    startedAt: Timestamp;
+    finishedAt: Timestamp | null;
+  }[];
+  state:
+    | "off"
+    | "watching"
+    | "fixing"
+    | "checking"
+    | "paused"
+    | "stopping"
+    | "stopped"
+    | "exhausted"
+    | "error";
+  attempt: number;
+  maxAttempts: number;
+  lastCommitSha: GitSha | null;
+  lastFailureReason: string | null;
+};
+
+/** Reject commands from a previous generation, even when the scope is unchanged. */
+export type CiStewardActionRequest = {
+  scopeId: string;
+  expectedGeneration: string;
+  action: "pause" | "resume" | "stop";
+};
+
+/** Personal preferences can only narrow what repository policy already permits. */
+export type AwayModePolicy = {
+  version: string;
+  repo: string;
+  until: Timestamp | null;
+  rules: {
+    label: string;
+    effect: "hold" | "delegate" | "notify";
+    recipient: string | null;
+    locked: boolean;
+  }[];
+  summary: { label: string; count: number; runIds: RunId[] }[];
+  enabled: boolean;
+  notifyChannels: ApprovalChannel[];
+  allowAutoProceedTiers: RiskTier[];
+  holdProtectedPaths: boolean;
+};
+
+export type SourceResolveRequest = { repo: string; urls: string[] };
+export type SourceResolveResponse = {
+  sources: {
+    url: string;
+    service: "github" | "linear" | "sentry";
+    title: string | null;
+    error: string | null;
+  }[];
+};
+
+/** Requested execution tier and bindings. The host must authorize them independently. */
+export type LaunchConfig = {
+  mode?: DaemonTrustTier;
+  providerId?: string;
+  worktreePath?: string;
+  /** Source URLs. A resolved title is display metadata only. */
+  sources?: string[];
+};
+
 /** POST work-items: the New work item form. */
-export type WorkItemCreateRequest = {
+export type WorkItemCreateRequest = LaunchConfig & {
   title: string;
   body?: string;
   /** "owner/name". Omitted: the factory's only repository, when it has exactly one. */
@@ -529,6 +663,10 @@ export const API_ROUTES = {
   /** SSE: one run's events. */
   runEvents: `${API_PREFIX}/runs/:id/events`,
   runActions: `${API_PREFIX}/runs/:id/actions`,
+  patchSelection: `${API_PREFIX}/runs/:id/patch-selection`,
+  ciSteward: `${API_PREFIX}/runs/:id/ci-steward`,
+  awayMode: `${API_PREFIX}/me/away-mode`,
+  sourceResolve: `${API_PREFIX}/sources/resolve`,
   /** GET: work items, newest first. POST: the New work item form (202, `WorkItemCreated`). */
   workItems: `${API_PREFIX}/work-items`,
   /** POST: the cost estimate for a work item that hasn't started (`EstimateRequest`). */
@@ -541,6 +679,7 @@ export const API_ROUTES = {
   configValidate: `${API_PREFIX}/config/validate`,
   configTestFilter: `${API_PREFIX}/config/test-filter`,
   configApply: `${API_PREFIX}/config/apply`,
+  worktreeConfig: `${API_PREFIX}/config/worktree`,
   /** Benchmark Suites & Pareto Frontier (ADR-0028). */
   benchmarks: `${API_PREFIX}/benchmarks`,
   benchmarkSuite: `${API_PREFIX}/benchmarks/:suite`,
@@ -1272,7 +1411,118 @@ export type ConfigTestFilterResponse = {
   routers: ConfigRouterSimulation[];
 };
 
+export interface ConfigRehearseRequest {
+  /** Unsaved draft files, laid over `.factory/` in memory. Omitted: rehearse what is on disk. */
+  files?: { path: string; content: string }[];
+  /** The sample work item's title. */
+  title: string;
+  body?: string;
+  labels?: string[];
+  /** "owner/name". Defaults to the intake repository. */
+  repo?: string;
+  /** `name` or `name@version`. Default: the workflow the issue intake source starts. */
+  workflow?: string;
+  /** A scenario in `factory simulate --scenario` YAML (triage, gates, approvals, agents, ...). */
+  scenario?: string;
+}
+
+/** One stage in the order the run started or skipped it. */
+export interface ConfigRehearsalStage {
+  stage: string;
+  attempt: number;
+  kind: string | null;
+  entered: boolean;
+  /** Why the stage did not run (`when_false`, ...), or null when it ran. */
+  skippedReason: string | null;
+}
+
+/** A stop where the run waited for people, and who the policy lets decide. */
+export interface ConfigRehearsalApproval {
+  stage: string;
+  attempt: number;
+  policy: string;
+  /** Per quorum group: how many approvals it needs and who the engine found eligible. */
+  required: { group: string; count: number; eligible: string[] }[];
+  /** Who the policy names as approvers, in plain words (`resolver codeowners`, `user:alice`). */
+  approvers: string[];
+  /** Separation-of-duties rules the policy applies (`requester`, `agent`, ...). */
+  excludes: string[];
+  /** People the engine excluded for this run under those rules. */
+  excluded: string[];
+  /** What the scenario's reviewer decided, or null when the run stopped before a decision. */
+  decision: string | null;
+  decidedBy: string | null;
+  /**
+   * Why the engine refused to open this approval (too few independent reviewers, a policy that
+   * didn't resolve, ...), or null when it opened. A refused approval blocks the run.
+   */
+  blocked: string | null;
+}
+
+export interface ConfigRehearsalGatePass {
+  stage: string;
+  attempt: number;
+  outcome: string;
+  /** The first mandatory gate that did not pass. */
+  stoppedAt: string | null;
+  results: { gate: string; result: string }[];
+}
+
+export interface ConfigRehearsalRetry {
+  stage: string;
+  /** The attempt the retry starts. */
+  attempt: number;
+  cause: string;
+  gate: string | null;
+}
+
+export interface ConfigRehearsal {
+  workflow: { name: string; version: number; file: string; configDigest: string };
+  workItem: { title: string; labels: string[]; repo: string };
+  /** Every risk classification, in order; the last one is the run's tier. */
+  risk: { tier: RiskTier; previousTier: RiskTier | null; setBy: string }[];
+  status: RunStatus;
+  reason: string | null;
+  /** Where and why the run is blocked when it ends blocked, in the engine's words. */
+  blocked: { stage: string | null; attempt: number | null; reason: string; detail: string } | null;
+  stages: ConfigRehearsalStage[];
+  approvals: ConfigRehearsalApproval[];
+  gatePasses: ConfigRehearsalGatePass[];
+  retries: ConfigRehearsalRetry[];
+  /** What each scripted person did. */
+  people: { kind: string; stage?: string; detail?: string }[];
+  eventCount: number;
+  /** Whether folding the event log again gives the same run (false is an engine bug). */
+  replayMatches: boolean;
+}
+
+export interface ConfigRehearseResponse {
+  /** True when the draft compiled and the rehearsal ran. */
+  ok: boolean;
+  /** Schema, compile and scenario problems. Any error means no rehearsal. */
+  diagnostics: ConfigDiagnostic[];
+  /** The draft against what is on disk. */
+  changes: ConfigPlanChange[];
+  /** Whether any draft file differs from what is saved on disk. */
+  draft: boolean;
+  rehearsal?: ConfigRehearsal;
+}
+
+/** The dedicated worktree editor may only change envCopy. Preserve hooks and cache settings. */
+export type WorktreeConfigUpdateRequest = {
+  envCopy: string[];
+  /** null requires the file to still be absent. */
+  expectedDigest: Sha256 | null;
+};
+
+export type WorktreeConfigView = {
+  config: WorktreeHookConfig;
+  digest: Sha256 | null;
+};
+
 export type ConfigApplyRequest = {
+  /** If supplied, the saved configuration must still match this digest. */
+  expectedDigest?: Sha256;
   files: { path: string; content: string }[];
   mode?: ConfigSaveMode;
   message?: string;

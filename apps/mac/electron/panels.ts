@@ -1,7 +1,7 @@
-/** The two small windows with pages of their own: the menu bar popover and the sign-in sheet. */
+/** Bundled desktop panels for the menu bar, sign-in and repository selection. */
 import { pathToFileURL } from "node:url";
-import { BrowserWindow, screen, type Tray } from "electron";
-import { eventChannel } from "../src/bridge.ts";
+import { BrowserWindow, type IpcMainInvokeEvent, screen, type Tray } from "electron";
+import { type BridgeResult, eventChannel, type RepoView } from "../src/bridge.ts";
 import { type PopoverModel, popoverBounds } from "../src/tray-popover.ts";
 import { pagePreferences } from "./desktop-windows.ts";
 
@@ -102,5 +102,54 @@ export function signInPanel(options: { page: string; preload: string }) {
       void window.loadFile(options.page);
     },
     close: () => window?.close(),
+  };
+}
+
+/** A web page may suggest a path, but only this bundled sheet can add it. */
+export function repositoryPanel(page: string, preload: string) {
+  let window: BrowserWindow | undefined;
+  type Result = BridgeResult<RepoView>;
+  let finish: ((result: Result) => void) | undefined;
+  const url = pathToFileURL(page).href;
+  return {
+    owns(event: IpcMainInvokeEvent) {
+      return (
+        window?.webContents === event.sender &&
+        event.senderFrame === event.sender.mainFrame &&
+        event.senderFrame.url.split("?")[0] === url
+      );
+    },
+    added(result: Result) {
+      if (!result.ok) return;
+      finish?.(result);
+      window?.close();
+    },
+    open(parent?: BrowserWindow, path?: string): Promise<Result> {
+      if (window) {
+        window.focus();
+        return Promise.resolve({ ok: false, error: "The repository picker is already open" });
+      }
+      const sheet = new BrowserWindow({
+        width: 560,
+        height: 360,
+        title: "Add Repository",
+        resizable: false,
+        ...(parent ? { parent, modal: true } : {}),
+        webPreferences: pagePreferences(preload),
+      });
+      window = sheet;
+      const answer = new Promise<Result>((resolve) => {
+        finish = resolve;
+      });
+      sheet.on("closed", () => {
+        finish?.({ ok: false, error: "No folder was chosen" });
+        finish = undefined;
+        window = undefined;
+      });
+      void sheet.loadURL(path ? `${url}?path=${encodeURIComponent(path)}` : url).catch(() => {
+        if (!sheet.isDestroyed()) sheet.close();
+      });
+      return answer;
+    },
   };
 }

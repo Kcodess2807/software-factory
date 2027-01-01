@@ -704,7 +704,7 @@ describe("factory up --agents: an issue to a merged pull request", () => {
       const done = await until(s, runId, (d) => d.run.status === expected, expected);
       const puts = s.forge.requests.filter((r) => r.method === "PUT" && r.path.endsWith("/merge"));
       expect(puts.map((r) => r.body)).toEqual(
-        Array(movesHead ? 1 : 2).fill({ sha: headSha, merge_method: "squash" }),
+        Array(movesHead ? 1 : 2).fill({ sha: headSha, merge_method: "merge" }),
       );
       if (movesHead) {
         expect(pull.merged).toBe(false);

@@ -32,7 +32,12 @@ export type WindowRecord = {
 
 export type DisplayInfo = { id: number; workArea: WindowBounds; primary?: boolean };
 
-export type WindowLayout = { v: 1; windows: WindowRecord[]; focusedId?: string };
+export type WindowLayout = {
+  v: 1;
+  windows: WindowRecord[];
+  focusedId?: string;
+  lastMainRoute?: string;
+};
 
 export interface WindowHost {
   open(window: WindowRecord): void;
@@ -152,7 +157,13 @@ export function parseLayout(value: unknown): WindowLayout {
     });
   }
   const focusedId = windows.find((w) => w.id === raw.focusedId)?.id;
-  return { v: 1, windows, ...(focusedId ? { focusedId } : {}) };
+  const lastMainRoute = safeRoute(raw.lastMainRoute);
+  return {
+    v: 1,
+    windows,
+    ...(focusedId ? { focusedId } : {}),
+    ...(lastMainRoute ? { lastMainRoute } : {}),
+  };
 }
 
 const contains = (a: WindowBounds, p: Point) =>
@@ -179,11 +190,13 @@ export function createWindowManager(options: WindowManagerOptions) {
   const windows = new Map<string, WindowRecord>();
   let focusedId: string | undefined;
   let sequence = 0;
+  let lastMainRoute = "/";
   const newId = options.newId ?? (() => `w_${Date.now().toString(36)}_${++sequence}`);
 
   const layout = (): WindowLayout => ({
     v: 1,
     windows: [...windows.values()].map(copy),
+    ...(!windows.has(MAIN_WINDOW_ID) ? { lastMainRoute } : {}),
     ...(focusedId ? { focusedId } : {}),
   });
   const changed = () => options.save?.(layout());
@@ -287,7 +300,7 @@ export function createWindowManager(options: WindowManagerOptions) {
         windows.set(MAIN_WINDOW_ID, {
           id: MAIN_WINDOW_ID,
           kind: "main",
-          route: "/",
+          route: saved.lastMainRoute ?? "/",
           ...at,
           tabs: [],
         });
@@ -299,9 +312,9 @@ export function createWindowManager(options: WindowManagerOptions) {
     },
 
     /** Shows `route` in the primary window, opening it when it was closed. */
-    openMain(route = "/"): WindowRecord {
-      const path = safeRoute(route) ?? "/";
+    openMain(route?: string): WindowRecord {
       const main = windows.get(MAIN_WINDOW_ID);
+      const path = route === undefined ? (main?.route ?? lastMainRoute) : (safeRoute(route) ?? "/");
       if (main) {
         main.route = path;
         show(main);
@@ -440,7 +453,9 @@ export function createWindowManager(options: WindowManagerOptions) {
     },
     /** The window is gone. Its tabs close with it; the sessions they showed keep running. */
     closed(windowId: string) {
-      if (!windows.has(windowId)) return;
+      const window = windows.get(windowId);
+      if (!window) return;
+      if (windowId === MAIN_WINDOW_ID) lastMainRoute = window.route;
       drop(windowId);
       changed();
     },

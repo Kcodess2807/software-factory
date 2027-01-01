@@ -51,6 +51,7 @@
  * open, and only then do the loops start. Without it nothing here changes.
  */
 
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -62,10 +63,12 @@ import {
 import { approvalPolicies } from "@agentrail/approvals";
 import { openEncryptedVault } from "@agentrail/broker";
 import { budgetPolicy, costEstimator } from "@agentrail/budgets";
-import type { Limits } from "@agentrail/contracts";
+import type { Limits, Principal } from "@agentrail/contracts";
+import { composeDomains, engine, type Fact, type Json } from "@agentrail/core";
 import { factorySessions, sessionMismatch } from "@agentrail/factory-mcp";
 import { reader } from "@agentrail/intake";
 import { createGitProxyClient, createNetClient } from "@agentrail/net";
+import type { ReplaceRevision } from "@agentrail/server";
 import type { EventStore } from "@agentrail/store";
 import { FILTERED_BOOTSTRAP_STREAM } from "@agentrail/sync";
 import {
@@ -82,16 +85,28 @@ import {
   type CompiledWorkflow,
   createCoordinator,
   createScheduler,
+  currentChange,
   type GitProxy,
+  gitChangeHash,
+  gitChangeOf,
+  isTemplate,
   isTerminal,
   leaseState,
   type PreflightOptions,
   passRunner,
+  type RunView,
+  renderTemplate,
+  runDomain,
+  runScope,
+  runStream,
   sameFence,
+  TERMINAL,
+  userActor,
   workflowEngine,
 } from "@agentrail/workflow";
 import { agentLoader } from "./agent-loader.ts";
 import { gitAuthFor, judgeFrom } from "./gate.ts";
+import { githubSlug, gitRemote } from "./init.ts";
 import { previewPolicy, wireAdmission } from "./up-admission.ts";
 import { loadAgentsConfig } from "./up-agents-config.ts";
 import { runEvents, wireAgentEffectors } from "./up-agents-effectors.ts";
@@ -109,7 +124,7 @@ import { FACTORY_NET_MISSING, findFactoryNet, superviseGitProxy } from "./up-git
 import { repoResolver, resolverInputs } from "./up-github.ts";
 import { embeddedJudge, embeddedJudgeCatalog, judgeSpend } from "./up-judge.ts";
 import { wireLocalEffectors } from "./up-local-agents.ts";
-import { openLocalGit } from "./up-local-git.ts";
+import { LOCAL_REPO, openLocalGit } from "./up-local-git.ts";
 import { localMcpHook, remoteMcpAccess, wireMcp } from "./up-mcp.ts";
 import { spendOf, startModelProxy } from "./up-model-proxy.ts";
 import { peopleDirectoryDomain } from "./up-people.ts";
@@ -170,7 +185,11 @@ export function workerId(): string {
   return `${host.slice(0, 40)}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
 }
 
-export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> {
+export type WorkspaceAgents = AgentsStarted & {
+  workspaceRepository: { slug: string; root: string; origin: string } | undefined;
+};
+
+export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents> {
   const { args, rt, source, owner, warn } = input;
   const env = rt.env ?? process.env;
   const now = rt.now ?? Date.now;
@@ -790,7 +809,7 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     ...(local ? {} : wireAdmission({ ...admission, warn })),
   });
 
-  return startAgentsRuntime(input, config, {
+  const started = await startAgentsRuntime(input, config, {
     directory,
     env,
     now,
@@ -818,6 +837,22 @@ export async function prepareAgents(input: AgentsInput): Promise<AgentsStarted> 
     sessions,
     effectors: wiredEffectors,
   });
+  // Bind the worktree once to the same repository the coordinator admitted. A matching
+  // slug at a different forge never authorizes the local checkout.
+  const remote = local ? undefined : gitRemote(input.root);
+  const slug = config.repos.find((repo) => {
+    if (!remote) return false;
+    if (!forge && host === "github.com" && githubSlug(remote)?.toLowerCase() === repo.toLowerCase())
+      return true;
+    const expected = forge ? forgeCloneUrl(forge, repo) : `${web}/${repo}.git`;
+    return remote.replace(/\.git$/, "") === expected.replace(/\.git$/, "");
+  });
+  const workspaceRepository = local
+    ? { slug: LOCAL_REPO, root: local.bare, origin: "local" }
+    : slug
+      ? { slug, root: input.root, origin: web }
+      : undefined;
+  return Object.assign(started, { workspaceRepository });
 }
 
 /** An attempt's MCP hook, given the request its gateway binding is scoped by (`mcpScoped`). */
@@ -825,4 +860,177 @@ function scopedMcpHook<A extends unknown[], T>(
   hook: (request: AgentStageRequest, ...rest: A) => T,
 ): (request: AgentStageRequest, ...rest: A) => T {
   return (request, ...rest) => hook(mcpScoped(request), ...rest);
+}
+
+/** One core command on the coordinator's store. Git preparation happens outside the
+ * transaction. The decision reads the current projection under the same lock as the append. */
+export async function replaceWorkspaceRevision(
+  workflow: AgentsStarted["engine"],
+  owner: Principal,
+  input: Parameters<ReplaceRevision>[0],
+): Promise<boolean> {
+  const { reviewed, artifact, actor, signal } = input;
+  const { runId } = reviewed;
+  const initial = await workflow.view(runId);
+  if (!initial || !(await workflow.loadConfig(initial.configDigest))) return false;
+  const { directory, domains } = workflow.options;
+  const domain = composeDomains([
+    { prefix: "", domain: runDomain(workflow.deps) },
+    ...(directory ? [{ prefix: directory.prefix ?? "directory", domain: directory.domain }] : []),
+    ...(domains ?? []),
+  ]);
+  const conflict = new Error("stale workspace revision");
+  const writer = engine(
+    workflow.options.store,
+    workflow.options.node,
+    {
+      ...domain,
+      decide(_command, views, now) {
+        const run = views.run as RunView | null;
+        if (!run || actor.kind !== "user") throw conflict;
+        // Re-check the current directory even for a repair started by a previously authorized user.
+        const access = directory?.view(views);
+        const authorized = directory
+          ? access?.can(actor, "runs.act_any") ||
+            access?.can(actor, "runs.act_own", { requester: run.workItem.requester })
+          : owner.kind === "user" && actor.id === owner.id;
+        if (
+          !authorized ||
+          run.runId !== runId ||
+          run.configDigest !== initial.configDigest ||
+          TERMINAL.has(run.status) ||
+          signal?.aborted ||
+          run.merged ||
+          run.loop ||
+          run.control ||
+          run.approvalRecheck ||
+          !(
+            run.current.kind === "approval" ||
+            run.current.kind === "gates" ||
+            (run.current.kind === "blocked" &&
+              ["gate_failed", "gate_error"].includes(run.current.reason))
+          ) ||
+          Object.values(run.effects).some((e) => e.status === "requested" || e.status === "started")
+        )
+          throw conflict;
+        const old = currentChange(run);
+        const change = gitChangeOf(run);
+        const config = workflow.config(run.configDigest);
+        if (
+          !old?.git ||
+          old.sensitivity === "restricted" ||
+          !change ||
+          !config ||
+          change.git.repo !== run.workItem.repo ||
+          change.git.repo !== artifact.git.repo ||
+          change.git.ref !== artifact.git.ref ||
+          change.name !== artifact.name ||
+          artifact.type !== "git/change" ||
+          change.git.baseSha !== reviewed.baseSha ||
+          change.git.headSha !== reviewed.headSha ||
+          change.hash !== reviewed.hash ||
+          gitChangeHash(change.git) !== reviewed.hash ||
+          input.invalidateEvidenceFor !== reviewed.hash ||
+          !input.requireHumanApproval ||
+          artifact.git.baseSha !== reviewed.baseSha ||
+          gitChangeHash(artifact.git) !== artifact.hash ||
+          run.versions.some((v) => v.hash === artifact.hash)
+        )
+          throw conflict;
+        // Re-enter the producer's verification, so the scheduler obtains fresh evidence and
+        // traverses the human review stage again. Never reuse a pass or an approval id.
+        const stages = config.definition.spec.stages;
+        const producer = stages.findIndex((s) => s.id === old.stage.id && s.kind === "agent");
+        if (
+          producer < 0 ||
+          config.definition.spec.autonomy?.mode === "auto" ||
+          !stages.slice(producer + 1).some((s) => {
+            if (s.kind !== "approval" || s.when !== undefined) return false;
+            let policy = s.policy;
+            if (isTemplate(policy)) {
+              const resolved = renderTemplate(policy, runScope(run, config, workflow.deps));
+              if (!resolved.ok || typeof resolved.value !== "string") return false;
+              policy = resolved.value;
+            }
+            const binds = config.approvals[policy]?.binds_to;
+            return Array.isArray(binds) ? binds.includes(old.name) : binds === old.name;
+          })
+        )
+          throw conflict;
+        const facts: Fact[] = [];
+        function emit(type: string, payload: Json) {
+          facts.push({ type, typeVersion: 1, payload });
+        }
+        const stage = old.stage;
+        const { repo, branch, baseRef, baseCommit } = old.git;
+        emit("artifact.recorded", {
+          manifest: {
+            name: old.name,
+            type: "git/change",
+            hash: artifact.hash,
+            schemaVersion: 1,
+            createdAt: new Date(now).toISOString(),
+            producedBy: { runId, stage },
+            derivedFrom: [old.hash],
+            supersedes: old.hash,
+            sizeBytes: 0,
+            sensitivity: "normal",
+            git: {
+              repo,
+              ...(branch && { branch }),
+              ...(baseRef && { baseRef }),
+              ...(baseCommit && { baseCommit }),
+              commit: artifact.git.headSha,
+              ...(artifact.pullRequest && { pullRequest: artifact.pullRequest }),
+            },
+          },
+        });
+        const invalidated = new Set<string>();
+        for (const approval of Object.values(run.approvals)) {
+          if (approval.status !== "open" && approval.status !== "satisfied") continue;
+          const stale = approval.bindsTo.find((b) => b.hash === old.hash);
+          if (!stale) continue;
+          invalidated.add(approval.approvalId);
+          emit("approval.invalidated", {
+            runId,
+            approvalId: approval.approvalId,
+            cause: "new_artifact_version",
+            stale,
+            currentHash: artifact.hash,
+          });
+        }
+        for (const timer of Object.values(run.timers))
+          if (timer.open && timer.approvalId && invalidated.has(timer.approvalId))
+            emit("timer.canceled", { timerId: timer.timerId, reason: "approval_closed" });
+        emit("stage.submitted", {
+          runId,
+          stage,
+          artifacts: [{ name: old.name, hash: artifact.hash }],
+        });
+        emit("run.status_changed", {
+          runId,
+          from: run.status,
+          to: "verifying",
+          stage,
+          reason: "submitted",
+        });
+        return facts;
+      },
+    },
+    workflow.clock,
+    workflow.options.core,
+  );
+  try {
+    const result = await writer.handle({
+      stream: runStream(runId),
+      key: `workspace:${randomUUID()}`,
+      actor: userActor(actor),
+      body: { reviewed, hash: artifact.hash },
+    });
+    return result.ok && result.ids.length > 0;
+  } catch (error) {
+    // Roll back rejected requests without storing command receipts for stale revisions.
+    if (error === conflict) return false;
+    throw error;
+  }
 }

@@ -187,8 +187,9 @@ describe("daemon server: sessions", () => {
     expect(await post({ env: { PATH: "/evil" } })).toBe(400);
     expect(await post({ cols: 0 })).toBe(400);
     expect(await post({ mode: "ssh", hostId: "nowhere" })).toBe(400);
-    // No sandbox backend is configured here, so nothing may carry that label.
-    expect(await post({ mode: "sandbox" })).toBe(409);
+    expect(await post({ mode: "sandbox", origin: "webhook" })).toBe(400);
+    expect(await post({ mode: "sandbox", trustTier: "governed" })).toBe(400);
+    expect(await post({ mode: "sandbox", hostId: "remote" })).toBe(409);
     expect(pty.list()).toEqual([]);
 
     const noDirect = await setup({ repos: () => [{ root: repo, directLocal: false }] });
@@ -368,5 +369,124 @@ describe("daemon server: worktrees, vault and hosts", () => {
     await server.close();
     await expect(call("GET", "/health")).rejects.toThrow();
     expect(pty.list()).toEqual([]);
+  });
+});
+
+describe("daemon workspace contracts", () => {
+  it("checks grants, literal paths and closed fields before any operation", async () => {
+    const { repo, call } = await setup();
+    const outside = temps.make();
+    initRepo(outside);
+    for (const [action, fields] of Object.entries({
+      stage: { files: ["a"] },
+      unstage: { files: ["b"] },
+      commit: { message: "c" },
+      push: {},
+      pr: { title: "d" },
+      gates: {},
+    })) {
+      const route = `/worktrees/${action}`;
+      expect((await call("POST", route, { path: outside, ...fields })).status).toBe(403);
+      expect((await call("POST", route, { path: repo, ...fields, force: true })).status).toBe(400);
+    }
+    expect((await call("GET", `/worktrees/diff?path=${outside}`)).status).toBe(403);
+    for (const extra of ["staged=1", "path=other", "unexpected=true"])
+      expect((await call("GET", `/worktrees/diff?path=${repo}&${extra}`)).status).toBe(400);
+    for (const files of [[], ["../a"], [":(glob)**"], ["/etc/hosts"], ["a\nb"]])
+      expect((await call("POST", "/worktrees/stage", { path: repo, files })).status).toBe(400);
+    for (const file of ["*.txt", "other.txt"]) writeFileSync(join(repo, file), "note");
+    expect(
+      (await call("POST", "/worktrees/stage", { path: repo, files: ["*.txt"] })).body.status.staged,
+    ).toBe(1);
+    expect(git(repo, "diff", "--cached", "--name-only")).toBe("*.txt");
+    expect((await call("POST", "/worktrees/push", { path: repo, remote: "--mirror" })).status).toBe(
+      400,
+    );
+    expect(
+      (await call("POST", "/worktrees/commit", { path: repo, message: "m", signoff: "true" }))
+        .status,
+    ).toBe(400);
+    expect(
+      (await call("POST", "/worktrees/pr", { path: repo, title: "x", baseRef: "--help" })).status,
+    ).toBe(400);
+    expect((await call("POST", "/worktrees/gates", { path: repo, gates: ["../a"] })).status).toBe(
+      400,
+    );
+  });
+  it("pushes a topic branch to a local bare remote and requests a draft only", async () => {
+    const commands: string[][] = [];
+    const worktrees = createWorktreeManager({
+      worktreeBaseDir: temps.make(),
+      runGh: async (args, options) => {
+        commands.push([...args]);
+        expect(options.stdin).toBe("body");
+        return {
+          ok: true,
+          stdout: "https://example.com/org/repo/pull/12\n",
+          stderr: "",
+          timedOut: false,
+        };
+      },
+    });
+    const { repo, call } = await setup({ worktrees });
+    const bare = temps.make();
+    git(bare, "init", "--bare");
+    git(repo, "remote", "add", "origin", bare);
+    const push = () => call("POST", "/worktrees/push", { path: repo, setUpstream: true });
+    expect((await push()).status).toBe(409);
+    git(repo, "checkout", "-qb", "master");
+    expect((await push()).status).toBe(409);
+    git(repo, "checkout", "-qb", "topic");
+    const headSha = git(repo, "rev-parse", "HEAD");
+    expect((await push()).body).toEqual({ path: repo, branch: "topic", remote: "origin", headSha });
+    expect(git(bare, "rev-parse", "refs/heads/topic")).toBe(headSha);
+    expect(git(repo, "rev-parse", "--abbrev-ref", "@{u}")).toBe("origin/topic");
+    const pr = await call("POST", "/worktrees/pr", {
+      path: repo,
+      title: "Fix",
+      baseRef: "main",
+      body: "body",
+    });
+    expect(pr.body).toMatchObject({ path: repo, number: 12, headSha });
+    expect(commands).toEqual([
+      [
+        "gh",
+        "pr",
+        "create",
+        "--draft",
+        "--head",
+        "topic",
+        "--title",
+        "Fix",
+        "--body-file",
+        "-",
+        "--base",
+        "main",
+      ],
+    ]);
+    git(repo, "checkout", "--detach");
+    expect((await push()).status).toBe(409);
+  });
+  it("derives isolated session and input authority from the host alone", async () => {
+    let trusted = false;
+    const spawner = fakeSpawner();
+    const pty = createPtyManager({
+      stateDir: temps.make(),
+      enableLocalOsSandbox: true,
+      spawners: { sandbox: { ...spawner, trustTier: "local_isolated_subscription" } },
+    });
+    cleanups.push(() => pty.close());
+    const { call, session } = await setup({ pty, localOwner: () => trusted });
+    const input = { ...session, mode: "sandbox" };
+    expect((await call("POST", "/sessions", { ...input, origin: "owner" })).status).toBe(400);
+    expect((await call("POST", "/sessions", input)).status).toBe(409);
+    trusted = true;
+    const { id } = (await call("POST", "/sessions", input)).body.session;
+    const write = () =>
+      call("POST", `/sessions/${id}/frame`, { kind: "input", sessionId: id, data: "go" });
+    expect((await write()).status).toBe(200);
+    trusted = false;
+    expect((await write()).status).toBe(409);
+    expect(spawner.last().written).toEqual(["go"]);
   });
 });

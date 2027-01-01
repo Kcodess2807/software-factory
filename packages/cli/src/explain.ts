@@ -30,6 +30,7 @@
 
 import { existsSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { type RunCreatedPayload, validate } from "@agentrail/contracts";
 import { DEFAULT_GATE_TIMEOUT_MS, digestOf } from "@agentrail/gates";
 import { directoryBlobStore, resolveVerifyPlan } from "@agentrail/verify";
 import type { FloorRaise } from "@agentrail/workflow";
@@ -44,13 +45,15 @@ import {
   type Role,
 } from "./effective.ts";
 import { EXPLAIN_EXIT, type ExplainArgs, RUN_ID } from "./explain-args.ts";
+import { refusal, refusalMessage } from "./findings.ts";
 import { loadFactoryConfig } from "./gate-config.ts";
 import { gitTop, readTreeAt, type TreeCopy } from "./git-config.ts";
-import { allEvents, openLog, type StoreRuntime } from "./ledger.ts";
+import type { StoreRuntime } from "./ledger.ts";
+import { diagnosticDirs, diagnosticStore } from "./replay.ts";
 import type { DocumentKind, Seams } from "./seams.ts";
 import { resolveDefaultStorePath } from "./store-path.ts";
-import { defaultStateDir } from "./up.ts";
 import { hasTemplate, isRec, type Rec, str } from "./util.ts";
+import { compileWorkspace } from "./validate.ts";
 import { findFactoryDir, loadWorkspace } from "./workspace.ts";
 
 export type Section =
@@ -549,52 +552,71 @@ export async function explain(args: ExplainArgs, rt: ExplainRuntime): Promise<nu
   let floors: FloorRaise[] | null = null;
   let params: Rec | undefined;
 
+  let agentRun = false;
   if (RUN_ID.test(args.subject)) {
-    const dir = args.stateDir
-      ? resolve(rt.cwd, args.stateDir)
-      : defaultStateDir(resolve(rt.cwd, args.dir ?? "."));
-    // Opening a store creates it; a run can only be in one that already exists.
-    if (!existsSync(resolveDefaultStorePath(dir))) {
-      rt.err(
-        `factory: no event store in ${dir}; a run is explained from the store \`factory up\` or \`factory gate run --state-dir\` wrote (pass --state-dir)\n`,
-      );
-      return EXPLAIN_EXIT.error;
-    }
-    let log: Awaited<ReturnType<typeof openLog>>;
-    try {
-      log = await openLog(rt, dir);
-    } catch (error) {
-      rt.err(`factory: cannot open the event store in ${dir}: ${String(error)}\n`);
-      return EXPLAIN_EXIT.error;
-    }
-    try {
-      for (const event of await allEvents(log.source)) {
-        if (
-          event.type === "gate.pass_started" &&
-          event.payload.runId === args.subject &&
-          baseSha === undefined
-        ) {
-          baseSha = event.payload.baseSha;
-        }
-        if (event.type !== "run.created" || event.payload.runId !== args.subject) continue;
-        const policy = event.payload.teamPolicy;
+    const dirs = diagnosticDirs(rt.cwd, args);
+    for (const dir of dirs) {
+      const path = resolveDefaultStorePath(dir);
+      if (!existsSync(path)) {
+        rt.err(
+          `factory: no event store in ${dir}; a run is explained from the store \`factory up\` or \`factory gate run --state-dir\` wrote (pass --state-dir)\n`,
+        );
+        return EXPLAIN_EXIT.error;
+      }
+      const opened = await diagnosticStore(rt.openStore, path);
+      if (!opened.ok) {
+        rt.err(refusalMessage("explain", path, opened, ", then run explain again"));
+        return EXPLAIN_EXIT.error;
+      }
+      try {
+        const created = await opened.store.transaction(async (tx) => {
+          let cursor: number | string = 0;
+          let run: RunCreatedPayload | undefined;
+          for (;;) {
+            const page = await tx.historyPage(cursor, 256);
+            for (const { event, position } of page) {
+              cursor = position;
+              if (
+                event.stream !== `run:${args.subject}` ||
+                (event.type !== "run.created" && event.type !== "gate.pass_started")
+              )
+                continue;
+              const parsed = validate("Event", event);
+              if (!parsed.ok) continue;
+              const e = parsed.value;
+              if (e.type === "run.created") run = e.payload;
+              if (e.type === "gate.pass_started" && run) {
+                if (e.payload.trigger === "verify_only") baseSha = e.payload.baseSha;
+                return run;
+              }
+            }
+            if (page.length < 256) return run;
+          }
+        });
+        if (!created) continue;
+        const policy = created.teamPolicy;
+        agentRun = created.initiator.kind !== "system" || created.initiator.id !== "verify";
         pin = {
-          id: event.payload.runId,
-          template: event.payload.template,
-          configDigest: event.payload.configDigest,
+          id: created.runId,
+          template: created.template,
+          configDigest: created.configDigest,
           teamPolicy: policy ? { version: policy.version, digest: policy.digest } : null,
         };
-        params = isRec(event.payload.params) ? event.payload.params : undefined;
+        params = isRec(created.params) ? created.params : undefined;
+      } catch (error) {
+        rt.err(refusalMessage("explain", path, refusal(error), ", then run explain again"));
+        return EXPLAIN_EXIT.error;
+      } finally {
+        await opened.store.close();
       }
-    } finally {
-      await log.close();
+      floors = await runConfigFloors(dir, pin.configDigest);
+      ref = `${pin.template.name}@${pin.template.version}`;
+      break;
     }
     if (!pin) {
-      rt.err(`factory: no run ${args.subject} in ${dir}\n`);
+      rt.err(`factory: no run ${args.subject} in ${dirs.join(" or ")}\n`);
       return EXPLAIN_EXIT.notFound;
     }
-    floors = await runConfigFloors(dir, pin.configDigest);
-    ref = `${pin.template.name}@${pin.template.version}`;
   }
 
   const found = findFactoryDir(args.dir, rt.cwd);
@@ -638,7 +660,13 @@ export async function explain(args: ExplainArgs, rt: ExplainRuntime): Promise<nu
     // The configuration digest covers the workflow, its gates and its runners. It is defined for
     // workflows the verify pipeline runs: one gate stage, in a directory that validates.
     const loaded = loadFactoryConfig(root, rt.seams);
-    if (loaded.ok && loaded.config) {
+    // Agent runs pin the entire compiled definition (including expanded gate
+    // stages), while verify-only runs pin just the merged spec at the base.
+    if (agentRun && pin) {
+      const compiled = await compileWorkspace(config.ws);
+      const workflow = compiled.ok && compiled.value.get(pin.template.name, pin.template.version);
+      if (workflow) explanation.digests.workflow = workflow.pin.digest;
+    } else if (loaded.ok && loaded.config) {
       const resolved = await resolveVerifyPlan(
         loaded.config,
         wf.version === null ? wf.name : `${wf.name}@${wf.version}`,

@@ -1,7 +1,12 @@
 /** Real windows for the window manager (../src/window-manager.ts), and the rules all pages obey. */
 import { app, BrowserWindow, screen, session, shell, type WebContents } from "electron";
 import { navigationPolicy } from "../src/bridge.ts";
-import type { DisplayInfo, WindowHost, WindowManager } from "../src/window-manager.ts";
+import {
+  type DisplayInfo,
+  safeRoute,
+  type WindowHost,
+  type WindowManager,
+} from "../src/window-manager.ts";
 
 /** No Node, no shared objects, an OS sandbox: a page has the preload's functions at most. */
 export const pagePreferences = (preload: string) => ({
@@ -22,10 +27,20 @@ const LOADING = (name: string, text: string) =>
 const hiddenLoginOrigins = new Map<number, string>();
 
 /** Applies to every page the app ever opens, whoever opens it. */
-export function guardPages(appOrigin: () => string | undefined) {
+export function guardPages(
+  appOrigin: () => string | undefined,
+  workspaceOrigin: () => string | undefined,
+) {
+  const originFor = (contents: WebContents) => {
+    const current = contents.getURL();
+    const local = workspaceOrigin();
+    return local && URL.canParse(current) && new URL(current).origin === local
+      ? local
+      : appOrigin();
+  };
   app.on("web-contents-created", (_event: unknown, contents: WebContents) => {
     const follow = (event: { preventDefault(): void }, url: string) => {
-      const origin = hiddenLoginOrigins.get(contents.id) ?? appOrigin();
+      const origin = hiddenLoginOrigins.get(contents.id) ?? originFor(contents);
       const policy = navigationPolicy(url, origin);
       if (policy === "allow") return;
       event.preventDefault();
@@ -38,7 +53,7 @@ export function guardPages(appOrigin: () => string | undefined) {
     contents.on("will-attach-webview", (event) => event.preventDefault());
     contents.setWindowOpenHandler(({ url }) => {
       if (hiddenLoginOrigins.has(contents.id)) return { action: "deny" };
-      const policy = navigationPolicy(url, appOrigin());
+      const policy = navigationPolicy(url, originFor(contents));
       if (policy === "browser") void shell.openExternal(url);
       // Our own pages open in the window manager's windows, through the bridge.
       return { action: "deny" };
@@ -48,7 +63,7 @@ export function guardPages(appOrigin: () => string | undefined) {
   const allowed = (permission: string, url: string) =>
     permission === "clipboard-sanitized-write" &&
     URL.canParse(url) &&
-    new URL(url).origin === appOrigin();
+    [appOrigin(), workspaceOrigin()].includes(new URL(url).origin);
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback) =>
     callback(allowed(permission, contents.getURL())),
   );
@@ -68,7 +83,7 @@ export function desktopWindows(options: {
   name: string;
   preload: string;
   /** The factory's address once its pages can be loaded. */
-  origin: () => string | undefined;
+  origin: (route: string) => string | undefined;
   manager: () => WindowManager;
   /** A page went away: end what it was following. */
   onPageGone: (contentsId: number) => void;
@@ -81,16 +96,16 @@ export function desktopWindows(options: {
     const window = open.get(id);
     if (!window || window.isDestroyed()) return;
     told.set(id, route);
-    const origin = options.origin();
+    const origin = options.origin(route);
     // A failed load shows Chromium's own error page; a navigation that replaced this one is fine.
     void window.loadURL(origin ? origin + route : LOADING(options.name, waiting)).catch(() => {});
   }
 
   function routeOf(url: string): string | undefined {
-    const origin = options.origin();
-    if (!origin || !URL.canParse(url)) return undefined;
+    if (!URL.canParse(url)) return undefined;
     const u = new URL(url);
-    return u.origin === origin ? u.pathname + u.search + u.hash : undefined;
+    if (u.origin !== options.origin("/") && u.origin !== options.origin("/workspace")) return;
+    return safeRoute(u.pathname + u.search + u.hash);
   }
 
   const host: WindowHost = {
@@ -119,6 +134,8 @@ export function desktopWindows(options: {
         if (!route) return;
         told.set(record.id, route);
         options.manager().navigated(record.id, route);
+        // SPA navigations do not emit will-navigate. Swap origins before granting local IPC.
+        if (new URL(url).origin !== options.origin(route)) load(record.id, route);
       };
       webContents.on("did-navigate", (_event, url) => {
         options.onPageGone(contentsId);
@@ -163,9 +180,11 @@ export function desktopWindows(options: {
       return undefined;
     },
     /** Loads every window again: the factory started, moved to another address, or let us in. */
-    reload(waiting?: string) {
-      for (const id of open.keys())
-        load(id, options.manager().get(id)?.route ?? told.get(id) ?? "/", waiting);
+    reload(waiting?: string, include: (route: string) => boolean = () => true) {
+      for (const id of open.keys()) {
+        const route = options.manager().get(id)?.route ?? told.get(id) ?? "/";
+        if (include(route)) load(id, route, waiting);
+      }
     },
     send(id: string, channel: string, payload: unknown) {
       const window = open.get(id);

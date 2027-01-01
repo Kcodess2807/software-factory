@@ -7,7 +7,7 @@
  *
  * apps/web declares the same shape in `src/workspace/desktop.ts`; change both together.
  */
-import type { PtyServerFrame } from "@agentrail/contracts";
+import type { DaemonRepoView, PtyServerFrame } from "@agentrail/contracts";
 import type { Mode } from "./config.ts";
 import type { DaemonReply, StreamState } from "./daemon-client.ts";
 import type { DaemonStatus } from "./daemon-supervisor.ts";
@@ -29,6 +29,7 @@ export const REQUESTS = [
   "daemon.unstream",
   "repos.list",
   "repos.add",
+  "repos.addRepoPath",
   "repos.allowDirectLocal",
   "hosted.signIn",
   "hosted.signOut",
@@ -69,7 +70,8 @@ export type DesktopState = {
   /** The window's tabs as it last reported them, to open them again after a restart. */
   tabs: WindowTab[];
   activeTabId?: string;
-  mode: Mode;
+  /** Remote coordinator windows and the local workspace can coexist. */
+  mode: Mode | "local";
   daemon: Omit<DaemonStatus, "url" | "pid">;
   hosted: { signedIn: boolean; email?: string; workspaceId?: string };
   updates: UpdaterState;
@@ -78,7 +80,7 @@ export type DesktopState = {
   keychain: { available: boolean; kind: string };
 };
 
-export type RepoView = { root: string; directLocal: boolean };
+export type RepoView = DaemonRepoView;
 
 export type BridgeResult<T = undefined> = { ok: true; value: T } | { ok: false; error: string };
 
@@ -116,6 +118,7 @@ export interface AgentrailDesktop {
     list(): Promise<RepoView[]>;
     /** Asks the person to choose a folder. */
     add(): Promise<BridgeResult<RepoView>>;
+    addRepoPath(path: string): Promise<BridgeResult<RepoView>>;
     /** Asks the person to allow agents to run in this repository without a sandbox. */
     allowDirectLocal(root: string): Promise<BridgeResult>;
   };
@@ -137,14 +140,14 @@ export interface AgentrailDesktop {
 export interface AgentrailPopover {
   model(): Promise<PopoverModel>;
   onModel(listener: (model: PopoverModel) => void): () => void;
-  open(route: string): Promise<BridgeResult>;
+  open(route?: string): Promise<BridgeResult>;
   launch(text: string): Promise<BridgeResult<{ runId: string }>>;
   switchHost(id: string): Promise<BridgeResult>;
   signIn(): Promise<BridgeResult>;
   quit(): Promise<BridgeResult>;
 }
 
-export type PageKind = "app" | "popover" | "sign-in" | "none";
+export type PageKind = "workspace" | "app" | "popover" | "sign-in" | "none";
 
 /**
  * Which of our pages a message came from. Only the top frame counts, and only on the exact
@@ -152,14 +155,22 @@ export type PageKind = "app" | "popover" | "sign-in" | "none";
  */
 export function pageKind(
   sender: { url: string; topFrame: boolean },
-  ours: { appOrigin?: string | undefined; popoverUrl: string; signInUrl: string },
+  ours: {
+    appOrigin?: string | undefined;
+    workspaceOrigin?: string | undefined;
+    popoverUrl: string;
+    signInUrl: string;
+  },
 ): PageKind {
   if (!sender.topFrame || !URL.canParse(sender.url)) return "none";
   const url = new URL(sender.url);
   const bare = url.href.split(/[?#]/)[0];
   if (bare === ours.popoverUrl) return "popover";
   if (bare === ours.signInUrl) return "sign-in";
-  return ours.appOrigin && url.origin === ours.appOrigin ? "app" : "none";
+  if (ours.appOrigin && url.origin === ours.appOrigin) return "app";
+  if (ours.workspaceOrigin && url.origin === ours.workspaceOrigin && url.pathname === "/workspace")
+    return "workspace";
+  return "none";
 }
 
 /**
@@ -168,7 +179,9 @@ export function pageKind(
  */
 export function mayRequest(page: PageKind, request: DesktopRequest, mode: Mode): boolean {
   if (page === "popover") return request.startsWith("popover.");
-  if (page !== "app" || request.startsWith("popover.")) return false;
+  if (request.startsWith("popover.")) return false;
+  if (page === "workspace") return mode === "remote";
+  if (page !== "app") return false;
   const local = mode === "solo" || mode === "coordinator" || mode === "replica";
   return local || !/^(?:daemon|repos)\./.test(request);
 }

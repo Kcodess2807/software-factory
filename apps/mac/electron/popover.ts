@@ -153,7 +153,7 @@ $("hosts").addEventListener("change", (event) => {
   select.blur();
 });
 $("sign-in").addEventListener("click", () => void api.signIn());
-$("open").addEventListener("click", () => void api.open("/"));
+$("open").addEventListener("click", () => void api.open());
 $("quit").addEventListener("click", () => void api.quit());
 window.addEventListener("focus", () => $("task").focus());
 

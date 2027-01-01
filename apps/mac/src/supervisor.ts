@@ -58,6 +58,8 @@ export interface SupervisorOptions {
   attachUrl?: string;
   /** Arguments after `up --port <n>`, such as ["--demo", "--web-dir", dir]. */
   args?: string[];
+  /** After a failed Solo initialization, serve the workspace without agents until reconnect. */
+  startupFallback?: { args: string[]; cwd: string; onFailure: (reason: string) => void };
   env?: Record<string, string | undefined>;
   cwd?: string;
   spawn?: Spawn;
@@ -73,13 +75,16 @@ export interface SupervisorOptions {
   maxBackoffMs?: number;
   /** A run at least this long resets the backoff (default 60 s). */
   stableMs?: number;
-  /** No "serving" line within this long counts as a failed start (default 20 s). */
+  /** No "serving" line within this long counts as a failed start (default 120 s). */
   startTimeoutMs?: number;
   /** After SIGTERM, wait this long before SIGKILL (default 5 s). */
   killTimeoutMs?: number;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => () => void;
 }
+
+// A cold CLI launch loads the workflow toolchain, then probes providers before listening.
+export const ENGINE_START_TIMEOUT_MS = 120_000;
 
 const SERVING = /^factory up: serving (http:\/\/127\.0\.0\.1:(\d+))\s*$/;
 const PORT_TAKEN = /already in use/;
@@ -151,7 +156,7 @@ export function superviseEngine(options: SupervisorOptions) {
   const minBackoff = options.minBackoffMs ?? 1000;
   const maxBackoff = options.maxBackoffMs ?? 30_000;
   const stableMs = options.stableMs ?? 60_000;
-  const startTimeoutMs = options.startTimeoutMs ?? 20_000;
+  const startTimeoutMs = options.startTimeoutMs ?? ENGINE_START_TIMEOUT_MS;
   const killTimeoutMs = options.killTimeoutMs ?? 5000;
 
   let status: EngineStatus = { state: "idle", restarts: 0 };
@@ -167,6 +172,18 @@ export function superviseEngine(options: SupervisorOptions) {
   let exited: Promise<void> = Promise.resolve();
   let protocol: EngineProtocol = options.legacy ? "legacy" : "ready-json";
   const parentPid = options.parentPid ?? process.pid;
+  let launchOptions: Pick<SupervisorOptions, "args" | "cwd"> = options;
+  let fallback = options.startupFallback;
+
+  function failedStart(reason: string) {
+    if (!fallback) return scheduleRestart();
+    const next = fallback;
+    fallback = undefined;
+    launchOptions = next;
+    log("[supervisor] Solo initialization failed. Starting the workspace without agents.");
+    launch();
+    next.onFailure(reason);
+  }
 
   const emit = (
     state: EngineState,
@@ -191,6 +208,7 @@ export function superviseEngine(options: SupervisorOptions) {
     }
     portTaken = false;
     let flagRefused = false;
+    let reason = "";
     const startedWith = protocol;
     const args = [
       ...options.command.slice(1),
@@ -198,18 +216,21 @@ export function superviseEngine(options: SupervisorOptions) {
       "--port",
       String(port),
       ...(startedWith === "ready-json" ? ["--ready-json", "--parent-pid", String(parentPid)] : []),
-      ...(options.args ?? []),
+      ...(launchOptions.args ?? []),
     ];
     log(`[supervisor] starting: ${options.command[0]} ${args.join(" ")}`);
     startedAt = now();
     let ready = false;
     let current: ChildLike;
     try {
-      current = spawn(options.command[0] as string, args, { env: options.env, cwd: options.cwd });
+      current = spawn(options.command[0] as string, args, {
+        env: options.env,
+        cwd: launchOptions.cwd,
+      });
     } catch (error) {
       log(`[supervisor] spawn failed: ${String(error)}`);
       lastExit = { code: null, signal: null, at: now() };
-      scheduleRestart();
+      failedStart(String(error));
       return;
     }
     child = current;
@@ -220,6 +241,7 @@ export function superviseEngine(options: SupervisorOptions) {
     });
     const cancelStartTimeout = setTimer(() => {
       if (ready || child !== current) return;
+      reason = "The engine took too long to start.";
       log(`[supervisor] no ready line after ${startTimeoutMs} ms; stopping it`);
       current.kill("SIGKILL");
     }, startTimeoutMs);
@@ -229,6 +251,8 @@ export function superviseEngine(options: SupervisorOptions) {
       const r = parseReady(line);
       if (!r) return;
       ready = true;
+      // Only initial setup can fall back. A crash must restart the same agent engine.
+      fallback = undefined;
       cancelStartTimeout();
       port = r.port;
       emit("running", {
@@ -239,6 +263,9 @@ export function superviseEngine(options: SupervisorOptions) {
     });
     const err = lines((line) => {
       log(`[engine:err] ${line}`);
+      // Keep the final CLI diagnostic, not a YAML excerpt or caret printed below it.
+      const message = line.trim();
+      if (!ready && (!reason || message.startsWith("factory up:"))) reason = message;
       if (PORT_TAKEN.test(line)) portTaken = true;
       if (!ready && startedWith === "ready-json" && NEW_FLAG_UNKNOWN.test(line)) flagRefused = true;
     });
@@ -266,6 +293,7 @@ export function superviseEngine(options: SupervisorOptions) {
       }
       // Its port went to someone else: take any free one.
       if (portTaken) port = 0;
+      if (!ready && !portTaken) return failedStart(reason);
       if (ready && now() - startedAt >= stableMs) failures = 0;
       scheduleRestart();
     });
@@ -319,6 +347,35 @@ export function superviseEngine(options: SupervisorOptions) {
 }
 
 export type EngineSupervisor = ReturnType<typeof superviseEngine>;
+
+/** A reconnect reads the latest connection settings once the previous engine has exited. */
+export function replaceableEngine(create: () => Pick<EngineSupervisor, "start" | "stop">) {
+  let current = create();
+  let restarting: Promise<void> | undefined;
+  let quitting = false;
+  async function replace() {
+    try {
+      await current.stop();
+      if (quitting) return;
+      current = create();
+      current.start();
+    } finally {
+      restarting = undefined;
+    }
+  }
+  return {
+    start: () => current.start(),
+    reconnect() {
+      if (quitting) return Promise.resolve();
+      restarting ??= replace();
+      return restarting;
+    },
+    stop() {
+      quitting = true;
+      return restarting ?? current.stop();
+    },
+  };
+}
 
 /** `Spawn` over node:child_process (Bun implements it too). */
 export const nodeSpawn: Spawn = (command, args, options) => {

@@ -1,41 +1,49 @@
 import { describe, expect, it } from "vitest";
-import { AD_HOC, machOKind, parseSubmission, signArgs } from "../scripts/sign.ts";
+import { parseSubmission, signingOptions } from "../scripts/sign.ts";
 
-const DEVELOPER_ID = "Developer ID Application: Test Owner (TESTTEAM00)";
-
-function machO(filetype: number): Buffer {
-  const head = Buffer.alloc(16);
-  head.writeUInt32LE(0xfeedfacf, 0);
-  head.writeUInt32LE(filetype, 12);
-  return head;
-}
-
-describe("signArgs", () => {
-  it("hardens and timestamps an executable for a Developer ID, with the JIT entitlements", () => {
-    const args = signArgs(DEVELOPER_ID, "/app/bun", { identifier: "co.agentrail.factory" });
-    expect(args).toContain("--timestamp");
-    expect(args.join(" ")).toContain("--options runtime");
-    expect(args.join(" ")).toContain("entitlements.plist");
-    expect(args.slice(-3)).toEqual(["--identifier", "co.agentrail.factory", "/app/bun"]);
+describe("Electron signing", () => {
+  it("never discovers a signing identity for a local build", () => {
+    expect(signingOptions({}).args).toEqual(["-c.mac.identity=-", "-c.mac.notarize=false"]);
   });
 
-  it("gives a library no entitlements", () => {
-    const args = signArgs(DEVELOPER_ID, "/app/lib.dylib", { library: true });
-    expect(args).toContain("--timestamp");
-    expect(args).not.toContain("--entitlements");
+  it("requires a complete identity and notarization profile for release", () => {
+    const CSC_NAME = "Example (TESTTEAM00)";
+    const APPLE_KEYCHAIN_PROFILE = "test-profile";
+    expect(() => signingOptions({ CSC_NAME })).toThrow();
+    expect(() => signingOptions({ APPLE_KEYCHAIN_PROFILE })).toThrow();
+    expect(() => signingOptions({ CSC_NAME: "-", APPLE_KEYCHAIN_PROFILE })).toThrow();
+    expect(signingOptions({ CSC_NAME, APPLE_KEYCHAIN_PROFILE })).toEqual({
+      args: ["-c.forceCodeSigning=true"],
+      profile: APPLE_KEYCHAIN_PROFILE,
+    });
   });
 
-  it("leaves an ad-hoc signature plain", () => {
-    expect(signArgs(AD_HOC, "/app")).toEqual(["--force", "--sign", "-", "/app"]);
-  });
-});
-
-describe("machOKind", () => {
-  it("tells executables, libraries and other files apart", () => {
-    expect(machOKind(machO(2))).toBe("executable");
-    expect(machOKind(machO(6))).toBe("library");
-    expect(machOKind(Buffer.from("#!/bin/sh\necho hello\n"))).toBeUndefined();
-    expect(machOKind(Buffer.alloc(3))).toBeUndefined();
+  it("never treats blank, partial, or legacy release settings as an ad-hoc build", () => {
+    for (const key of [
+      "CSC_NAME",
+      "APPLE_KEYCHAIN_PROFILE",
+      "APPLE_TEAM_ID",
+      "APPLE_API_KEY",
+      "APPLE_ID",
+      "APPLE_APP_SPECIFIC_PASSWORD",
+      "CSC_LINK",
+      "CSC_KEY_PASSWORD",
+      "AGENTRAIL_UPDATE_MANIFEST_URL",
+      "AGENTRAIL_UPDATE_PUBLIC_KEY",
+      "ELECTROBUN_DEVELOPER_ID",
+      "MAC_NOTARY_PROFILE",
+    ]) {
+      expect(() => signingOptions({ [key]: "test-value" })).toThrow();
+      expect(() => signingOptions({ [key]: "" })).toThrow();
+    }
+    expect(() => signingOptions({ CSC_NAME: "  ", APPLE_KEYCHAIN_PROFILE: "" })).toThrow();
+    expect(() =>
+      signingOptions({
+        CSC_NAME: "Example",
+        APPLE_KEYCHAIN_PROFILE: "profile",
+        MAC_NOTARY_PROFILE: "old",
+      }),
+    ).toThrow();
   });
 });
 

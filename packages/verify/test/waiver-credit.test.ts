@@ -160,11 +160,11 @@ describe("a waiver keeps its credit through the real gate runner (P2-R1c 2)", ()
     expect((await t.checkLog()).matches).toBe(true);
   });
 
-  it("still refuses it when the waived required limit only errored", async () => {
+  it("blocks the pass itself when a waived required limit errored", async () => {
     const { t, runId } = await waivedRun("error");
     const v = await t.view(runId);
-    expect(Object.values(v.passes).at(-1)?.outcome).toBe("satisfied");
-    expect(v.current).toMatchObject({ kind: "blocked", reason: "policy_denied" });
+    expect(Object.values(v.passes).at(-1)?.outcome).toBe("error");
+    expect(v.current).toMatchObject({ kind: "blocked", reason: "gate_error" });
     expect(t.effectors.calls.filter((c) => c.stage.id === "open_pr")).toHaveLength(0);
   });
 });

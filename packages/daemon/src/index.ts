@@ -1,3 +1,4 @@
+export { spawnOsSandboxBackend } from "./os-sandbox.ts";
 export {
   createPairingHost,
   type DeviceLink,

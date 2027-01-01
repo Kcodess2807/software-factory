@@ -6,11 +6,55 @@ import { API_ROUTES } from "@agentrail/contracts";
 import { describe, expect, it } from "vitest";
 import {
   type ChildLike,
+  ENGINE_START_TIMEOUT_MS,
   type EngineStatus,
   parseReady,
+  replaceableEngine,
   type Spawn,
   superviseEngine,
 } from "../src/supervisor.ts";
+
+describe("replacing the desktop engine", () => {
+  it("coalesces overlapping reconnects and starts only the latest configuration", async () => {
+    const events: string[] = [];
+    let project = "one";
+    const engine = replaceableEngine(() => {
+      const name = project;
+      return {
+        start() {
+          events.push(`start ${name}`);
+        },
+        async stop() {
+          events.push(`stop ${name}`);
+        },
+      };
+    });
+    engine.start();
+    project = "two";
+    const first = engine.reconnect();
+    project = "three";
+    await Promise.all([first, engine.reconnect()]);
+    await engine.stop();
+    expect(events).toEqual(["start one", "stop one", "start three", "stop three"]);
+  });
+
+  it("does not launch a replacement if the app quits during the stop", async () => {
+    let starts = 0;
+    let stops = 0;
+    const engine = replaceableEngine(() => ({
+      start() {
+        starts++;
+      },
+      async stop() {
+        stops++;
+      },
+    }));
+    engine.start();
+    await Promise.all([engine.reconnect(), engine.stop()]);
+    await engine.reconnect();
+    expect([starts, stops]).toEqual([1, 1]);
+  });
+});
 
 /** A manual clock for the supervisor's timers. */
 function fakeClock() {
@@ -105,6 +149,55 @@ function setup(extra: Partial<Parameters<typeof superviseEngine>[0]> = {}) {
 const NEW = ["--ready-json", "--parent-pid", "4242"];
 const READY = (port: number, version = "0.4.0") =>
   `${JSON.stringify({ event: "ready", url: `http://127.0.0.1:${port}`, port, version })}\n`;
+
+it("falls back once on Solo initialization failure and keeps the workspace supervised", () => {
+  const failures: string[] = [];
+  const { sup, children, clock, last } = setup({
+    args: ["--agents", "--local"],
+    startupFallback: {
+      args: ["--state-dir", "/state"],
+      cwd: "/support",
+      onFailure: (reason) => failures.push(reason),
+    },
+  });
+  sup.start();
+  children[0]?.printErr("factory up: max_cost_usd is set without a fallback price\n");
+  children[0]?.printErr(
+    "factory up: cannot read .factory/factory.yaml: invalid sequence\n\ntest: [a,b\n\n^\n",
+  );
+  children[0]?.exit(1);
+  expect(failures).toEqual(["factory up: cannot read .factory/factory.yaml: invalid sequence"]);
+  expect(children[1]?.args).toEqual(["up", "--port", "0", ...NEW, "--state-dir", "/state"]);
+  children[1]?.print(READY(5123));
+  expect(last().state).toBe("running");
+  children[1]?.exit(1);
+  clock.advance(1000);
+  expect(children[2]?.args).not.toContain("--agents");
+  expect(failures).toHaveLength(1);
+});
+
+it("keeps retrying with agents if a restart fails after Solo was ready", () => {
+  const failures: string[] = [];
+  const { sup, children, clock, last } = setup({
+    args: ["--agents", "--local"],
+    startupFallback: {
+      args: ["--state-dir", "/state"],
+      cwd: "/support",
+      onFailure: (reason) => failures.push(reason),
+    },
+  });
+  sup.start();
+  children[0]?.print(READY(5123));
+  children[0]?.exit(1);
+  clock.advance(1000);
+  children[1]?.exit(1);
+  expect(last()).toMatchObject({ state: "restarting", retryInMs: 2000 });
+  clock.advance(2000);
+  expect(children[2]?.args).toEqual(["up", "--port", "5123", ...NEW, "--agents", "--local"]);
+  children[2]?.print(READY(5123));
+  expect(last().state).toBe("running");
+  expect(failures).toEqual([]);
+});
 
 describe("parseReady", () => {
   it("reads the JSON ready line and the old serving line", () => {
@@ -415,39 +508,43 @@ function waitUntil(pred: () => boolean, logs: string[], ms = 15_000) {
 describe("superviseEngine with the real factory up", () => {
   const bin = join(import.meta.dirname, "..", "..", "..", "packages", "cli", "src", "bin.ts");
 
-  it("reads the JSON ready line, and the engine exits by itself when its parent dies", async () => {
-    // Stands in for the app: the engine's --parent-pid. Killed without any cleanup.
-    const parent = spawnProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-      stdio: "ignore",
-    });
-    const dir = mkdtempSync(join(tmpdir(), "sf-p1-27-sup-"));
-    const statuses: EngineStatus[] = [];
-    const logs: string[] = [];
-    const sup = superviseEngine({
-      command: [process.execPath, bin],
-      args: ["--demo"],
-      cwd: dir,
-      parentPid: parent.pid as number,
-      // Long enough that the test sees the exit before any restart.
-      minBackoffMs: 60_000,
-      onStatus: (s) => statuses.push(s),
-      log: (l) => logs.push(l),
-    });
-    try {
-      sup.start();
-      await waitUntil(() => sup.status.state === "running", logs);
-      expect(sup.status).toMatchObject({ protocol: "ready-json" });
-      expect(sup.status.version).toMatch(/^\d+\.\d+\.\d+/);
-      const res = await fetch(`${sup.status.url}${API_ROUTES.runs}`);
-      expect(res.status).toBe(200);
-      parent.kill("SIGKILL");
-      await waitUntil(() => sup.status.state === "restarting", logs);
-      expect(sup.status.lastExit).toMatchObject({ code: 0 });
-      expect(logs.some((l) => l.includes(`parent process ${parent.pid} exited`))).toBe(true);
-    } finally {
-      parent.kill("SIGKILL");
-      await sup.stop();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, 40_000);
+  it(
+    "reads the JSON ready line, and the engine exits by itself when its parent dies",
+    async () => {
+      // Stands in for the app: the engine's --parent-pid. Killed without any cleanup.
+      const parent = spawnProcess(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        stdio: "ignore",
+      });
+      const dir = mkdtempSync(join(tmpdir(), "sf-p1-27-sup-"));
+      const statuses: EngineStatus[] = [];
+      const logs: string[] = [];
+      const sup = superviseEngine({
+        command: [process.execPath, bin],
+        args: ["--demo"],
+        cwd: dir,
+        parentPid: parent.pid as number,
+        // Long enough that the test sees the exit before any restart.
+        minBackoffMs: 60_000,
+        onStatus: (s) => statuses.push(s),
+        log: (l) => logs.push(l),
+      });
+      try {
+        sup.start();
+        await waitUntil(() => sup.status.state === "running", logs, ENGINE_START_TIMEOUT_MS);
+        expect(sup.status).toMatchObject({ protocol: "ready-json" });
+        expect(sup.status.version).toMatch(/^\d+\.\d+\.\d+/);
+        const res = await fetch(`${sup.status.url}${API_ROUTES.runs}`);
+        expect(res.status).toBe(200);
+        parent.kill("SIGKILL");
+        await waitUntil(() => sup.status.state === "restarting", logs);
+        expect(sup.status.lastExit).toMatchObject({ code: 0 });
+        expect(logs.some((l) => l.includes(`parent process ${parent.pid} exited`))).toBe(true);
+      } finally {
+        parent.kill("SIGKILL");
+        await sup.stop();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    ENGINE_START_TIMEOUT_MS + 25_000,
+  );
 });

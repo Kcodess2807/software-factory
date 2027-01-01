@@ -11,7 +11,6 @@
 import type {
   Actor,
   EvidenceCard,
-  GateResultRecordedPayload,
   GateRow,
   Principal,
   RunStatus,
@@ -33,6 +32,7 @@ import {
   type GatePassSummary,
   type GateWaiver,
   type InconclusiveResolution,
+  isMandatory,
   type ResolvedGate,
   runGatePass,
 } from "@agentrail/gates";
@@ -62,6 +62,7 @@ import type { VerifyFact, VerifyLog } from "./log.ts";
 import { countReopens, localPeriod } from "./periods.ts";
 import { resolveVerifyPlan, type VerifyPlan } from "./resolve.ts";
 import {
+  effectiveOutcome,
   FINAL,
   type LoggedPass,
   PASS_KEY_HEX,
@@ -545,7 +546,7 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
           outcome: "canceled",
           error: {
             code: result.error.kind,
-            message: result.error.message.slice(0, 500) || "stopped",
+            message: result.error.message || "stopped",
           },
         }),
       ]);
@@ -642,7 +643,10 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
               : {
                   error: {
                     code: outcome === "error" ? "gate_error" : "gate_failed",
-                    message: `Stopped at ${stoppedAt ?? "a gate"}.`,
+                    message:
+                      stoppedAt && pass.results.get(stoppedAt)?.summary
+                        ? `${stoppedAt}: ${pass.results.get(stoppedAt)?.summary}`
+                        : `Stopped at ${stoppedAt ?? "a gate"}.`,
                   },
                 }),
           }),
@@ -840,63 +844,6 @@ export function createPullRequestVerifier(deps: PullRequestVerifierDeps): Verify
   }
 }
 
-function isMandatory(enforcement: string) {
-  return enforcement === "soft_mandatory" || enforcement === "hard_mandatory";
-}
-
-/**
- * Whether one gate of a pass cleared, from that pass's own recorded result (`gate.result_recorded`
- * under its `passId`, never another pass's row on the same artifact). A waiver clears only a
- * `soft_mandatory` gate, as the gate engine applies waivers (packages/gates/src/engine.ts).
- */
-function resultCleared(
-  gate: string,
-  result: GateResultRecordedPayload | undefined,
-  enforcement: string,
-  waived: ReadonlySet<string>,
-  resolved: ReadonlyMap<string, InconclusiveResolution["resolution"]>,
-) {
-  if (!isMandatory(enforcement)) return true;
-  if (result === undefined) return false;
-  if (result.result === "pass") return true;
-  if (result.result === "inconclusive" && resolved.get(gate) === "pass") return true;
-  return enforcement === "soft_mandatory" && waived.has(gate);
-}
-
-/**
- * Re-derives pass clearance from the pass's own recorded results, waivers and inconclusive
- * resolutions when it reports `satisfied`. Judges only the pass's recorded plan (falling back to
- * `pass.gates` on pre-plan logs) and fails closed to `error` on any failed or missing mandatory
- * gate. `rows` (artifact-wide, for the card) are never read here: a passing row from an earlier
- * pass on the same artifact must not clear a gate this pass did not record.
- */
-function effectiveOutcome(
-  recorded: GatePassOutcome,
-  pass: Pick<LoggedPass, "plan" | "gates" | "artifactHash" | "results">,
-  waivers: readonly GateWaiver[] = [],
-  resolutions: readonly InconclusiveResolution[] = [],
-): { outcome: GatePassOutcome; mismatchGate?: string } {
-  if (recorded !== "satisfied") return { outcome: recorded };
-  const waived = new Set(
-    waivers
-      .filter((w) => w.artifactHash === pass.artifactHash && w.reason.trim() !== "")
-      .map((w) => w.gate),
-  );
-  const resolved = new Map<string, InconclusiveResolution["resolution"]>();
-  for (const r of resolutions) {
-    if (r.artifactHash === pass.artifactHash) resolved.set(r.gate, r.resolution);
-  }
-  const recordedPlan: ReadonlyArray<{ gate: string; enforcement?: string }> =
-    pass.plan.length > 0 ? pass.plan : pass.gates.map((gate) => ({ gate }));
-  for (const entry of recordedPlan) {
-    const result = pass.results.get(entry.gate);
-    const enforcement = entry.enforcement ?? result?.enforcement ?? "hard_mandatory";
-    if (!resultCleared(entry.gate, result, enforcement, waived, resolved))
-      return { outcome: "error", mismatchGate: entry.gate };
-  }
-  return { outcome: recorded };
-}
-
 /** The run's next status once a pass is over (docs/phase-1/plan.md, Wave 2 decisions). */
 function settlement(
   recordedOutcome: GatePassOutcome,
@@ -938,7 +885,7 @@ function settlement(
       return {
         to: "blocked" as const,
         reason: "gate_failed",
-        detail: `${why}.`.slice(0, 500),
+        detail: `${why}.`,
         blocked: { gate },
         waiting: { owner: who.requester, deadline: who.deadline },
       };
@@ -946,7 +893,7 @@ function settlement(
       return {
         to: "blocked" as const,
         reason: "gate_error",
-        detail: `${why} (the gate itself failed; the workflow maintainer owns it).`.slice(0, 500),
+        detail: `${why} (the gate itself failed; the workflow maintainer owns it).`,
         blocked: { gate },
         waiting: { owner: who.maintainers, deadline: who.deadline },
       };
@@ -954,7 +901,7 @@ function settlement(
       return {
         to: "awaiting_input" as const,
         reason: "gate_inconclusive",
-        detail: `${why}: a person decides.`.slice(0, 500),
+        detail: `${why}: a person decides.`,
         waiting: { owner: who.maintainers, deadline: who.deadline },
       };
   }

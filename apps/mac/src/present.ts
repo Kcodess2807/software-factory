@@ -70,8 +70,7 @@ export interface Notice {
 
 /**
  * The one notification for the items a snapshot added: the item itself when there is one, a
- * summary that opens the inbox when there are several. The app shows one notification at a time
- * (the click handler can't tell which one was clicked; see shell/src/bun/notification-click.ts).
+ * summary that opens the inbox when there are several.
  */
 export function noticeFor(added: readonly InboxItem[]): Notice | undefined {
   const [first] = added;

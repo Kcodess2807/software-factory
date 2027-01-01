@@ -41,7 +41,7 @@ import {
   memoryEvidenceSink,
   resolveVerifyPlan,
 } from "@agentrail/verify";
-import { BASELINE_EXIT, type BaselineArgs } from "./baseline-args.ts";
+import { BASELINE_EXIT, BASELINE_USAGE, type BaselineArgs } from "./baseline-args.ts";
 import { defaultSeams } from "./defaults.ts";
 import { detectStack } from "./detect.ts";
 import { allowDirect, loadFactoryConfig } from "./gate-config.ts";
@@ -473,6 +473,10 @@ export function exitCodeOf(r: BaselineResult): number {
 }
 
 export async function baselineCommand(args: BaselineArgs, rt: BaselineRuntime): Promise<number> {
+  if (args.help) {
+    rt.out(BASELINE_USAGE);
+    return BASELINE_EXIT.ready;
+  }
   const result = await runBaseline(args, rt);
   if (typeof result === "string") {
     rt.err(`factory: ${result}\n`);

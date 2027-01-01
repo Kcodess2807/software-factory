@@ -1,32 +1,10 @@
 {
-  "avatar": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/avatar.tsx",
-        "sha256": "860343add045d1275eea1a2024d6119756e6f69e3aa562606191503d77c26875"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
   "badge": {
     "tier": "free",
     "files": [
       {
         "path": "src/components/ui/badge.tsx",
         "sha256": "d08ed5ce421b57d2aeee7c7863d6d10f5b65defc0f91b0297fc2ccd21d2b7244"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
-  "breadcrumb": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/breadcrumb.tsx",
-        "sha256": "5a0d21c34027dde4bd1e07962d5afdb0bbd47d57b00521d4f902558d2087a5f3"
       }
     ],
     "dependencies": [],
@@ -87,28 +65,6 @@
     "dependencies": [],
     "registryDependencies": []
   },
-  "context-menu": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/context-menu.tsx",
-        "sha256": "bcaa9ad15bc53524b8845594fece53c2fdad6e67bac8ef4c2f282642597ef775"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
-  "decision-inbox": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/decision-inbox.tsx",
-        "sha256": "2ace7c51a22611b4ef581a8d5598973e75ee25b616a1f83a8900aa410a2d32fe"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
   "dialog": {
     "tier": "free",
     "files": [
@@ -120,56 +76,12 @@
     "dependencies": [],
     "registryDependencies": []
   },
-  "dropdown-menu": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/dropdown-menu.tsx",
-        "sha256": "75428e1899a95ef218ec253d4273fe9b1bb512c05e006e4f771bc70d8c1165a8"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
   "empty-state": {
     "tier": "free",
     "files": [
       {
         "path": "src/components/ui/empty-state.tsx",
         "sha256": "425c9c03937cbb1d289cc1632958f4b94e018bcdb9de2c980b60968ff929793f"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
-  "filter-menu": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/filter-menu.tsx",
-        "sha256": "e84e29eab1cd3e46a6a3ce61a1bd77798cef536ac2d5aaf641a2cf7c82d9ce6e"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
-  "form-field": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/form-field.tsx",
-        "sha256": "2ff9984013f76b2dc7250ce6285d7e194d4b0f801974469f023c79b99d988d71"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
-  "hover-card": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/hover-card.tsx",
-        "sha256": "ab71189ee9171cf372376e864a5417c17454dda83c0a9371633bd52539b2301d"
       }
     ],
     "dependencies": [],
@@ -197,67 +109,12 @@
     "dependencies": [],
     "registryDependencies": []
   },
-  "notification-stack": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/notification-stack.tsx",
-        "sha256": "b5136de9b6a800d534ba5d0f9e928273bf9a230d4b358f484f8c4e71ed250551"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
-  "pagination": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/pagination.tsx",
-        "sha256": "c01b75849cbc2f71e966448723d085fe75e1819f89da83b1aece6daf593a852e"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
-  "popover": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/popover.tsx",
-        "sha256": "a31e284aeb0c783b569425eeb087aa542415256d8d98bff4c9417701ba7d72ee"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
-  "profile-menu": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/profile-menu.tsx",
-        "sha256": "c78c375eed2c4a5d50e94195a3817ff370547ff2ea0967a42af82ad2e49fa173"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
   "resizable": {
     "tier": "free",
     "files": [
       {
         "path": "src/components/ui/resizable.tsx",
         "sha256": "81446094762dccb6eaf2fd1e981bc19e1897efae2d5d331a86f154bf3ace7d90"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
-  "scroll-area": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/scroll-area.tsx",
-        "sha256": "c56e5f0046718a6d6c97ac89a5b932be92b03052da822f4a4f3c5538c1139de7"
       }
     ],
     "dependencies": [],
@@ -280,17 +137,6 @@
       {
         "path": "src/components/ui/select.tsx",
         "sha256": "9caad90bfa8e9f6d6ef1f544d81486cef0f9ef427c48c1e3da34295ce5faca09"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
-  "separator": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/separator.tsx",
-        "sha256": "65c0f129115f0e95421fd62be17451b20d82e80199d81a2bd6d7e597c7c60acd"
       }
     ],
     "dependencies": [],
@@ -368,17 +214,6 @@
       {
         "path": "src/components/ui/toggle-group.tsx",
         "sha256": "1ddf35a0ed451bfcf2c53715d0dcb90ac15321f32db8d3b369534743c3e045d1"
-      }
-    ],
-    "dependencies": [],
-    "registryDependencies": []
-  },
-  "tool-call-card": {
-    "tier": "free",
-    "files": [
-      {
-        "path": "src/components/ui/tool-call-card.tsx",
-        "sha256": "91ab651c72b613be544e2b2e83b557e2f522c9a6c458d05ade85365086865766"
       }
     ],
     "dependencies": [],

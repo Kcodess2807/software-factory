@@ -23,6 +23,8 @@ import type {
   ConfigApplyRequest,
   ConfigApplyResponse,
   ConfigFileResponse,
+  ConfigRehearseRequest,
+  ConfigRehearseResponse,
   ConfigTestFilterRequest,
   ConfigTestFilterResponse,
   ConfigValidateRequest,
@@ -37,6 +39,7 @@ import type {
   NodeSummary,
   NodesResponse,
   NodeView,
+  PatchSelectionResult,
   PruneResourcesRequest,
   PruneResourcesResponse,
   QuickCommandsResponse,
@@ -50,7 +53,7 @@ import type {
   WorkItemsResponse,
 } from "@agentrail/contracts";
 import { MOBILE_WORKSPACE_HEADER } from "@agentrail/contracts";
-import { API_ROUTES as ROUTES } from "@agentrail/contracts/api";
+import { API_PREFIX, API_ROUTES as ROUTES } from "@agentrail/contracts/api";
 import { accessMessage, isAccessError, viewerOf } from "../model/access.ts";
 import type { RunEvent } from "../model/events.ts";
 import { asSessionEvent } from "../model/session.ts";
@@ -73,14 +76,10 @@ import type {
   Result,
   RunAction,
   Unsubscribe,
+  WorkspaceClient,
 } from "./client.ts";
 import { NO_TEAM, NOT_AVAILABLE } from "./client.ts";
-import {
-  CONFIG_REHEARSE_ROUTE,
-  type ConfigRehearseRequest,
-  type ConfigRehearseResponse,
-  type ConfigTreeWithRevision,
-} from "./config-rehearse.ts";
+import { CONFIG_REHEARSE_ROUTE, type ConfigTreeWithRevision } from "./config-rehearse.ts";
 import {
   principalsOf,
   principalsOfDetail,
@@ -184,17 +183,18 @@ export type HttpClientOptions = {
   backoff?: Backoff;
 };
 
-export type HttpClient = FactoryClient & {
-  /** Closes every open stream */
-  close(): void;
-  /**
-   * The refusal that ended this browser's access, once a request got one (`refusalOf`): the
-   * session was lost, or the node stopped serving. Undefined while access holds. The app shows
-   * the refused page in place of everything it showed, and the client closes its streams.
-   */
-  refusal(): AccessError | undefined;
-  subscribeRefusal(listener: (access: AccessError) => void): Unsubscribe;
-};
+export type HttpClient = FactoryClient &
+  WorkspaceClient & {
+    /** Closes every open stream */
+    close(): void;
+    /**
+     * The refusal that ended this browser's access, once a request got one (`refusalOf`): the
+     * session was lost, or the node stopped serving. Undefined while access holds. The app shows
+     * the refused page in place of everything it showed, and the client closes its streams.
+     */
+    refusal(): AccessError | undefined;
+    subscribeRefusal(listener: (access: AccessError) => void): Unsubscribe;
+  };
 
 /** A non-2xx answer or a body of the wrong shape. */
 export class ApiFailure extends Error {
@@ -653,6 +653,33 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     return { ok: false, error: text };
   }
 
+  async function jsonRequest<T>(
+    path: string,
+    method: "POST" | "PUT" | "GET" = "GET",
+    body?: unknown,
+  ): Promise<Result<T>> {
+    try {
+      const res = await fetchFn(url(path), {
+        method,
+        headers: {
+          accept: "application/json",
+          ...(body === undefined ? {} : { "content-type": "application/json" }),
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      const data = await readJson(res);
+      if (!res.ok)
+        return {
+          ok: false,
+          status: res.status,
+          error: errorText(data, res.status),
+          ...(isObject(data) && isRefusal(data.code) ? { code: data.code } : {}),
+        };
+      return { ok: true, value: data as T };
+    } catch (e) {
+      return failure(e);
+    }
+  }
   const teamHttp = createTeamHttp({
     fetch: fetchFn,
     url,
@@ -750,6 +777,8 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       if (!capabilities.decide) return { ok: false, error: NOT_AVAILABLE };
       const mapped = toDecideRequest(input);
       if (!mapped.ok) return mapped;
+      if (mapped.request.kind === "decide" && input.diffComments)
+        mapped.request.diffComments = input.diffComments;
       return sendAction(input.runId, mapped.request);
     },
     // No route: every decision carries its own approval id and bindings
@@ -765,6 +794,8 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
         };
       const mapped = toActionRequest(action);
       if (!mapped.ok) return mapped;
+      if (mapped.request.kind === "guide" && action.kind === "guide" && action.diffComments)
+        mapped.request.diffComments = action.diffComments;
       return sendAction(runId, mapped.request);
     },
     async listWorkItems() {
@@ -877,7 +908,26 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       refusalListeners.add(listener);
       return () => refusalListeners.delete(listener);
     },
+    getPatchDiff: (id) => jsonRequest(withId(ROUTES.patchSelection, id)),
+    async patchSelection(request) {
+      const result = await jsonRequest<PatchSelectionResult>(
+        withId(ROUTES.patchSelection, request.reviewed.runId),
+        "POST",
+        request,
+      );
+      return result.ok ? result.value : result;
+    },
+    getCiSteward: (id) => jsonRequest(withId(ROUTES.ciSteward, id)),
+    actCiSteward: (id, request) => jsonRequest(withId(ROUTES.ciSteward, id), "POST", request),
+    getAwayMode: (repo) => jsonRequest(ROUTES.awayMode + "?repo=" + encodeURIComponent(repo)),
+    putAwayMode: (policy) => jsonRequest(ROUTES.awayMode, "PUT", policy),
+    resolveSources: (request) => jsonRequest(ROUTES.sourceResolve, "POST", request),
     configStudio: {
+      getWorktreeConfig: () => jsonRequest(ROUTES.worktreeConfig),
+      putWorktreeConfig: (request) => jsonRequest(ROUTES.worktreeConfig, "PUT", request),
+      init: () => jsonRequest(API_PREFIX + "/config/init", "POST", {}),
+      importSymphony: (workflowMarkdown) =>
+        jsonRequest(API_PREFIX + "/config/import-symphony", "POST", { workflowMarkdown }),
       async tree() {
         try {
           const res = await fetchFn(url(ROUTES.configTree), {
@@ -926,19 +976,8 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
           return failure(e);
         }
       },
-      async apply(req: ConfigApplyRequest) {
-        try {
-          const res = await fetchFn(url(ROUTES.configApply), {
-            method: "POST",
-            headers: { accept: "application/json", "content-type": "application/json" },
-            body: JSON.stringify(req),
-          });
-          if (!res.ok) return { ok: false, error: await readHttpErr(res) };
-          return { ok: true, value: (await res.json()) as ConfigApplyResponse };
-        } catch (e) {
-          return failure(e);
-        }
-      },
+      apply: (req: ConfigApplyRequest) =>
+        jsonRequest<ConfigApplyResponse>(ROUTES.configApply, "POST", req),
       async rehearse(req: ConfigRehearseRequest) {
         try {
           const res = await fetchFn(url(CONFIG_REHEARSE_ROUTE), {

@@ -8,6 +8,8 @@ import {
   createSessionsController,
   type DesktopBackend,
   filterSessions,
+  fromDesktopSession,
+  MODE_LABELS,
   segmentCounts,
 } from "../src/sessions/controller.ts";
 import { createSessionDetail } from "../src/sessions/detail.ts";
@@ -222,6 +224,35 @@ async function fleet(runs: RunSummary[] = [run("r_one", "running")]) {
 }
 
 describe("unified session list", () => {
+  it("keeps desktop connection mode separate from the reported execution tier", () => {
+    const host = { hostId: "h_desk", hostName: "Desk", connected: true };
+    const legacy = fromDesktopSession(terminalView("s_old"), host);
+    expect(legacy.mode).toBe("direct_local");
+    expect(legacy).not.toHaveProperty("trustTier");
+    for (const [mode, trustTier, display] of [
+      ["sandbox", "governed", "sandbox"],
+      ["sandbox", "local_isolated_subscription", "local_isolated_subscription"],
+      ["local_byos", "direct_local", "direct_local"],
+      ["ssh", "cloud_microvm", "ssh"],
+    ] as const) {
+      const view = terminalView("s_1", { mode, trustTier });
+      const session = fromDesktopSession(view, host);
+      expect(session).toMatchObject({ mode: display, trustTier });
+      if (trustTier === "local_isolated_subscription")
+        expect(MODE_LABELS[session.mode]).toBe("Isolated subscription");
+    }
+  });
+
+  it("drops invalid paired-host tiers and never labels unknown modes as isolated", () => {
+    const host = { hostId: "h_desk", hostName: "Desk", connected: true };
+    const unknown = JSON.parse('{"mode":"future","trustTier":"invalid"}');
+    const session = fromDesktopSession(terminalView("s_future", unknown), host);
+    expect(session).not.toHaveProperty("trustTier");
+    expect(MODE_LABELS[session.mode]).toBe("Unknown mode");
+    const direct = terminalView("s_direct", { trustTier: "local_isolated_subscription" });
+    expect(fromDesktopSession(direct, host).mode).toBe("direct_local");
+  });
+
   it("merges hosted runs and desktop terminals into segments per host", async () => {
     const { desk, feed } = await fleet([
       run("r_one", "running"),

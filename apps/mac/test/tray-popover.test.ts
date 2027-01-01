@@ -63,7 +63,7 @@ describe("popoverModel", () => {
       sessions: [
         session("s_idle", "idle"),
         session("s_done", "exited"),
-        session("s_run", "running", { mode: "sandbox" }),
+        session("s_run", "running", { mode: "sandbox", trustTier: "governed" }),
         session("s_ask", "waiting_input", { unreadCount: 3, queuedPrompts: 1 }),
       ],
     });
@@ -234,4 +234,17 @@ describe("popoverBounds", () => {
       popoverBounds({ x: 700, y: 0, width: 40, height: 24 }, { ...area, height: 400 }, size).height,
     ).toBe(386);
   });
+});
+
+it("distinguishes OS-isolated subscriptions from governed sessions using daemon trust", () => {
+  const m = model({
+    sessions: [
+      session("a", "running", { mode: "sandbox", trustTier: "local_isolated_subscription" }),
+      session("b", "running", { mode: "sandbox" }),
+    ],
+  });
+  expect(m.sessions.items.map((s) => s.modeLabel)).toEqual([
+    "Local Subscription (OS Sandbox)",
+    "Sandbox",
+  ]);
 });

@@ -1,6 +1,6 @@
 /** Repositories with their worktrees, sessions and active runs, and what can be done to each. */
 import type { DaemonPtySessionView } from "@agentrail/contracts";
-import { useId, useState } from "react";
+import { Fragment, useId, useState } from "react";
 import { RunStateBadge } from "../components/bits.tsx";
 import { Badge } from "../components/ui/badge.tsx";
 import { Button } from "../components/ui/button.tsx";
@@ -12,7 +12,9 @@ import {
   MODE_TEXT,
   type RepoGroup,
   STATUS_TEXT,
+  sessionTrust,
   syncText,
+  TRUST_TEXT,
   unreadLabel,
   type WorktreeRow,
 } from "./model.ts";
@@ -43,6 +45,7 @@ export type SidebarProps = {
       worktreePath: string;
       profile: LaunchProfile;
       title: string;
+      mode: RepoGroup["launch"];
     }) => Promise<Outcome>;
     onOpenSession: (session: DaemonPtySessionView) => void;
   };
@@ -82,7 +85,8 @@ export function WorktreeSidebar({ groups, local, onOpenRun, selected }: SidebarP
           </header>
           {local && group.root && !group.directLocal && (
             <p className="ws-repo__note">
-              Terminals are off here. They run on this computer as you, not in a sandbox.{" "}
+              Sessions start isolated here, if this computer offers that. Terminals without a
+              sandbox run as you and are off.{" "}
               <button
                 type="button"
                 className="ws-link"
@@ -119,6 +123,16 @@ export function WorktreeSidebar({ groups, local, onOpenRun, selected }: SidebarP
         />
       )}
     </nav>
+  );
+}
+
+/** How far what runs here can be trusted, as recorded. */
+function TrustBadge({ of }: { of: NonNullable<WorktreeRow["trust"]> }) {
+  const { label, detail } = sessionTrust(of);
+  return (
+    <span className="ws-mode" data-mode={of.mode} data-trust={of.trustTier} title={detail}>
+      {label}
+    </span>
   );
 }
 
@@ -163,11 +177,7 @@ function WorktreeItem({
             {sync}
           </span>
         )}
-        {row.mode && (
-          <span className="ws-mode" data-mode={row.mode} title={MODE_TEXT[row.mode].detail}>
-            {MODE_TEXT[row.mode].label}
-          </span>
-        )}
+        {row.trust && <TrustBadge of={row.trust} />}
       </div>
       <div className="ws-tree__facts">
         {status && row.changes > 0 && (
@@ -191,58 +201,66 @@ function WorktreeItem({
       </div>
       {row.run && <RunLine run={row.run} onOpenRun={onOpenRun} selected={selected} />}
       {row.sessions.map((session) => (
-        <button
-          key={session.id}
-          type="button"
-          className="ws-item"
-          aria-current={selected === session.id || undefined}
-          onClick={() => local?.onOpenSession(session)}
-        >
-          <span className="ws-dot" data-status={session.status} aria-hidden="true" />
-          <span className="ws-item__title">{session.title}</span>
-          <span className="sf-muted">{STATUS_TEXT[session.status]}</span>
-          {unreadLabel(session.unreadCount) && (
-            <Badge tone="info" aria-label={`${session.unreadCount} unread`}>
-              {unreadLabel(session.unreadCount)}
-            </Badge>
+        <Fragment key={session.id}>
+          <button
+            type="button"
+            className="ws-item"
+            aria-current={selected === session.id || undefined}
+            onClick={() => local?.onOpenSession(session)}
+          >
+            <span className="ws-dot" data-status={session.status} aria-hidden="true" />
+            <span className="ws-item__title">{session.title}</span>
+            <span className="sf-muted">{STATUS_TEXT[session.status]}</span>
+            {unreadLabel(session.unreadCount) && (
+              <Badge tone="info" aria-label={`${session.unreadCount} unread`}>
+                {unreadLabel(session.unreadCount)}
+              </Badge>
+            )}
+          </button>
+          {/* The badge above speaks for the first session. One that is trusted differently says so. */}
+          {(!row.trust || sessionTrust(session).label !== sessionTrust(row.trust).label) && (
+            <div className="ws-tree__facts">
+              <TrustBadge of={session} />
+            </div>
           )}
-        </button>
+        </Fragment>
       ))}
       {local && group.root && (
         <div className="ws-tree__actions">
-          {group.directLocal && (
-            <>
-              <select
-                aria-label={`Program to start in ${row.name}`}
-                value={profile}
-                onChange={(e) => setProfile(e.target.value as LaunchProfile)}
-              >
-                {PROFILES.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={busy}
-                title={MODE_TEXT.local_byos.detail}
-                onClick={() =>
-                  void act(
-                    local.onLaunch({
-                      repoRoot: group.root as string,
-                      worktreePath: worktree.path,
-                      profile,
-                      title: PROFILES.find((p) => p.id === profile)?.label ?? profile,
-                    }),
-                  )
-                }
-              >
-                Start
-              </Button>
-            </>
-          )}
+          <select
+            aria-label={`Program to start in ${row.name}`}
+            value={profile}
+            onChange={(e) => setProfile(e.target.value as LaunchProfile)}
+          >
+            {PROFILES.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            title={
+              group.launch === "sandbox"
+                ? TRUST_TEXT.local_isolated_subscription.detail
+                : MODE_TEXT.local_byos.detail
+            }
+            onClick={() =>
+              void act(
+                local.onLaunch({
+                  repoRoot: group.root as string,
+                  worktreePath: worktree.path,
+                  profile,
+                  mode: group.launch,
+                  title: PROFILES.find((p) => p.id === profile)?.label ?? profile,
+                }),
+              )
+            }
+          >
+            {group.launch === "sandbox" ? "Start isolated" : "Start"}
+          </Button>
           {!worktree.main && (
             <Button
               size="sm"

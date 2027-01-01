@@ -152,7 +152,7 @@ describe("factory init", () => {
           expect(has(`agents/${agent}.md`)).toBe(mode === "full");
         if (mode !== "full") return;
 
-        // The agent workflow compiles as the engine compiles it: the overlay on the built-in
+        // The agent workflow compiles as the engine compiles it: a copy of the built-in
         // template, with this repository's gates on implement, and the three agents.
         const compiled = await compileRepo(repo);
         if (!compiled.ok) throw new Error(JSON.stringify(compiled.error, null, 2));
@@ -160,8 +160,8 @@ describe("factory init", () => {
         expect(dev?.pin.version).toBe(2);
         expect(dev?.source).toEqual({
           file: ".factory/workflows/dev.issue-to-pr.yaml",
-          extends: "dev.issue-to-pr@1",
         });
+        expect(dev?.definition.spec.gates).toBeUndefined();
         expect(Object.keys(dev?.agents ?? {}).sort()).toEqual(["implement", "plan", "triage"]);
         const implement = dev?.definition.spec.stages.find((s) => s.id === "implement");
         const gates = implement && "gates" in implement ? (implement.gates ?? []) : [];
@@ -247,7 +247,7 @@ describe("factory init", () => {
     );
   });
 
-  it("writes the issue intake, an overlay on dev.issue-to-pr@1 and the default agents", async () => {
+  it("writes the issue intake, a standalone dev.issue-to-pr and the default agents", async () => {
     const repo = repoOf(GO_REPO);
     const out = await runAsync(["init"], {
       cwd: repo.dir,
@@ -262,6 +262,7 @@ describe("factory init", () => {
       "gates/diff_limits.yaml",
       "gates/fail_to_pass.yaml",
       "gates/lint.yaml",
+      "gates/post_merge_ci.yaml",
       "gates/protected_paths.yaml",
       "gates/secret_scan.yaml",
       "gates/tests.yaml",
@@ -269,6 +270,7 @@ describe("factory init", () => {
       "policy/protected-paths.txt",
       "runners/default.yaml",
       "workflows/dev.issue-to-pr.yaml",
+      "workflows/verify.precheck.yaml",
       "workflows/verify.pull-request.yaml",
     ]);
     const factory = read(repo, ".factory/factory.yaml");
@@ -279,14 +281,13 @@ describe("factory init", () => {
     expect(factory).toContain("workflow: dev.issue-to-pr");
     expect(factory).toContain("type: github.pull_request");
     expect(factory).toContain("harness: claude-code");
-    // The run's limits are in the overlay: a workflow's defaults override factory.yaml's, and the
-    // template sets all three, so a limits line in factory.yaml would never apply.
     expect(factory).not.toContain("limits:");
     const dev = read(repo, ".factory/workflows/dev.issue-to-pr.yaml");
-    expect(dev).toContain(
-      "  defaults:\n    limits: { max_cost_usd: 15, max_minutes: 60, max_gate_retries: 2 }\n",
-    );
-    expect(dev).toContain("extends: dev.issue-to-pr@1");
+    expect(dev).toContain("max_minutes: 45");
+    expect(dev).toContain("max_gate_retries: 2");
+    expect(dev).not.toContain("extends:");
+    expect(out.stdout).toContain("docker image inspect");
+    expect(out.stdout).toContain("--workflow verify.precheck");
     expect(dev).toContain("version: 2");
     expect(dev).toContain("        - tests\n        - typecheck\n        - lint\n");
     expect(read(repo, ".factory/runners/default.yaml")).toContain('test: "go test ./..."');
@@ -870,7 +871,34 @@ spec: { kind: command, run: "{{ runner.verify_commands.test_python }}", timeout:
     }
   });
 
-  it("keeps `factory baseline --isolation local` passing after init: setup is a no-op without the image", async () => {
+  for (const pm of ["bun", "npm"]) {
+    it(`installs locked ${pm} workspaces in the generated local runner without lifecycle scripts`, async () => {
+      const repo = repoOf({
+        "package.json": JSON.stringify({
+          name: "fixture",
+          ...(pm === "npm" && { packageManager: "npm@10.0.0" }),
+          workspaces: ["child"],
+          dependencies: { "fixture-child": pm === "bun" ? "workspace:*" : "*" },
+          scripts: { postinstall: "touch lifecycle-ran", test: "sh ./check.sh" },
+        }),
+        "child/package.json": JSON.stringify({ name: "fixture-child", version: "0.0.1" }),
+        "check.sh": "test -f node_modules/fixture-child/package.json && test ! -e lifecycle-ran\n",
+      });
+      const flags = pm === "bun" ? ["--lockfile-only"] : ["--package-lock-only", "--offline"];
+      execFileSync(pm, ["install", "--ignore-scripts", ...flags], { cwd: repo.dir, stdio: "pipe" });
+      if (pm === "npm") repo.write({ "yarn.lock": "# left over from a migration\n" });
+      expect((await initFull(repo, "--no-editor")).code).toBe(0);
+      repo.init();
+      repo.commit("init");
+      const out = await runAsync(["baseline", "--isolation", "local", "--json"], { cwd: repo.dir });
+      expect(out.code, out.stderr || out.stdout).toBe(BASELINE_EXIT.ready);
+      expect(JSON.parse(out.stdout).gates).toContainEqual(
+        expect.objectContaining({ gate: "tests", result: "pass" }),
+      );
+    }, 30_000);
+  }
+
+  it("keeps local baseline passing without a lockfile or dependencies", async () => {
     for (const files of [NPM_NO_DEPS_REPO, BUN_NO_DEPS_REPO]) {
       const repo = repoOf(files);
       expect(init(repo, "--verify-only").code).toBe(0);

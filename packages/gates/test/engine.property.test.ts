@@ -143,6 +143,8 @@ function model(gates: Scripted[]) {
     if (result === "pass") return "passed";
     if (g.enforcement === "shadow") return "recorded";
     if (g.enforcement === "advisory") return "advisory";
+    const final = recorded(g.first) === "error" ? g.second : g.first;
+    if (result === "error" || final === "hang") return "blocks";
     return g.enforcement === "soft_mandatory" && g.waived ? "waived" : "blocks";
   };
   const ran = new Set<number>();

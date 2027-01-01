@@ -96,7 +96,7 @@ export type GatePassRunnerDeps = {
 
 const fail = <T>(code: string, message: string): Result<T> => ({
   ok: false,
-  error: { code, message: message.slice(0, 500) || code },
+  error: { code, message: message || code },
 });
 
 function rerunCache(

@@ -5,13 +5,20 @@
  * verification, so the next events continue the lifecycle and owed work is found (VER-01).
  */
 import type {
+  Enforcement,
   FactoryEvent,
   GatePassStartedPayload,
   GateResultRecordedPayload,
   RunStatus,
   StageInstance,
 } from "@agentrail/contracts";
-import type { GatePassOutcome, GateWaiver, InconclusiveResolution } from "@agentrail/gates";
+import {
+  type GatePassOutcome,
+  type GateWaiver,
+  type InconclusiveResolution,
+  isMandatory,
+  timedOutFailure,
+} from "@agentrail/gates";
 
 export const FINAL: ReadonlySet<RunStatus> = new Set([
   "succeeded",
@@ -161,13 +168,26 @@ export function runStateOf(events: readonly FactoryEvent[]): RunState {
         state.history.push(pass);
         break;
       }
-      case "gate.result_recorded":
-        byId.get(e.payload.passId)?.results.set(e.payload.gate, e.payload);
+      case "gate.result_recorded": {
+        const pass = byId.get(e.payload.passId);
+        if (
+          pass &&
+          !pass.completed &&
+          pass.artifactHash === e.payload.artifactHash &&
+          sameStage(e.payload.stage, pass.stage) &&
+          pass.baseSha === e.payload.baseSha
+        )
+          pass.results.set(e.payload.gate, e.payload);
         break;
+      }
       case "gate.pass_completed": {
         state.verified.set(e.payload.artifactHash, e.payload.outcome);
         const pass = byId.get(e.payload.passId);
-        if (pass)
+        if (
+          pass &&
+          pass.artifactHash === e.payload.artifactHash &&
+          sameStage(e.payload.stage, pass.stage)
+        )
           pass.completed = {
             outcome: e.payload.outcome,
             ...(e.payload.stoppedAt === undefined ? {} : { stoppedAt: e.payload.stoppedAt }),
@@ -208,4 +228,70 @@ export function reusablePass(
   return state.history.findLast(
     (p) => p.completed !== undefined && p.artifactHash === artifactHash && p.key === key,
   );
+}
+
+/**
+ * Whether one gate of a pass cleared, from that pass's own recorded result (`gate.result_recorded`
+ * under its `passId`, never another pass's row on the same artifact). A waiver clears only a
+ * `soft_mandatory` gate, as the gate engine applies waivers (packages/gates/src/engine.ts).
+ */
+function resultCleared(
+  gate: string,
+  result: GateResultRecordedPayload | undefined,
+  enforcement: Enforcement,
+  waived: ReadonlySet<string>,
+  resolved: ReadonlyMap<string, InconclusiveResolution["resolution"]>,
+) {
+  if (!isMandatory(enforcement)) return true;
+  if (
+    !result ||
+    result.enforcement !== enforcement ||
+    result.result === "error" ||
+    timedOutFailure(gate, result.kind, result)
+  )
+    return false;
+  if (result.result === "pass") return true;
+  if (result.result === "inconclusive" && resolved.get(gate) === "pass") return true;
+  return enforcement === "soft_mandatory" && waived.has(gate);
+}
+
+/**
+ * Re-derives pass clearance from the pass's own recorded results, waivers and inconclusive
+ * resolutions when it reports `satisfied`. Judges only the pass's recorded plan (falling back to
+ * `pass.gates` on pre-plan logs) and fails closed to `error` on any failed or missing mandatory
+ * gate. `rows` (artifact-wide, for the card) are never read here: a passing row from an earlier
+ * pass on the same artifact must not clear a gate this pass did not record.
+ */
+export function effectiveOutcome(
+  recorded: GatePassOutcome,
+  pass: Pick<LoggedPass, "plan" | "gates" | "artifactHash" | "results">,
+  waivers: readonly GateWaiver[] = [],
+  resolutions: readonly InconclusiveResolution[] = [],
+): { outcome: GatePassOutcome; mismatchGate?: string } {
+  if (recorded !== "satisfied") return { outcome: recorded };
+  const waived = new Set(
+    waivers
+      .filter((w) => w.artifactHash === pass.artifactHash && w.reason.trim() !== "")
+      .map((w) => w.gate),
+  );
+  const resolved = new Map<string, InconclusiveResolution["resolution"]>();
+  for (const r of resolutions) {
+    if (r.artifactHash === pass.artifactHash) resolved.set(r.gate, r.resolution);
+  }
+  const plan = new Map(pass.plan.map((entry) => [entry.gate, entry]));
+  if (!pass.gates.length) return { outcome: "error", mismatchGate: "verify" };
+  for (const gate of new Set([...pass.gates, ...plan.keys(), ...pass.results.keys()])) {
+    const entry = plan.get(gate);
+    const result = pass.results.get(gate);
+    const enforcement = entry?.enforcement ?? result?.enforcement ?? "hard_mandatory";
+    if (
+      (pass.plan.length && !entry) ||
+      (entry &&
+        result &&
+        (entry.kind !== result.kind || entry.enforcement !== result.enforcement)) ||
+      !resultCleared(gate, result, enforcement, waived, resolved)
+    )
+      return { outcome: "error", mismatchGate: gate };
+  }
+  return { outcome: recorded };
 }

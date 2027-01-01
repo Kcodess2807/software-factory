@@ -1,6 +1,6 @@
 /**
  * Downloads the free (MIT) affectUI items listed in affectui.json into src/components/ui and
- * records them in affectui.lock.json. Paid affectUI Pro items are refused: this repository is
+ * records them in affectui.lock.json. Paid registry items are refused: this repository is
  * Apache-2.0, and `bun run ui:check` fails if Pro code comes back.
  *
  *   bun run affectui:pull            # everything in affectui.json
@@ -36,7 +36,7 @@ const npmDeps = new Set<string>();
 const failures: string[] = [];
 
 function slugOf(dep: string): string {
-  // Registry dependencies may be names, "@affectui/name" or full URLs to <name>.json.
+  // Registry dependencies may be names, scoped names or full URLs to <name>.json.
   const m = /([a-z0-9-]+)(?:\.json)?$/.exec(dep.replace(/\/$/, ""));
   return m?.[1] ?? dep;
 }
@@ -51,7 +51,7 @@ async function fetchItem(slug: string): Promise<RegistryItem | undefined> {
   if (res.ok) return (await res.json()) as RegistryItem;
   failures.push(
     res.status === 401
-      ? `${slug}: affectUI Pro item, not allowed in this repository; write our own instead`
+      ? `${slug}: paid registry item, not allowed in this repository; write our own instead`
       : `${slug}: HTTP ${res.status}`,
   );
   return undefined;

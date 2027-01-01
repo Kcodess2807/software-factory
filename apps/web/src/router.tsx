@@ -2,18 +2,49 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  Navigate,
   type RouteComponent,
 } from "@tanstack/react-router";
 import { lazy } from "react";
-import { Loading, Skeleton } from "@/components/ui/skeleton";
-import { gated } from "@/screens/Gated";
-import { InboxScreen } from "@/screens/InboxScreen";
-import { RUN_TABS, type RunTab } from "@/screens/run/tabs.ts";
-import { Shell } from "@/shell/Shell";
+import {
+  type ApprovalHashDrawerProps,
+  type StudioTab,
+  WORKSPACE_TABS,
+  type WorkspaceTab,
+} from "./components/factory/index.tsx";
+import { Loading, Skeleton } from "./components/ui/skeleton.tsx";
+import { FactoryLayout } from "./screens/factory/FactoryLayout.tsx";
+import { StartScreen, ThreadsScreen } from "./screens/factory/ThreadsScreen.tsx";
+import { gated } from "./screens/Gated.tsx";
 import type { OrgAuditProps } from "./screens/OrgAuditScreen.tsx";
+import { RUN_TABS, type RunTab } from "./screens/run/tabs.ts";
 import { parseSearch } from "./workspace/model.ts";
 
-// Keep the Inbox eager and load other screens only when their route renders.
+// Keep the frame and the first page eager, and load other screens only when their route renders.
+const FleetScreen = lazy(() =>
+  import("./screens/factory/FleetScreen.tsx").then((m) => ({ default: m.FleetScreen })),
+);
+const GuardrailsScreen = lazy(() =>
+  import("./screens/factory/GuardrailsScreen.tsx").then((m) => ({ default: m.GuardrailsScreen })),
+);
+const NeedsScreen = lazy(() =>
+  import("./screens/factory/NeedsScreen.tsx").then((m) => ({ default: m.NeedsScreen })),
+);
+const PullsScreen = lazy(() =>
+  import("./screens/factory/PullsScreen.tsx").then((m) => ({ default: m.PullsScreen })),
+);
+const RunScreen = lazy(() =>
+  import("./screens/factory/RunScreen.tsx").then((m) => ({ default: m.RunScreen })),
+);
+const SchedulesScreen = lazy(() =>
+  import("./screens/factory/FleetScreen.tsx").then((m) => ({ default: m.SchedulesScreen })),
+);
+const SettingsScreen = lazy(() =>
+  import("./screens/factory/SettingsScreen.tsx").then((m) => ({ default: m.SettingsScreen })),
+);
+const SetupScreen = lazy(() =>
+  import("./screens/factory/SetupScreen.tsx").then((m) => ({ default: m.SetupScreen })),
+);
 const BenchmarksScreen = lazy(() =>
   import("./screens/BenchmarksScreen.tsx").then((m) => ({ default: m.BenchmarksScreen })),
 );
@@ -56,16 +87,12 @@ const PlanReviewScreen = lazy(() =>
 const ReviewQueueScreen = lazy(() =>
   import("./screens/ReviewQueueScreen.tsx").then((m) => ({ default: m.ReviewQueueScreen })),
 );
-const RunDetailScreen = lazy(() =>
-  import("./screens/RunDetailScreen.tsx").then((m) => ({ default: m.RunDetailScreen })),
-);
 const RunnersScreen = lazy(() =>
   import("./screens/SettingsScreens.tsx").then((m) => ({ default: m.RunnersScreen })),
 );
 const RunsScreen = lazy(() =>
   import("./screens/RunsScreen.tsx").then((m) => ({ default: m.RunsScreen })),
 );
-const WorkspaceSetupScreen = lazy(() => import("./hosted/WorkspaceSetupScreen.tsx"));
 const TeamPolicyScreen = lazy(() =>
   import("./screens/TeamPolicyScreen.tsx").then((m) => ({ default: m.TeamPolicyScreen })),
 );
@@ -86,12 +113,70 @@ const OperatorScreen = lazy(() =>
   import("./phase4/OperatorScreen.tsx").then((m) => ({ default: m.OperatorScreen })),
 );
 
-const rootRoute = createRootRoute({ component: Shell });
+type InboxTab = ApprovalHashDrawerProps["tab"];
+const INBOX_TABS = ["approvals", "blocked", "permissions"] as const satisfies readonly InboxTab[];
+const STUDIO_TABS = [
+  "environment",
+  "yaml",
+  "prompts",
+  "usage",
+] as const satisfies readonly StudioTab[];
 
-const inboxRoute = createRoute({
+const rootRoute = createRootRoute({ component: FactoryLayout });
+
+const startRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/",
-  component: InboxScreen,
+  component: StartScreen,
+});
+
+const isId = (v: unknown): v is string =>
+  typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(v);
+const oneOf = <T extends string>(all: readonly T[], v: unknown): T | undefined =>
+  all.find((x) => x === v);
+
+/** What needs a person. `run` leads to that run's row; `item` is the row itself. */
+const inboxRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/inbox",
+  validateSearch: (s: Record<string, unknown>): { run?: string; item?: string; tab?: InboxTab } => {
+    const tab = oneOf(INBOX_TABS, s.tab);
+    return {
+      ...(isId(s.run) ? { run: s.run } : {}),
+      ...(typeof s.item === "string" && s.item.length <= 256 ? { item: s.item } : {}),
+      ...(tab ? { tab } : {}),
+    };
+  },
+  component: NeedsScreen,
+});
+
+const pullsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/prs",
+  validateSearch: (s: Record<string, unknown>): { tab?: "queue" | "radar" } => {
+    const tab = oneOf(["queue", "radar"] as const, s.tab);
+    return tab ? { tab } : {};
+  },
+  component: PullsScreen,
+});
+
+const setupRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/setup",
+  validateSearch: (
+    s: Record<string, unknown>,
+  ): { tab?: StudioTab; tool?: string; from?: string } => {
+    const tab = oneOf(STUDIO_TABS, s.tab);
+    return {
+      ...(tab ? { tab } : {}),
+      ...(isId(s.tool) ? { tool: s.tool } : {}),
+      ...(isId(s.from) ? { from: s.from } : {}),
+    };
+  },
+  component: function Setup() {
+    const { tab = "environment", tool, from } = setupRoute.useSearch();
+    return <SetupScreen tab={tab} tool={tool} from={from} />;
+  },
 });
 
 const runsRoute = createRoute({
@@ -102,14 +187,29 @@ const runsRoute = createRoute({
   component: RunsScreen,
 });
 
+/**
+ * One run. `view` is one of its five views, and `review` an approval or `artifact` a text over it. `tab` opens the
+ * older detail page, which links from the desktop app, notifications and bookmarks name.
+ */
 const runRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/runs/$runId",
-  validateSearch: (s: Record<string, unknown>): { tab?: RunTab } =>
-    typeof s.tab === "string" && (RUN_TABS as readonly string[]).includes(s.tab)
-      ? { tab: s.tab as RunTab }
-      : {},
-  component: RunDetailScreen,
+  validateSearch: (
+    s: Record<string, unknown>,
+  ): { tab?: RunTab; view?: WorkspaceTab; review?: string; artifact?: string } => {
+    const tab = oneOf(RUN_TABS, s.tab);
+    if (tab) return { tab };
+    const view = oneOf(
+      WORKSPACE_TABS.map((t) => t.id),
+      s.view,
+    );
+    return {
+      ...(view ? { view } : {}),
+      ...(isId(s.review) ? { review: s.review } : {}),
+      ...(isId(s.artifact) ? { artifact: s.artifact } : {}),
+    };
+  },
+  component: RunScreen,
 });
 
 /** Plan review is its own screen (§8): the plan, line comments, and a decision bound to its hash. */
@@ -166,13 +266,17 @@ const orgAuditRoute = createRoute({
 const configRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/config",
-  validateSearch: (s: Record<string, unknown>): { promote?: string } =>
-    typeof s.promote === "string" && s.promote.length > 0 && s.promote.length <= 200
+  // The form for model routers, and taking over a benchmark's winner, stay on the older page
+  validateSearch: (s: Record<string, unknown>): { promote?: string; view?: "routers" } => ({
+    ...(typeof s.promote === "string" && s.promote.length > 0 && s.promote.length <= 200
       ? { promote: s.promote }
-      : {},
+      : {}),
+    ...(s.view === "routers" ? { view: "routers" } : {}),
+  }),
   component: function ConfigStudio() {
-    const { promote } = configRoute.useSearch();
-    return <ConfigStudioScreen {...(promote ? { promote } : {})} />;
+    const { promote, view } = configRoute.useSearch();
+    if (promote || view) return <ConfigStudioScreen {...(promote ? { promote } : {})} />;
+    return <SetupScreen tab="yaml" />;
   },
 });
 
@@ -204,7 +308,16 @@ const workspaceRoute = createRoute({
 });
 
 const routeTree = rootRoute.addChildren([
+  startRoute,
+  page("/threads", ThreadsScreen),
   inboxRoute,
+  pullsRoute,
+  page("/pulls", () => <Navigate to="/prs" replace />),
+  page("/fleet", FleetScreen),
+  page("/schedules", SchedulesScreen),
+  page("/guardrails", GuardrailsScreen),
+  setupRoute,
+  page("/settings", SettingsScreen),
   runsRoute,
   runRoute,
   planRoute,
@@ -220,7 +333,6 @@ const routeTree = rootRoute.addChildren([
   page("/insights", gated(InsightsScreen, "ledger", "Insights")),
   page("/runners", gated(RunnersScreen, "catalog", "Runners")),
   connectionsRoute,
-  page("/setup", WorkspaceSetupScreen),
   // Phase 2, team mode (each screen says so in solo mode)
   page("/team", TeamScreen),
   page("/nodes", NodesScreen),

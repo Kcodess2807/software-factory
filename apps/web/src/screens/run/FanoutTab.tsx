@@ -275,11 +275,11 @@ function BranchComparePanel({
             onChange={(e) => setLeftId(e.target.value)}
             style={{
               padding: "0.25rem 0.5rem",
-              borderRadius: "var(--radius)",
-              border: "1px solid var(--border)",
-              background: "var(--background)",
-              color: "var(--foreground)",
-              fontFamily: "var(--font-mono)",
+              borderRadius: "var(--sf-radius)",
+              border: "1px solid var(--sf-border)",
+              background: "var(--sf-tray)",
+              color: "var(--sf-ink)",
+              fontFamily: "var(--sf-mono)",
             }}
           >
             {candidates.map((c) => (
@@ -300,11 +300,11 @@ function BranchComparePanel({
             onChange={(e) => setRightId(e.target.value)}
             style={{
               padding: "0.25rem 0.5rem",
-              borderRadius: "var(--radius)",
-              border: "1px solid var(--border)",
-              background: "var(--background)",
-              color: "var(--foreground)",
-              fontFamily: "var(--font-mono)",
+              borderRadius: "var(--sf-radius)",
+              border: "1px solid var(--sf-border)",
+              background: "var(--sf-tray)",
+              color: "var(--sf-ink)",
+              fontFamily: "var(--sf-mono)",
             }}
           >
             {candidates.map((c) => (

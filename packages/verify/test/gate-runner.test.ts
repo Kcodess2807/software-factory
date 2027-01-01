@@ -636,9 +636,10 @@ describe("createGatePassRunner", () => {
   it("answers an unknown gate, an unreadable change and a cancel with errors", async () => {
     const f = await forge(repo);
     const h = harness(repo);
-    expect(await h.runner.run(request(f, ["nope"]), new AbortController().signal)).toMatchObject({
+    const missing = "nope".repeat(150);
+    expect(await h.runner.run(request(f, [missing]), new AbortController().signal)).toMatchObject({
       ok: false,
-      error: { code: "gate_config" },
+      error: { code: "gate_config", message: `gate ${missing} is not in the run's configuration` },
     });
     const gone = { ...f, git: { ...f.git, headSha: "e".repeat(40) } };
     expect(

@@ -3,7 +3,13 @@
  *
  * Pure TypeScript: no React Native imports.
  */
-import type { DaemonPtySessionView, RunSummary } from "@agentrail/contracts";
+import {
+  type DaemonPtySessionView,
+  type DaemonSessionMode,
+  type DaemonTrustTier,
+  isDaemonTrustTier,
+  type RunSummary,
+} from "@agentrail/contracts";
 import type { SemanticStatusKey } from "@agentrail/design-tokens";
 import type { PairedHostMessage, PairedRunnerView } from "@agentrail/relay/e2e-pairing";
 import type { FactoryClient } from "@agentrail/sdk";
@@ -17,7 +23,12 @@ export type DesktopBackend = Pick<
 >;
 
 export type LiveSessionStatus = "active" | "needs_input" | "idle" | "ended";
-export type LiveSessionMode = "sandbox" | "direct_local" | "ssh";
+export type LiveSessionMode =
+  | "sandbox"
+  | "local_isolated_subscription"
+  | "direct_local"
+  | "ssh"
+  | "unknown";
 export type SessionSegment = "active" | "needs_input" | "idle" | "all";
 
 export type LiveSession = {
@@ -34,6 +45,7 @@ export type LiveSession = {
   branch?: string;
   workflow?: string;
   mode: LiveSessionMode;
+  trustTier?: DaemonTrustTier;
   status: LiveSessionStatus;
   statusLabel: string;
   statusKey: SemanticStatusKey;
@@ -47,6 +59,8 @@ export type LiveSession = {
 
 export const MODE_LABELS: Record<LiveSessionMode, string> = {
   sandbox: "Sandbox",
+  local_isolated_subscription: "Isolated subscription",
+  unknown: "Unknown mode",
   direct_local: "Direct Local",
   ssh: "SSH",
 };
@@ -100,10 +114,18 @@ export function fromRunSummary(run: RunSummary, unread = false): LiveSession {
   };
 }
 
+const desktopModes: Record<DaemonSessionMode, LiveSessionMode> = {
+  local_byos: "direct_local",
+  sandbox: "sandbox",
+  ssh: "ssh",
+};
+
 export function fromDesktopSession(
   view: DaemonPtySessionView,
   host: { hostId: string; hostName: string; connected: boolean },
 ): LiveSession {
+  const trustTier = isDaemonTrustTier(view.trustTier) ? view.trustTier : undefined;
+  const mode = Object.hasOwn(desktopModes, view.mode) ? desktopModes[view.mode] : "unknown";
   let current: Status;
   if (view.status === "exited") {
     current =
@@ -124,7 +146,8 @@ export function fromDesktopSession(
     title: view.title,
     ...(view.harness ? { harness: view.harness } : {}),
     ...(view.branch ? { branch: view.branch } : {}),
-    mode: view.mode === "local_byos" ? "direct_local" : view.mode,
+    mode: mode === "sandbox" && trustTier === "local_isolated_subscription" ? trustTier : mode,
+    ...(trustTier ? { trustTier } : {}),
     ...current,
     unread: view.unreadCount > 0,
     updatedAt: view.lastActivityAt,

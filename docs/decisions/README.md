@@ -36,3 +36,4 @@ One ADR per open technical question. Copy [0000-template.md](0000-template.md).
 | [0030](0030-desktop-daemon-and-electron-shell.md) | Local workspace daemon (`factoryd`) and Electron desktop shell; supersedes the ADR-0010 prototype shell for v2 | Desktop v2 | accepted: go with conditions |
 | [0031](0031-mobile-platform-v2-pairing-and-widgets.md) | Mobile platform v2: design system, wider Bearer scope, encrypted QR pairing, iOS widgets and App Store compliance; revises the ADR-0025 allowlist | Mobile v2 | accepted: go with conditions |
 | [0032](0032-pull-request-agent-workflows.md) | Pull requests as work for agent workflows (`github.pull_request_opened` / `_synchronized`), and a read-only checkout of a pull request's head, forks included | #380 | proposed: go with conditions |
+| [0033](0033-local-isolated-subscription-tier.md) | Opt-in OS-isolated local subscription terminals, owner admission and offline verification | Desktop v2 | accepted: go with conditions |

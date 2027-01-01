@@ -5,7 +5,7 @@
  * written; a store another connection holds (a running `factory up`) is refused.
  */
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { coreSource } from "@agentrail/server";
@@ -181,6 +181,28 @@ describe("factory replay", () => {
     expect(result.differing).toEqual([
       { runId: "r_ghost", first: { pointer: "", stored: { x: 1 }, replayed: undefined } },
     ]);
+  });
+
+  it("finds the local store and reads a committed WAL snapshot during a write", async () => {
+    const cwd = stateDir();
+    const local = join(cwd, ".factory-local", "local");
+    mkdirSync(local, { recursive: true });
+    const path = join(local, "factory.sqlite");
+    const store = await openStore(path);
+    await writeRuns(store);
+    await store.close();
+    const writer = sqliteOpen(path);
+    try {
+      writer.prepare("pragma journal_mode=wal").all([]);
+      writer.prepare("begin immediate").run([]);
+      writer.prepare("delete from sf_state").run([]);
+      const result = await runAsync(["replay", "--json"], { cwd, openStore });
+      expect(result.stderr).toBe("");
+      expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, store: path, matching: 2 });
+      writer.prepare("rollback").run([]);
+    } finally {
+      writer.close();
+    }
   });
 
   it("refuses a store that a running `factory up` holds, then reads it once it stops", async () => {

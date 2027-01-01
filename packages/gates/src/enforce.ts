@@ -4,6 +4,7 @@
  */
 import type { GateRow, GateSummary } from "@agentrail/contracts";
 import type { Enforcement } from "./contract.ts";
+import { canonicalJson, sha256HexSync } from "./hash.ts";
 import type {
   AutoApproval,
   GateEffect,
@@ -18,21 +19,51 @@ import type {
 export const isMandatory = (enforcement: Enforcement) =>
   enforcement === "soft_mandatory" || enforcement === "hard_mandatory";
 
+// The engine records its timeout flag as the stable failure fingerprint.
+// Evaluator results and older logs may have only the producer's exact summary.
+export function timedOutFailure(
+  gate: string,
+  kind: string,
+  outcome: {
+    result: RecordedResult;
+    summary?: string;
+    fingerprint?: string;
+  },
+) {
+  if (outcome.result !== "fail") return false;
+  const { fingerprint, summary = "" } = outcome;
+  if (/^Timed out after \d+(?:ms|[dhms])(?: \d+[dhms])?$/.test(summary))
+    return (
+      !fingerprint ||
+      fingerprint === sha256HexSync(canonicalJson({ gate, parts: ["timeout"] })).slice(0, 32)
+    );
+  if (kind === "external_check" || kind === "builtin.required_checks")
+    return summary === "External check wait timed out or was canceled";
+  if (kind === "command" && summary === "Command timed out") return true;
+  if (kind === "builtin.secret_scan" && summary === "Secret scan timed out") return true;
+  if (kind === "builtin.fail_to_pass" && /^(Base|Head|Head rerun) tests timed out$/.test(summary))
+    return true;
+  return (
+    summary === "Verification timed out" &&
+    ["command", "builtin.fail_to_pass", "builtin.secret_scan"].includes(kind)
+  );
+}
+
 /**
  * | enforcement    | pass   | fail, error or inconclusive                 |
  * | -------------- | ------ | ------------------------------------------- |
  * | shadow         | passed | recorded: no effect on the pass             |
  * | advisory       | passed | advisory: shown, and no auto-approval       |
- * | soft_mandatory | passed | blocks, or waived if a person waived it     |
+ * | soft_mandatory | passed | blocks, except a waived verdict             |
  * | hard_mandatory | passed | blocks; there is no waiver                  |
  *
- * A timeout arrives here as a `fail`, and an `error` only after its one retry. A person's
+ * Errors and timeouts cannot be waived. A timeout arrives here as a `fail`. A person's
  * answer to an inconclusive result replaces it before the table is read.
  */
 export function effectOf(
   enforcement: Enforcement,
   result: RecordedResult,
-  decisions: { waiver?: GateWaiver; resolution?: InconclusiveResolution } = {},
+  decisions: { waiver?: GateWaiver; resolution?: InconclusiveResolution; timedOut?: boolean } = {},
 ): { effectiveResult: RecordedResult; effect: GateEffect } {
   const effectiveResult =
     result === "inconclusive" && decisions.resolution ? decisions.resolution.resolution : result;
@@ -43,7 +74,13 @@ export function effectOf(
     case "advisory":
       return { effectiveResult, effect: "advisory" };
     case "soft_mandatory":
-      return { effectiveResult, effect: decisions.waiver ? "waived" : "blocks" };
+      return {
+        effectiveResult,
+        effect:
+          decisions.waiver && effectiveResult !== "error" && !decisions.timedOut
+            ? "waived"
+            : "blocks",
+      };
     case "hard_mandatory":
       return { effectiveResult, effect: "blocks" };
   }
@@ -68,6 +105,8 @@ export function decideOutcome(results: readonly GateRunResult[]): {
     const first = blocking.find((b) => b.effectiveResult === result);
     if (first) return { outcome: OUTCOME_OF[result], stoppedAt: first.gate, blocking };
   }
+  const missing = results.find((r) => r.status === "not_run" && isMandatory(r.enforcement));
+  if (missing) return { outcome: "error", stoppedAt: missing.gate, blocking };
   return { outcome: "satisfied", blocking };
 }
 

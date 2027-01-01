@@ -85,3 +85,16 @@ describe("navigationPolicy", () => {
     expect(navigationPolicy("http://127.0.0.1:7347/", undefined)).toBe("browser");
   });
 });
+
+it("only the local top-level workspace can use the Mac in remote mode", () => {
+  const origins = { ...ours, appOrigin: "https://example.com", workspaceOrigin: ours.appOrigin };
+  const kind = (url: string, topFrame = true) => pageKind({ url, topFrame }, origins);
+  const workspace = origins.workspaceOrigin + "/workspace?session=s_1";
+  expect(kind(workspace, false)).toBe("none");
+  expect(kind(origins.workspaceOrigin + "/runs")).toBe("none");
+  for (const name of ["repos.addRepoPath", "daemon.call", "daemon.stream", "repos.list"] as const) {
+    expect(mayRequest(kind(workspace), name, "remote")).toBe(true);
+    expect(mayRequest(kind(workspace), name, "hosted")).toBe(false);
+    expect(mayRequest(kind(origins.appOrigin + "/workspace"), name, "remote")).toBe(false);
+  }
+});

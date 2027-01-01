@@ -23,12 +23,16 @@ import {
   isRepositoryRelativePath,
   parseWorktreeCreateRequest,
   type ResourcesResponse,
+  type WorktreeDiffView,
+  type WorktreeDraftPrRequest,
+  type WorktreeDraftPrResult,
   type WorktreeGitStatusView,
   type WorktreeHookConfig,
+  type WorktreePushRequest,
+  type WorktreePushResult,
   type WorktreeResourceView,
 } from "@agentrail/contracts";
 import {
-  isWorktreeDirty,
   materializeSharedCaches,
   parseWorktreePorcelain,
   type SharedCacheEntryResult,
@@ -47,6 +51,8 @@ export type WorktreeManagerOptions = {
   worktreeBaseDir: string;
   /** Longest one hook command may run. Default 10 minutes. */
   hookTimeoutMs?: number;
+  /** Replace the forge process in tests. Git operations always use the granted checkout. */
+  runGh?: typeof runCommand;
 };
 
 export type HookConsent = {
@@ -102,12 +108,15 @@ export interface WorktreeManager {
     options?: HookConsent & { /** Update from `origin` first. Default true. */ fetch?: boolean },
   ): Promise<DaemonResult<CreatedWorktree>>;
   getGitStatus(path: string): Promise<DaemonResult<WorktreeGitStatusView>>;
+  diff(path: string, staged: boolean): Promise<DaemonResult<WorktreeDiffView>>;
+  push(input: WorktreePushRequest): Promise<DaemonResult<WorktreePushResult>>;
+  draftPr(input: WorktreeDraftPrRequest): Promise<DaemonResult<WorktreeDraftPrResult>>;
   stageFiles(path: string, files: readonly string[]): Promise<DaemonResult<null>>;
   unstageFiles(path: string, files: readonly string[]): Promise<DaemonResult<null>>;
   /** Commits what is staged, or everything with `all`. */
   commitWorktree(
     path: string,
-    input: { message: string; all?: boolean } & Pick<HookConsent, "allowHooks">,
+    input: { message: string; all?: boolean; signoff?: boolean } & Pick<HookConsent, "allowHooks">,
   ): Promise<DaemonResult<{ commit: string }>>;
   /** Refuses the main checkout, and work that would be lost unless `force` is true. */
   removeWorktree(
@@ -136,12 +145,29 @@ function git(
 ): Promise<CommandOutcome> {
   // A repository can point core.hooksPath at files in its own tree.
   const hooks = options.allowHooks ? [] : ["-c", "core.hooksPath=/dev/null"];
-  return runCommand(["git", "-c", "core.fsmonitor=false", ...hooks, ...args], {
-    cwd,
-    env: gitEnv(),
-    timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
-    ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
-  });
+  return runCommand(
+    ["git", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false", ...hooks, ...args],
+    {
+      cwd,
+      env: gitEnv(),
+      timeoutMs: options.timeoutMs ?? GIT_TIMEOUT_MS,
+      ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
+    },
+  );
+}
+
+/** Whether a worktree has uncommitted or untracked changes without inspecting submodule worktrees. */
+async function isWorktreeDirtySafe(path: string): Promise<boolean> {
+  const outcome = await git(path, [
+    "--no-optional-locks",
+    "--git-dir=.git",
+    "status",
+    "--porcelain",
+    "--untracked-files=normal",
+    "--ignore-submodules=dirty",
+  ]);
+  if (!outcome.ok) throw new Error(problem("could not read the status", outcome).error);
+  return outcome.stdout.trim() !== "";
 }
 
 function problem(what: string, outcome: CommandOutcome): { ok: false; error: string } {
@@ -296,6 +322,20 @@ export function createWorktreeManager(options: WorktreeManagerOptions): Worktree
       : fail("files must be paths inside the worktree");
   }
 
+  async function topicBranch(path: string) {
+    const ref = await git(path, ["symbolic-ref", "--quiet", "HEAD"]);
+    const branch = ref.stdout.trim().replace(/^refs\/heads\//, "");
+    if (
+      !ref.ok ||
+      !ref.stdout.startsWith("refs/heads/") ||
+      /^(main|master)$/i.test(branch) ||
+      !parseWorktreeCreateRequest({ repoRoot: path, branch })
+    )
+      return;
+    const head = await git(path, ["rev-parse", "--verify", `refs/heads/${branch}^{commit}`]);
+    if (head.ok) return { branch, headSha: head.stdout.trim() };
+  }
+
   const manager: WorktreeManager = {
     readConfig,
 
@@ -310,7 +350,7 @@ export function createWorktreeManager(options: WorktreeManagerOptions): Worktree
       const worktrees = await Promise.all(
         scan.worktrees.map(async (worktree): Promise<WorktreeView> => {
           try {
-            return { ...worktree, dirty: await isWorktreeDirty(worktree.path) };
+            return { ...worktree, dirty: await isWorktreeDirtySafe(worktree.path) };
           } catch {
             return worktree;
           }
@@ -321,7 +361,20 @@ export function createWorktreeManager(options: WorktreeManagerOptions): Worktree
 
     async findWorktree(repoRoot, path) {
       const real = realPath(path);
-      return (await worktreesOf(repoRoot)).find((worktree) => worktree.path === real);
+      if (!real) return;
+      const entry = (await worktreesOf(repoRoot)).find((worktree) => worktree.path === real);
+      if (!entry || real === realPath(repoRoot)) return entry;
+      // A stale registration survives replacing a linked checkout with a different repo.
+      // Confirm both still use the same Git metadata. Never search the candidate's parents.
+      const args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+      const [granted, candidate] = await Promise.all([
+        git(repoRoot, args),
+        git(real, ["--git-dir=.git", ...args]),
+      ]);
+      const common = granted.ok && realPath(granted.stdout.trimEnd());
+      return common && candidate.ok && common === realPath(candidate.stdout.trimEnd())
+        ? entry
+        : undefined;
     },
 
     async createWorktree(raw, consent = {}) {
@@ -460,9 +513,110 @@ export function createWorktreeManager(options: WorktreeManagerOptions): Worktree
         "--porcelain=v2",
         "--branch",
         "--untracked-files=all",
+        "--ignore-submodules=dirty",
       ]);
       if (!outcome.ok) return problem("could not read the status", outcome);
       return { ok: true, value: parseGitStatus(outcome.stdout) };
+    },
+
+    async diff(path, staged) {
+      const head = await git(path, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+      const headSha = head.ok ? head.stdout.trim() : null;
+      const result = await git(path, [
+        "--no-optional-locks",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--ignore-submodules=dirty",
+        ...(staged ? ["--cached", ...(headSha ? [headSha] : [])] : []),
+        "--",
+      ]);
+      if (!result.ok) return problem("could not read diff", result);
+      // exec.ts stops capturing after this many characters (including the last chunk).
+      const captureLimit = 16 * 1024 * 1024;
+      return {
+        ok: true,
+        value: {
+          path,
+          staged,
+          headSha,
+          unifiedDiff: result.stdout,
+          truncated: result.stdout.length >= captureLimit,
+        },
+      };
+    },
+
+    async push({ path, remote = "origin", setUpstream = false }) {
+      const topic = await topicBranch(path);
+      if (!topic) return fail("push requires a topic branch with a commit");
+      if (
+        !/^[a-zA-Z0-9_][a-zA-Z0-9._-]*$/.test(remote) ||
+        !(await git(path, ["remote", "get-url", "--push", "--", remote])).ok
+      )
+        return fail("unknown Git remote");
+      const ref = `refs/heads/${topic.branch}`;
+      const result = await git(path, [
+        "-c",
+        "push.followTags=false",
+        "-c",
+        `remote.${remote}.mirror=false`,
+        "push",
+        "--no-force",
+        "--no-recurse-submodules",
+        ...(setUpstream ? ["--set-upstream"] : []),
+        "--",
+        remote,
+        `${ref}:${ref}`,
+      ]);
+      if (!result.ok) return fail("could not push the branch");
+      const current = await topicBranch(path);
+      if (current?.branch !== topic.branch || current.headSha !== topic.headSha)
+        return fail("branch changed during push");
+      return { ok: true, value: { path, remote, ...topic } };
+    },
+
+    async draftPr({ path, title, body = "", baseRef }) {
+      const topic = await topicBranch(path);
+      if (!topic) return fail("draft PR requires a topic branch with a commit");
+      const [upstream, originRef] = await Promise.all([
+        git(path, ["rev-parse", "--verify", "--quiet", "@{u}"]),
+        git(path, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${topic.branch}`]),
+      ]);
+      const pushed =
+        (upstream.ok && upstream.stdout.trim() === topic.headSha) ||
+        (originRef.ok && originRef.stdout.trim() === topic.headSha);
+      if (!pushed) {
+        return fail("push the current commit before opening a draft PR");
+      }
+      const result = await (options.runGh ?? runCommand)(
+        [
+          "gh",
+          "pr",
+          "create",
+          "--draft",
+          "--head",
+          topic.branch,
+          "--title",
+          title,
+          "--body-file",
+          "-",
+          ...(baseRef ? ["--base", baseRef] : []),
+        ],
+        {
+          cwd: path,
+          env: { ...gitEnv(), GH_PROMPT_DISABLED: "1" },
+          timeoutMs: GIT_TIMEOUT_MS,
+          stdin: body,
+        },
+      );
+      const url = result.stdout.trim();
+      const number = Number(
+        /^https:\/\/[^\s/@]+\/[^\s/]+\/[^\s/]+\/pull\/([1-9]\d*)$/.exec(url)?.[1],
+      );
+      if (!result.ok || !Number.isSafeInteger(number))
+        return fail("could not confirm draft pull request");
+      return { ok: true, value: { path, number, url, headSha: topic.headSha } };
     },
 
     async stageFiles(path, files) {
@@ -479,17 +633,21 @@ export function createWorktreeManager(options: WorktreeManagerOptions): Worktree
       return outcome.ok ? { ok: true, value: null } : problem("could not unstage", outcome);
     },
 
-    async commitWorktree(path, { message, all = false, allowHooks = false }) {
+    async commitWorktree(path, { message, all = false, signoff = false, allowHooks = false }) {
       if (!isBoundedText(message, 65_536)) return fail("the commit message is empty or too long");
       if (all) {
         const staged = await git(path, ["add", "--all"]);
         if (!staged.ok) return problem("could not stage", staged);
       }
       if ((await git(path, ["diff", "--cached", "--quiet"])).ok) return fail("nothing is staged");
-      const committed = await git(path, ["commit", "--quiet", "--file=-"], {
-        allowHooks,
-        stdin: message,
-      });
+      const committed = await git(
+        path,
+        ["commit", "--quiet", ...(signoff ? ["-s"] : []), "--file=-"],
+        {
+          allowHooks,
+          stdin: message,
+        },
+      );
       if (!committed.ok) return problem("could not commit", committed);
       const head = await git(path, ["rev-parse", "HEAD"]);
       if (!head.ok) return problem("could not read the new commit", head);
@@ -506,7 +664,8 @@ export function createWorktreeManager(options: WorktreeManagerOptions): Worktree
 
       if (!force) {
         try {
-          if (await isWorktreeDirty(target.path)) return fail("worktree has uncommitted changes");
+          if (await isWorktreeDirtySafe(target.path))
+            return fail("worktree has uncommitted changes");
         } catch (error) {
           return fail(`could not check for uncommitted changes: ${(error as Error).message}`);
         }

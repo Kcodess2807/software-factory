@@ -6,10 +6,6 @@
  * Notification Center keeps a notification after the app quits: a click relaunches the app with
  * only that id.
  *
- * `notificationRouter` is the earlier, one-at-a-time version for the Electrobun shell, whose
- * click handler (shell/src/bun/notification-click.ts) learns only *that* a notification was
- * clicked, not which one. It goes away with that shell.
- *
  * A saved target is checked again on load (it is a file anyone running as this user can edit),
  * and it only ever navigates within the factory's web app.
  *
@@ -20,26 +16,6 @@ import type { DaemonPtySessionView } from "@agentrail/contracts";
 import { parseDeepLink, URL_SCHEME } from "./deep-link.ts";
 import type { Notice } from "./present.ts";
 
-export interface NotificationRouterOptions {
-  /** Posts the notification (Electrobun's `Utils.showNotification`). */
-  show(notice: Notice): void;
-  /** Removes this app's delivered notifications from Notification Center. */
-  clearDelivered(): void;
-  /** Opens a web app path in the window. */
-  open(path: string): void;
-  /** Saves the click target, so a click after a relaunch still finds it. */
-  save?(target: SavedTarget): void;
-  /** What an earlier run of the app saved. */
-  saved?: unknown;
-  now?: () => number;
-}
-
-export interface SavedTarget {
-  path: string;
-  /** When the notification was posted (ms since the epoch). */
-  at: number;
-}
-
 /** A web app path a click may open: "/" or a run page (optionally workspace-scoped). */
 export function safePath(path: unknown): string | undefined {
   if (typeof path !== "string" || !path.startsWith("/")) return undefined;
@@ -47,46 +23,6 @@ export function safePath(path: unknown): string | undefined {
   const link = parseDeepLink(`${URL_SCHEME}://${normalized.slice(1)}`);
   return link && link.kind !== "connect-runner" && link.path === path ? link.path : undefined;
 }
-
-function loadSaved(saved: unknown): SavedTarget | undefined {
-  if (typeof saved !== "object" || saved === null) return undefined;
-  const s = saved as Record<string, unknown>;
-  const path = safePath(s.path);
-  return path && typeof s.at === "number" && Number.isFinite(s.at) ? { path, at: s.at } : undefined;
-}
-
-export function notificationRouter(options: NotificationRouterOptions) {
-  const now = options.now ?? Date.now;
-  let target = loadSaved(options.saved);
-  let clicks = 0;
-
-  return {
-    /** What a click would open now. */
-    get target(): SavedTarget | undefined {
-      return target ? { ...target } : undefined;
-    },
-    get clicks(): number {
-      return clicks;
-    },
-    /** Shows `notice` as the only notification of this app. */
-    post(notice: Notice) {
-      const path = safePath(notice.path) ?? "/";
-      options.clearDelivered();
-      target = { path, at: now() };
-      options.save?.(target);
-      options.show(notice);
-    },
-    /** The delegate saw a click: opens the latest notification's page. Returns the path. */
-    clicked(): string {
-      clicks++;
-      const path = target?.path ?? "/";
-      options.open(path);
-      return path;
-    },
-  };
-}
-
-export type NotificationRouter = ReturnType<typeof notificationRouter>;
 
 export type NotificationAction = "open_diff" | "open_session" | "snooze_15m";
 

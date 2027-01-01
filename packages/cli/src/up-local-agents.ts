@@ -4,7 +4,6 @@ import {
   type CompiledFactory,
   type CompiledWorkflow,
   configDigestOf,
-  digestOf,
   type Effector,
   type EffectResult,
   LIVE_GATE_KINDS,
@@ -48,11 +47,11 @@ export function localFactory(factory: CompiledFactory, owner: Principal): Compil
     }
     // The local workflow always waits for a human to approve a change.
     if (definition.spec.autonomy) definition.spec.autonomy.mode = "approve";
+    // Keep the source pin. configDigest binds the local rewrites separately.
     const { configDigest: _digest, ...config } = {
       ...w,
       approvals,
       definition,
-      pin: { ...w.pin, digest: digestOf(definition) },
     };
     return { ...config, configDigest: configDigestOf(config) };
   }
