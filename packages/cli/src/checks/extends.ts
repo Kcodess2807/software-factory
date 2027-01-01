@@ -77,18 +77,32 @@ export function extendsBuiltin(ws: Workspace, entry: DocEntry): boolean {
   return base !== undefined && isBuiltin(base);
 }
 
-/** Whether compiling needs the built-in templates: a workflow extends one, or intake names one. */
-export function needsBuiltins(ws: Workspace): boolean {
-  const own = new Set(entriesOf(ws, "WorkflowTemplate").flatMap((e) => (e.name ? [e.name] : [])));
-  if (entriesOf(ws, "WorkflowTemplate").some((e) => extendsBuiltin(ws, e))) return true;
-  const factory = entriesOf(ws, "Factory")[0]?.data;
-  const intake = isRec(factory) && isRec(factory.spec) ? factory.spec.intake : undefined;
+/**
+ * Whether compiling `documents` needs the built-in templates: a workflow extends one, or an intake
+ * source names one. A reference resolves as `compile` resolves it: to that version, or to the
+ * highest when it gives none, among these workflows and the built-ins they don't shadow.
+ */
+export function needsBuiltins(documents: readonly { data: unknown }[]): boolean {
+  const ofKind = (kind: string) =>
+    documents.flatMap((d) => (isRec(d.data) && d.data.kind === kind ? [d.data] : []));
+  const own = ofKind("WorkflowTemplate").map((data) => ({
+    file: "",
+    name: isRec(data.metadata) ? (data.metadata.name as string | undefined) : undefined,
+    data,
+  }));
+  const shadowed = (b: DocEntry) =>
+    own.some((e) => e.name === b.name && versionOf(e) === versionOf(b));
+  const all = [...own, ...builtinEntries().filter((b) => !shadowed(b))];
+  const builtin = (named: unknown) => {
+    const ref = typeof named === "string" ? parseExtends(named) : undefined;
+    return ref !== undefined && findBaseIn(all, ref)?.file.startsWith("builtin:") === true;
+  };
+  const spec = ofKind("Factory")[0]?.spec;
+  const intake = isRec(spec) ? spec.intake : undefined;
   const sources = isRec(intake) && Array.isArray(intake.sources) ? intake.sources : [];
-  const builtinNames = new Set(builtinEntries().flatMap((b) => (b.name ? [b.name] : [])));
-  return sources.some((s) => {
-    const name = isRec(s) && typeof s.workflow === "string" ? s.workflow.split("@")[0] : "";
-    return name !== undefined && builtinNames.has(name) && !own.has(name);
-  });
+  return (
+    own.some((e) => builtin(e.data.extends)) || sources.some((s) => isRec(s) && builtin(s.workflow))
+  );
 }
 
 export function resolveExtends(

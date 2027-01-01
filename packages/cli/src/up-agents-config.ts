@@ -47,7 +47,6 @@ import { agentSandboxes, poolRefusal } from "./up-sandboxes.ts";
 import { platformSecretStore } from "./up-secrets.ts";
 import { planServeWorkers } from "./up-serve-workers.ts";
 import { upConnection } from "./up-verify.ts";
-import { loadWorkspace } from "./workspace.ts";
 
 const fail = (message: string): never => {
   throw new Error(message);
@@ -191,9 +190,9 @@ export async function loadAgentsConfig(
     ? [...forgeShapes, ...domainShapes]
     : [...EFFECTOR_SHAPES, ...extraShapes, ...domainShapes];
   const effectorNames = catalog.map((e) => e.name);
-  // The built-in templates use GitHub's effectors, so a forge compiles them only where `.factory/`
-  // uses one, as `factory validate` does (#540).
-  const builtins = !args.forge || needsBuiltins(loadWorkspace(factoryDir));
+  // The built-in templates use GitHub's effectors, so a forge compiles them only where the
+  // documents compiled here use one, as `factory validate` does (#540).
+  const builtins = !args.forge || needsBuiltins(documents);
   const compiled = await compileFactory(documents, {
     loadAgent: agentLoader(factoryDir),
     effectors: effectorNames,

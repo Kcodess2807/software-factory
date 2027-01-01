@@ -220,9 +220,10 @@ export function compileWorkspace(
     onFloor?: (raise: FloorRaise) => void;
   } = {},
 ) {
-  return compileFactory(factoryDocuments(ws), {
+  const documents = factoryDocuments(ws);
+  return compileFactory(documents, {
     loadAgent: agentLoader(ws.root),
-    builtins: options.builtins ?? needsBuiltins(ws),
+    builtins: options.builtins ?? needsBuiltins(documents),
     ...(options.teamPolicy === undefined ? {} : { teamPolicy: options.teamPolicy }),
     ...(options.policyLabel === undefined ? {} : { policyLabel: options.policyLabel }),
     ...(options.onFloor === undefined ? {} : { onFloor: options.onFloor }),

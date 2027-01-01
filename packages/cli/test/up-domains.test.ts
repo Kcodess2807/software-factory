@@ -1058,6 +1058,83 @@ describe("factory up --agents --forge with the workflow factory init writes (#54
     }
   }, 30_000);
 
+  /** Rewrites factory.yaml so a web work item starts `workflow`. */
+  async function webIntake(repo: string, workflow: string) {
+    const file = join(repo, ".factory/factory.yaml");
+    const config = parse(await readFile(file, "utf8"));
+    config.spec.intake.sources.push({ id: "web", type: "factory.web", workflow });
+    await writeFile(file, stringify(config));
+  }
+
+  it("compiles the built-in an intake source pins, though the repository has another version", async () => {
+    const ws = await initialised(FORGES[0].effectors);
+    try {
+      await webIntake(ws.repo, "dev.issue-to-pr@1");
+      await expect(load(ws.repo, gitlab)).rejects.toThrow(
+        /builtin:dev\.issue-to-pr@1 .*github\.open_pull_request isn't installed/,
+      );
+    } finally {
+      await ws.close();
+    }
+  }, 30_000);
+
+  for (const workflow of ["dev.issue-to-pr@2", "dev.issue-to-pr"]) {
+    it(`starts with an intake source that names ${workflow}`, async () => {
+      const ws = await initialised(FORGES[0].effectors);
+      try {
+        await webIntake(ws.repo, workflow);
+        const { config } = await load(ws.repo, gitlab);
+        expect(config.factory.get("dev.issue-to-pr", 1)).toBeUndefined();
+        const [name, version] = workflow.split("@");
+        expect(
+          config.factory.get(name as string, version ? Number(version) : undefined)?.pin.version,
+        ).toBe(2);
+      } finally {
+        await ws.close();
+      }
+    }, 30_000);
+  }
+
+  it("starts with an intake source pinned to the repository's own version 1", async () => {
+    const ws = await initialised(FORGES[0].effectors);
+    try {
+      const file = join(ws.repo, WORKFLOW);
+      const doc = parse(await readFile(file, "utf8"));
+      doc.metadata.version = 1;
+      await writeFile(file, stringify(doc));
+      await webIntake(ws.repo, "dev.issue-to-pr@1");
+      const { config } = await load(ws.repo, gitlab);
+      expect(config.builtins).toBe(false);
+      const own = JSON.stringify(config.factory.get("dev.issue-to-pr", 1));
+      expect(own).toContain("gitlab.open_merge_request");
+      expect(own).not.toContain("github.");
+    } finally {
+      await ws.close();
+    }
+  }, 30_000);
+
+  it("ignores a skill's example workflow, which is never compiled", async () => {
+    const ws = await initialised(FORGES[0].effectors);
+    try {
+      const example = join(ws.repo, ".factory/skills/demo/examples/.factory/workflows");
+      await mkdir(example, { recursive: true });
+      await writeFile(
+        join(example, "team.yaml"),
+        stringify({
+          apiVersion: "factory/v1beta1",
+          kind: "WorkflowTemplate",
+          metadata: { name: "team.issue-to-pr", version: 1 },
+          extends: "dev.issue-to-pr@1",
+        }),
+      );
+      const { config } = await load(ws.repo, gitlab);
+      expect(config.builtins).toBe(false);
+      expect(config.factory.get("team.issue-to-pr")).toBeUndefined();
+    } finally {
+      await ws.close();
+    }
+  }, 30_000);
+
   it("keeps the built-in without --forge", async () => {
     const ws = await initialised();
     try {
