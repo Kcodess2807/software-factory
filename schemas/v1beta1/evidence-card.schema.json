@@ -171,6 +171,37 @@
         "url": {
           "type": "string",
           "format": "uri"
+        },
+        "capture": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["viewport", "sha256", "capturedAt"],
+          "properties": {
+            "viewport": {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            "side": {
+              "type": "string",
+              "enum": ["before", "after", "single"]
+            },
+            "sha256": {
+              "$ref": "common.schema.json#/$defs/Sha256"
+            },
+            "capturedAt": {
+              "$ref": "common.schema.json#/$defs/Timestamp"
+            }
+          }
+        }
+      },
+      "if": {
+        "required": ["capture"]
+      },
+      "then": {
+        "properties": {
+          "kind": {
+            "const": "screenshot"
+          }
         }
       }
     },
@@ -198,6 +229,10 @@
         "test": {
           "type": "string",
           "minLength": 1
+        },
+        "findingId": {
+          "description": "Stable identifier for feedback on this finding.",
+          "$ref": "common.schema.json#/$defs/Id"
         }
       }
     },

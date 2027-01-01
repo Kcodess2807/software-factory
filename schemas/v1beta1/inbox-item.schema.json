@@ -284,6 +284,10 @@
           "items": {
             "$ref": "#/$defs/InboxAction"
           }
+        },
+        "disposition": {
+          "type": "string",
+          "enum": ["routine", "escalation"]
         }
       }
     },

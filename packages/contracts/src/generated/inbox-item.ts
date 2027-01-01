@@ -109,6 +109,7 @@ export type InboxItemBase = {
   cost?: Cost;
   time?: TimeSpent;
   actions: InboxAction[];
+  disposition?: "routine" | "escalation";
 };
 
 export type ApprovalAsk = {

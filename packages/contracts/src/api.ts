@@ -56,6 +56,7 @@ import type {
   Identity,
   InboxItem,
   LedgerEntry,
+  Permissions,
   PreviewView,
   Principal,
   PublicDirectory,
@@ -173,6 +174,124 @@ export type PatchRevision = {
   headSha: GitSha;
 };
 
+export type StageAccessMode = Permissions;
+
+type ReviewSource = "verifier" | "policy" | "agent";
+
+/** Reviewer-safe facts, grouped by the evidence bundle that supplied them. */
+export type PyramidSummaryView = {
+  evidenceHash: Sha256;
+  affected: readonly string[] | null;
+  rationale: readonly { source: ReviewSource; text: string }[];
+  facts: readonly ({
+    evidenceHash: Sha256;
+    artifactHash: Sha256;
+    gate: string;
+  } & (
+    | { kind: "tests"; passed: number; failed: number; skipped: number; total: number }
+    | {
+        kind: "agentrail_eval";
+        score: number | null;
+        unit: EvalScorecardView["unit"];
+        target: EvalTarget;
+      }
+    | { kind: "judge"; outcome: "pass" | "veto" | "inconclusive" | "error"; attempt: number }
+  ))[];
+};
+
+export type CognitiveTourStop = {
+  id: string;
+  kind: "intent" | "hunk" | "proof" | "risk";
+  title: string;
+  summary: string;
+  source: ReviewSource;
+  target?: { path: string; hunkId?: string; artifactHash: Sha256 };
+  gate?: string;
+};
+
+/** Ordered walkthrough of one patch. Personal progress stays with the viewer. */
+export type CognitiveTourView = {
+  hash: Sha256;
+  evidenceHash: Sha256;
+  artifactHash: Sha256;
+  stops: readonly CognitiveTourStop[];
+};
+
+export type EvalTarget = "deployed" | "candidate" | "local_replay";
+export type EvalBehaviorResult = {
+  id: string;
+  label: string | null;
+  status: "pass" | "fail" | "inconclusive";
+};
+
+/** Authoritative classification and comparison metadata travel with the score. */
+export type EvalScorecardView = {
+  target: EvalTarget;
+  provider: "agentrail_cloud" | "local_evals";
+  holdout: boolean;
+  score: number;
+  unit: "/100" | "%";
+  baseline: number | null;
+  baselineRef: string | null;
+  comparable: boolean;
+  delta: number | null;
+  behaviors: readonly EvalBehaviorResult[];
+  traceUrl?: string;
+  previewUrl?: string;
+  headSha?: GitSha;
+};
+
+export type JudgeRetryRecord = {
+  attempt: number;
+  model: string;
+  verdict: "pass" | "fail" | "inconclusive" | null;
+  confidence: number | null;
+  vetoed: boolean;
+  findingsCount: number;
+  at: Timestamp;
+};
+
+export type FindingFeedbackValue = "useful" | "not_useful";
+export type FindingFeedbackRequest = {
+  findingId: string;
+  artifactHash: Sha256;
+  value: FindingFeedbackValue;
+  reason: "false_positive" | "duplicate" | "not_actionable" | "wrong_scope" | "other";
+  note?: string;
+  idempotencyKey: string;
+};
+
+export type FindingFeedbackRecord = Omit<FindingFeedbackRequest, "idempotencyKey"> & {
+  id: string;
+  runId: RunId;
+  actor: Principal;
+  at: Timestamp;
+};
+
+/** GET and POST return the same snapshot, separate from run decisions. */
+export type FindingFeedbackResponse =
+  | { ok: true; records: FindingFeedbackRecord[]; counts: Record<FindingFeedbackValue, number> }
+  | ApiError;
+
+export type SaveRepoRuleRequest = {
+  expectedDigest: Sha256 | null;
+  /** The server must also validate that the filename is a single safe path component. */
+  targetFile: "AGENTS.md" | `.factory/policy/${string}.txt`;
+  ruleText: string;
+  sourceFindingId?: string;
+  mode: "direct" | "pr";
+  idempotencyKey: string;
+};
+
+export type SaveRepoRuleResponse =
+  | { ok: true; mode: "direct"; digest: Sha256 }
+  | {
+      ok: true;
+      mode: "pr";
+      proposal: { targetFile: SaveRepoRuleRequest["targetFile"]; ruleText: string };
+    }
+  | ApiError;
+
 /** Both selections refer to hunk IDs in the exact artifact the reviewer saw. */
 export type PatchSelectionRequest = {
   reviewed: PatchRevision;
@@ -189,7 +308,7 @@ export function isSha256(value: unknown): value is Sha256 {
   return typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
 }
 
-function isGitSha(value: unknown): value is GitSha {
+export function isGitSha(value: unknown): value is GitSha {
   return typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
 }
 
@@ -664,6 +783,7 @@ export const API_ROUTES = {
   runEvents: `${API_PREFIX}/runs/:id/events`,
   runActions: `${API_PREFIX}/runs/:id/actions`,
   patchSelection: `${API_PREFIX}/runs/:id/patch-selection`,
+  findingFeedback: `${API_PREFIX}/runs/:id/findings/feedback`,
   ciSteward: `${API_PREFIX}/runs/:id/ci-steward`,
   awayMode: `${API_PREFIX}/me/away-mode`,
   sourceResolve: `${API_PREFIX}/sources/resolve`,
@@ -679,6 +799,7 @@ export const API_ROUTES = {
   configValidate: `${API_PREFIX}/config/validate`,
   configTestFilter: `${API_PREFIX}/config/test-filter`,
   configApply: `${API_PREFIX}/config/apply`,
+  configRules: `${API_PREFIX}/config/rules`,
   worktreeConfig: `${API_PREFIX}/config/worktree`,
   /** Benchmark Suites & Pareto Frontier (ADR-0028). */
   benchmarks: `${API_PREFIX}/benchmarks`,
@@ -696,6 +817,8 @@ export const API_ROUTES = {
    * and as JSON), to anyone who may `read`.
    */
   blob: `${API_PREFIX}/blobs/:hash`,
+  /** GET: authorized screenshot bytes, without text decoding. */
+  blobRaw: `${API_PREFIX}/blobs/:hash/raw`,
 } as const;
 
 // ─── Phase 2: people, roles and nodes (P2-00, revised in P2-00b and P2-00c) ──────────────────────

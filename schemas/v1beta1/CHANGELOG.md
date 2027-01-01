@@ -2,6 +2,18 @@
 
 Changes to the v1beta1 schemas, as ADR-0009 §3 asks. All of these came before the freeze.
 
+## Unreleased (verification and review evidence)
+
+Additive changes to `factory/v1beta1`. Upgrade readers before using the new fields.
+
+- Runners can declare optional `services` with an image, environment, ports and health check.
+- The `builtin.agentrail_simulation` schema accepts `target: candidate` alongside `deployed`
+  and adds optional `holdout`, `preview_port`, `baseline_ref` and `min_score`. Holdouts require
+  a stored `scenario_id` and exclude inline prompts. Candidate execution needs verifier support.
+- An `llm_judge` gate can specify `veto_retry` with one to three attempts and optional `pass_findings`.
+- Screenshot links can include `capture` metadata, gate findings can carry a stable `findingId`,
+  and inbox items can declare a `disposition` of `routine` or `escalation`.
+
 ## Unreleased (local OS sandbox)
 
 `IsolationTier` also accepts `os_sandbox` for local processes isolated by the operating system.

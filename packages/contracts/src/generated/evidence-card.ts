@@ -2,6 +2,7 @@
 
 import type { ApprovalChannel, Decision } from "./approval-policy.ts";
 import type {
+  Id,
   Identifier,
   IsolationTier,
   Name,
@@ -93,6 +94,12 @@ export type EvidenceLink = {
   label?: string;
   mediaType?: string;
   url?: string;
+  capture?: {
+    viewport: string;
+    side?: "before" | "after" | "single";
+    sha256: Sha256;
+    capturedAt: Timestamp;
+  };
 };
 
 export type GateFinding = {
@@ -101,6 +108,8 @@ export type GateFinding = {
   path?: string;
   line?: number;
   test?: string;
+  /** Stable identifier for feedback on this finding. */
+  findingId?: Id;
 };
 
 /** One gate's latest result for the artifact under decision. */
