@@ -8,6 +8,7 @@
  */
 import { type EvidenceCard, type EvidenceLink, isSha256, type Sha256 } from "@agentrail/contracts";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
+import { byteDigest } from "../../data/client.ts";
 import { Button } from "../ui/button.tsx";
 import { Dialog } from "../ui/dialog.tsx";
 import { Select } from "../ui/select.tsx";
@@ -101,13 +102,13 @@ export type PngCheck =
 
 /** Hashes the received bytes and reads the size out of them. Nothing is drawn before it says ok. */
 export async function checkPng(bytes: ArrayBuffer, expected: Sha256): Promise<PngCheck> {
-  let digest: Uint8Array;
+  let actual: string;
   try {
-    digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    // It also hashes where a page on plain HTTP has no Web Crypto
+    actual = await byteDigest(bytes);
   } catch {
     return { ok: false, reason: "unhashed" };
   }
-  const actual = `sha256:${Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("")}`;
   if (!isSha256(expected) || actual !== expected) return { ok: false, reason: "mismatch" };
   const no = { ok: false, reason: "unsupported" } as const;
   const file = new Uint8Array(bytes);

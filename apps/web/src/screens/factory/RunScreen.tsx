@@ -362,6 +362,17 @@ export async function readEvals(
   );
 }
 
+/** An idempotency key. A page on plain HTTP has no `randomUUID`, so it gets as many random digits. */
+export function newKey(): string {
+  const c = globalThis.crypto as Partial<Crypto> | undefined;
+  if (typeof c?.randomUUID === "function") return c.randomUUID();
+  const bytes =
+    typeof c?.getRandomValues === "function"
+      ? c.getRandomValues(new Uint8Array(16))
+      : Uint8Array.from({ length: 16 }, () => Math.floor(Math.random() * 256));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 const findingKeyOf = (k: FindingKey): string =>
   JSON.stringify([k.evidenceHash, k.artifactHash, k.gate, k.findingId]);
 const statusOf = (r: ApiError): number | undefined => (r as ApiError & { status?: number }).status;
@@ -397,7 +408,7 @@ function useFindings(
   const keys = useRef(new Map<string, string>());
   const keyFor = (act: string, intent: string) => {
     const id = JSON.stringify([writesKey, act, intent]);
-    const key = keys.current.get(id) ?? crypto.randomUUID();
+    const key = keys.current.get(id) ?? newKey();
     keys.current.set(id, key);
     return key;
   };

@@ -47,7 +47,7 @@ import {
 } from "../src/components/factory/ScreenshotProofCard.tsx";
 import { inviteCaptures } from "../src/data/demo/invite-captures.ts";
 import { createFixtureClient } from "../src/data/fixture-client.ts";
-import { landingOf } from "../src/screens/factory/RunScreen.tsx";
+import { landingOf, newKey } from "../src/screens/factory/RunScreen.tsx";
 import { type changeOf, hunksOf } from "../src/screens/factory/run.ts";
 import { HASH, HASH2, manualScheduler } from "./helpers.ts";
 import { textOf } from "./wave4-render.ts";
@@ -105,6 +105,35 @@ const scope = (over: Partial<ReviewKey> = {}): ReviewKey => ({
   revisions: [{ runId: "r_1", hash: HASH, baseSha: base, headSha: head }],
   evidenceHashes: [EVIDENCE],
   ...over,
+});
+
+/** Runs something as a page would that has only this much of Web Crypto, as on plain HTTP. */
+async function withCrypto(value: object | undefined, run: () => unknown) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+  if (!original) throw new Error("missing crypto");
+  Object.defineProperty(globalThis, "crypto", { configurable: true, value });
+  try {
+    await run();
+  } finally {
+    Object.defineProperty(globalThis, "crypto", original);
+  }
+}
+
+describe("the key of one act", () => {
+  // What the server takes as an idempotency key
+  const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+
+  it("is new each time, with or without a secure page", async () => {
+    const { crypto } = globalThis;
+    const getRandomValues = crypto.getRandomValues.bind(crypto);
+    for (const has of [crypto, { getRandomValues }, {}, undefined])
+      await withCrypto(has, () => {
+        const made = Array.from({ length: 50 }, newKey);
+        expect(new Set(made).size).toBe(50);
+        for (const key of made) expect(key).toMatch(ID);
+        if (has !== crypto) for (const key of made) expect(key).toMatch(/^[0-9a-f]{32}$/);
+      });
+  });
 });
 
 describe("one pinned version", () => {
@@ -528,6 +557,17 @@ describe("a screenshot", () => {
     const bad = new Uint8Array(bytes.slice(0));
     bad[300] ^= 1;
     expect(await checkPng(bad.buffer, before.hash)).toEqual({ ok: false, reason: "mismatch" });
+  });
+
+  it("is checked just as well on a page without Web Crypto", async () => {
+    const bytes = bytesOf(before.base64);
+    const bad = new Uint8Array(bytes.slice(0));
+    bad[300] ^= 1;
+    await withCrypto({}, async () => {
+      expect(await checkPng(bytes, before.hash)).toEqual({ ok: true, width: 520, height: 188 });
+      expect(await checkPng(bad.buffer, before.hash)).toEqual({ ok: false, reason: "mismatch" });
+      expect(await checkPng(bytes, after.hash)).toEqual({ ok: false, reason: "mismatch" });
+    });
   });
 
   it("is refused when the right bytes aren't a still image", async () => {
