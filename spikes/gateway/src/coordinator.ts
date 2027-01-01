@@ -73,6 +73,9 @@ let counter = 0;
 /** Mints a run token. Does not start the run: the broker will not honour it yet. */
 export function mintRun(key: SigningKey, options: RunOptions = {}): Promise<MintedRunToken> {
   const profile = options.profile ?? "triage-readonly";
+  const stageAccess =
+    options.stageAccess ??
+    (profile === "bugfix-small" || profile === "repo-admin" ? "workspace_write" : "read_only");
   counter += 1;
   return mintRunToken(key, {
     issuer: RUN_ISSUER,
@@ -81,8 +84,13 @@ export function mintRun(key: SigningKey, options: RunOptions = {}): Promise<Mint
     team: TEAM,
     allowed: PROFILES[profile as ProfileName] ?? {},
     ttlSeconds: 300,
+    // The spike models a single attempt on the mock repository for each profile.
+    stageId: options.lease?.stageId ?? profile,
+    attempt: options.lease?.attempt ?? 1,
+    repo: options.lease?.repo ?? `${TEAM}/web`,
     ...options,
     profile,
+    stageAccess,
   });
 }
 
@@ -115,7 +123,7 @@ export function registerRun(key: SigningKey, run: MintedRunToken, broker: string
         jti: claims.jti,
         exp: claims.exp,
         actor: claims.act.sub,
-        // The broker checks these against the stored grants before the run starts.
+        // Register only the signed grants, including any read-only narrowing.
         resources: requiredConnections(claims.allowed),
       },
     },

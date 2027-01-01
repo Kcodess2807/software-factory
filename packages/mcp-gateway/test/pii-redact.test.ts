@@ -47,12 +47,15 @@ it("limits exceptions to trusted whole repository identifiers", () => {
   }
 });
 
-async function filter(body: string, format: "json" | "sse") {
-  const chunks = Array.from(Buffer.from(body), (byte) => Buffer.from([byte]));
-  const stream = Readable.from(chunks).pipe(pii.stream(format));
+async function readStream(stream: Readable) {
   let output = "";
   for await (const chunk of stream) output += chunk;
   return output;
+}
+
+function filter(body: string, format: "json" | "sse") {
+  const chunks = Array.from(Buffer.from(body), (byte) => Buffer.from([byte]));
+  return readStream(Readable.from(chunks).pipe(pii.stream(format)));
 }
 
 it("handles split UTF-8, escaped JSON, batches, CRLF and multiline event data", async () => {
@@ -241,12 +244,11 @@ it("redacts multi-megabyte JSON and SSE messages and bounds individual messages"
     const stream = Readable.from([body.slice(0, 900000), body.slice(900000)]).pipe(
       pii.stream(format),
     );
-    let output = "";
-    for await (const chunk of stream) output += chunk;
+    const output = await readStream(stream);
     expect(output === body.replace("test@example.com", mask)).toBe(true);
   }
   const stream = Readable.from([JSON.stringify({ result: data.repeat(4) })]).pipe(
     pii.stream("json"),
   );
-  await expect(stream.toArray()).rejects.toThrow("invalid MCP message");
+  await expect(readStream(stream)).rejects.toThrow("invalid MCP message");
 });

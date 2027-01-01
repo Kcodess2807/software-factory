@@ -517,16 +517,17 @@ export async function startMcpWorld(options: McpWorldOptions = {}) {
       const lane = await mcp.openAttempt(request, lease);
       if (!lane) throw new Error("no MCP lane was opened");
       const endpoint = new URL(lane.mcpServers.gateway ?? "");
+      const labels = {
+        "io.agentrail.run": runId,
+        "io.agentrail.stage": request.stage.id,
+        "io.agentrail.attempt": String(request.stage.attempt),
+        "io.agentrail.repo": request.repo.slug,
+        "io.agentrail.access": request.permissions,
+      };
       const spec = lane.bindSandbox({
         ttlMs: 300_000,
         network: { mode: "allowlist", allow: [endpoint.host] },
-        labels: {
-          "io.agentrail.run": runId,
-          "io.agentrail.stage": request.stage.id,
-          "io.agentrail.attempt": String(request.stage.attempt),
-          "io.agentrail.repo": request.repo.slug,
-          "io.agentrail.access": request.permissions,
-        },
+        labels,
       });
       const binding = spec.secretBindings?.[0];
       const token = binding && (await mcp.resolveSecret(binding));
@@ -537,6 +538,7 @@ export async function startMcpWorld(options: McpWorldOptions = {}) {
       return {
         runId,
         lease,
+        labels,
         lane,
         box,
         name,

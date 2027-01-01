@@ -321,18 +321,23 @@ describe("token exchange: what a run may reach", () => {
   });
 
   it("refuses scope beyond the run's maximum, even when the connection has it", async () => {
-    const run = await world.startRun();
-    for (const scope of ["repo:admin", "issues:read repo:admin", "issues:write"]) {
-      const result = await world.exchange(run.token, TRACKER, { scope });
-      expect(result.body.error).toBe("invalid_scope");
+    // A write-capable stage must still respect the run's narrower grant.
+    for (const stage of [{}, WRITE_STAGE]) {
+      const run = await world.startRun(stage);
+      for (const scope of ["repo:admin", "issues:read repo:admin", "issues:write"]) {
+        const result = await world.exchange(run.token, TRACKER, { scope });
+        expect(result.body.error).toBe("invalid_scope");
+      }
     }
     expect(world.upstreamCalls).toEqual([]);
   });
 
   it("refuses an empty scope, which upstream would read as 'everything'", async () => {
-    const run = await world.startRun();
-    const result = await world.exchange(run.token, TRACKER, { scope: "" });
-    expect(result.body.error).toBe("invalid_scope");
+    for (const stage of [{}, WRITE_STAGE]) {
+      const run = await world.startRun(stage);
+      const result = await world.exchange(run.token, TRACKER, { scope: "" });
+      expect(result.body.error).toBe("invalid_scope");
+    }
     expect(world.as.stats.issued).toEqual([]);
   });
 
