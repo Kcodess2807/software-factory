@@ -24,26 +24,38 @@ export const ASK_TOOL = "mcp__factory__ask";
 /** What a read-only agent may use when it lists no tools. */
 export const READ_ONLY_TOOLS: readonly string[] = ["Read", "Glob", "Grep"];
 
-// agentgateway prefixes each tool with its server name. A grant cannot contribute a
-// wildcard harness rule. The broker independently validates tools and upstream scopes.
+// Kept in sync with broker.readTool by the cross-package privilege tests.
+// The stage and broker have no runtime dependency on one another.
+function readTool(tool: string): boolean {
+  if (!/^[A-Za-z0-9_.-]{1,128}$/.test(tool)) return false;
+  const words = tool
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[._-]/);
+  if (
+    words.some(
+      (word) =>
+        !word ||
+        /^(write|push|admin|delete|edit|update|create|mutate|post|merge|publish|remove|set|add|comment)$/.test(
+          word,
+        ),
+    )
+  )
+    return false;
+  return (
+    /^(read|get|list|search|query|find|show|describe|fetch|lookup)$/.test(words[0] ?? "") ||
+    words.at(-1) === "read" ||
+    /^[a-z0-9]+-search$/i.test(tool)
+  );
+}
+
+// agentgateway prefixes each tool with its server name. A grant cannot contribute a wildcard rule.
 function readGatewayTools(grants: readonly McpGrant[]): string[] {
   const names: string[] = [];
   for (const { server, tools } of grants) {
     if (!/^[a-z][a-z0-9-]{0,62}$/.test(server)) continue;
     for (const tool of tools) {
-      if (
-        !/^(?:read|get|list|search|find|show|describe|fetch|lookup)(?:[._-][a-z0-9_-]+)?$/i.test(
-          tool,
-        )
-      )
-        continue;
-      if (
-        /(?:^|[._-])(?:write|push|admin|delete|edit|update|create|mutate|post|merge|commit|publish)(?:$|[._-])/i.test(
-          tool,
-        )
-      )
-        continue;
-      names.push(`mcp__gateway__${server}_${tool}`);
+      if (readTool(tool)) names.push(`mcp__gateway__${server}_${tool}`);
     }
   }
   return names;
@@ -72,11 +84,33 @@ export function permissionPolicy(
   if (permissions === "workspace_write" && allow === undefined) {
     return { mode: "sandbox-boundary", allowTools: [], denyTools: deny, onDenied: "continue" };
   }
-  // Shell rules with wildcard arguments can run other commands or write files. A
-  // read-only profile cannot expand the baseline, even via a wildcard tool name.
+  // Only explicit inspection rules from the agent file, never bare Bash or a wildcard.
+  const inspection =
+    allow?.filter((rule) => /^Bash\(git (?:diff|log|show|grep) \*\)$/.test(rule)) ?? [];
+  if (permissions === "read_only" && inspection.length) {
+    // The harness matches shell arguments as globs. Exclude command composition,
+    // redirection, external helpers and Git flags that can write to disk.
+    for (const part of [
+      ";",
+      "&",
+      "|",
+      ">",
+      "<",
+      "\n",
+      "`",
+      "$(",
+      "--output",
+      "--ext-diff",
+      "--textconv",
+      "--open-files-in-pager",
+      " -O",
+    ]) {
+      deny.push(`Bash(git *${part}*)`);
+    }
+  }
   const base =
     permissions === "read_only"
-      ? [...READ_ONLY_TOOLS, ...readGatewayTools(grants)].filter(
+      ? [...READ_ONLY_TOOLS, ...inspection, ...readGatewayTools(grants)].filter(
           (tool) => !allow || allow.includes(tool),
         )
       : (allow ?? []);

@@ -21,7 +21,10 @@ import {
   keyResolver,
   mintRunToken,
   publicJwks,
+  type RegisteredLease,
+  readOnlyGrants,
   readScope,
+  readTool,
   requiredConnections,
   type SigningKey,
   serve,
@@ -236,6 +239,9 @@ export async function wireMcp(options: McpWireOptions) {
     string,
     { binding: Binding; token: string; runId: string; leaseId: string }
   >();
+  // A remote worker releases its local secret binding immediately. Keep its trusted
+  // identity through lease revocation, without retaining the credential itself.
+  const expected = new Map<string, RegisteredLease>();
   let runtime: McpGatewayRuntime | undefined;
   let internal: Awaited<ReturnType<typeof serve>> | undefined;
   let tlsFront: Awaited<ReturnType<typeof openMcpTlsFront>> | undefined;
@@ -244,6 +250,7 @@ export async function wireMcp(options: McpWireOptions) {
   function close(): Promise<void> {
     closing ??= (async () => {
       bindings.clear();
+      expected.clear();
       stop.abort();
       const results = await Promise.allSettled([tlsFront?.close(), gatewayExit, internal?.close()]);
       const cleanup = await Promise.allSettled([
@@ -301,6 +308,7 @@ export async function wireMcp(options: McpWireOptions) {
           clientId: CLIENT_ID,
           keys: keyResolver({ jwks: publicJwks(gatewayKey) }),
           runTokenAudience: AUDIENCE,
+          expected: (jti) => expected.get(jti),
         },
       ],
     });
@@ -479,6 +487,9 @@ export async function wireMcp(options: McpWireOptions) {
         for (const [name, binding] of bindings) {
           if (binding.runId === runId && binding.leaseId === leaseId) bindings.delete(name);
         }
+        for (const [jti, lease] of expected) {
+          if (lease.runId === runId && lease.id === leaseId) expected.delete(jti);
+        }
         return broker.revokeLease(runId, leaseId);
       },
     } satisfies NonNullable<LeaseAccess["broker"]>;
@@ -516,18 +527,24 @@ export async function wireMcp(options: McpWireOptions) {
       checkGateway(signal);
       const access = stageAccess(request);
       const subject = typeof actor === "function" ? actor(request) : actor;
-      const allowed: Record<string, AllowedServer> = Object.create(null);
+      const requested: Record<string, AllowedServer> = Object.create(null);
       for (const { server, tools } of grants) {
         const upstream = upstreams.get(server);
         const deployed = selected.get(server);
-        if (!upstream || !deployed || allowed[server] || tools.some((tool) => !deployed.has(tool)))
+        if (
+          !upstream ||
+          !deployed ||
+          requested[server] ||
+          tools.some((tool) => !deployed.has(tool))
+        )
           throw new Error("MCP profile exceeds the gateway deployment");
-        allowed[server] = {
+        requested[server] = {
           resource: upstream.resource,
-          scopes: access === "read_only" ? upstream.scopes.filter(readScope) : upstream.scopes,
+          scopes: upstream.scopes,
           tools,
         };
       }
+      const allowed = access === "read_only" ? readOnlyGrants(requested) : requested;
       const personal = await requesterSubject(
         request.runId,
         Object.values(allowed).map(({ resource }) => resource),
@@ -583,7 +600,7 @@ export async function wireMcp(options: McpWireOptions) {
           jti: claims.jti,
           exp: claims.exp,
           lease,
-          resources: requiredConnections(allowed),
+          resources: requiredConnections(claims.allowed),
         },
         confirmExpiry,
       );
@@ -601,6 +618,7 @@ export async function wireMcp(options: McpWireOptions) {
         await broker.revokeLease(request.runId, lease.id);
         throw error;
       }
+      expected.set(claims.jti, lease);
       const binding = { host: authority, name: `mcp:${randomUUID()}` };
       bindings.set(binding.name, { binding, token, runId: request.runId, leaseId: lease.id });
       const bindSandbox = (spec: SandboxSpec) => {
@@ -657,7 +675,7 @@ export async function wireMcp(options: McpWireOptions) {
     }
 
     /**
-     * The Connections screen's live test: a run-like identity scoped to exactly `input.tools` on
+     * The Connections screen's live test: a run-like identity scoped to read tools on
      * `input.server` lists what it can see through the running gateway. The token is minted for
      * this call only (60 seconds), registered with the broker as its own run so the gateway's
      * token exchange works as it does for an attempt, sent only to the gateway on loopback, and
@@ -688,6 +706,8 @@ export async function wireMcp(options: McpWireOptions) {
       const at = now();
       const lease = {
         id: `connection-test-${randomUUID()}`,
+        runId,
+        stageAccess: "read_only" as const,
         startedAt: at,
         expiresAt: at + PROBE_TTL_SECONDS,
         timeLimitSeconds: PROBE_TTL_SECONDS,
@@ -700,13 +720,15 @@ export async function wireMcp(options: McpWireOptions) {
       const allowed: Record<string, AllowedServer> = Object.create(null);
       allowed[input.server] = {
         resource: upstream.resource,
-        scopes: upstream.scopes,
-        tools: [...input.tools],
+        // A profile with only write tools can still check connectivity. Give the
+        // probe an empty call allowlist and only the configured read scopes.
+        scopes: upstream.scopes.filter(readScope),
+        tools: input.tools.filter(readTool),
         ...(personal ? { subject: personal } : {}),
       };
       // Whose grant the test used, as the screen shows it.
       const shown = personal ?? subject;
-      let registered = false;
+      let registered: string | undefined;
       try {
         const { token, claims } = await mintRunToken(runKeys.current(), {
           issuer: RUN_ISSUER,
@@ -726,7 +748,7 @@ export async function wireMcp(options: McpWireOptions) {
           jti: claims.jti,
           exp: claims.exp,
           lease,
-          resources: requiredConnections(allowed),
+          resources: requiredConnections(claims.allowed),
         });
         if (started.status === "needs_connection")
           return { ok: false, code: "needs_connection", message: "", subject: shown };
@@ -737,7 +759,8 @@ export async function wireMcp(options: McpWireOptions) {
             message: "the broker refused the test",
             subject: shown,
           };
-        registered = true;
+        registered = claims.jti;
+        expected.set(registered, lease);
         checkGateway(signal);
         const listed = await listGatewayTools({
           url: `http://127.0.0.1:${hostPort}/mcp`,
@@ -762,7 +785,10 @@ export async function wireMcp(options: McpWireOptions) {
           subject: shown,
         };
       } finally {
-        if (registered) await broker.endRun(runId).catch(() => undefined);
+        if (registered) {
+          expected.delete(registered);
+          await broker.endRun(runId).catch(() => undefined);
+        }
       }
     }
 

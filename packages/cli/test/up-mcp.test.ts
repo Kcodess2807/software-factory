@@ -50,13 +50,16 @@ it("wires preflight, a private egress binding and per-lease exchange through one
   let observed: unknown;
   let acceptedBearer: string | null = null;
   let upstreamBody = "";
+  const mixedGrants = [{ server: "tracker", tools: ["list_issues", "update_issue"] }];
+  let probeGrant: unknown;
+  const large = "x".repeat(1536 * 1024);
   const mcp = await wireMcp({
     stateDir,
     team: "test-team",
     clientKey,
     gatewayKey,
     vault: createMemoryVault(),
-    grants,
+    grants: mixedGrants,
     upstreams: [
       {
         server: "tracker",
@@ -66,7 +69,7 @@ it("wires preflight, a private egress binding and per-lease exchange through one
         revocationEndpoint: `${issuer}/revoke`,
         revocationCascadesToRefreshToken: true,
         clientId,
-        scopes: ["read"],
+        scopes: ["read", "write"],
       },
     ],
     now: () => now * 1_000,
@@ -103,9 +106,9 @@ it("wires preflight, a private egress binding and per-lease exchange through one
                 clientId,
                 subject: actor,
                 resource,
-                scopes: ["read"],
+                scopes: ["read", "write"],
               }),
-              scope: "read",
+              scope: "read write",
             });
           return as.fetch(request);
         }
@@ -134,9 +137,28 @@ it("wires preflight, a private egress binding and per-lease exchange through one
             async (request) => {
               acceptedBearer = request.headers.get("authorization");
               upstreamBody = await request.text();
+              const rpc = upstreamBody && JSON.parse(upstreamBody);
+              if (rpc.method === "initialize")
+                return Response.json({ jsonrpc: "2.0", id: rpc.id, result: {} });
+              if (rpc.method === "notifications/initialized")
+                return new Response(null, { status: 202 });
+              if (rpc.method === "tools/list") {
+                const payload = acceptedBearer?.split(".")[1] ?? "";
+                const { allowed } = JSON.parse(Buffer.from(payload, "base64url").toString());
+                probeGrant = allowed;
+                return Response.json({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  result: {
+                    tools: allowed.tracker.tools.map((name: string) => ({
+                      name: `tracker_${name}`,
+                    })),
+                  },
+                });
+              }
               if (upstreamBody)
                 return new Response(
-                  'data: {"jsonrpc":"2.0","id":1,"result":{"text":"test@example.com 123-45-6789"}}\n\n',
+                  `data: {"jsonrpc":"2.0","id":1,"result":{"text":"test@example.com 123-45-6789","padding":"${large}"}}\n\n`,
                   {
                     headers: { "content-type": "text/event-stream" },
                   },
@@ -179,7 +201,7 @@ it("wires preflight, a private egress binding and per-lease exchange through one
   try {
     expect(launch?.config.contents).toContain("maxEntries: 0");
     expect(launch?.config.contents).toContain("failureMode: failClosed");
-    expect(mcp.preflight.server("tracker")).toEqual({ resource, scopes: ["read"] });
+    expect(mcp.preflight.server("tracker")).toEqual({ resource, scopes: ["read", "write"] });
     expect(await mcp.preflight.check.check(check, signal)).toMatchObject({
       ok: true,
       value: [{ reason: "needs_connection" }],
@@ -190,6 +212,12 @@ it("wires preflight, a private egress binding and per-lease exchange through one
     );
     expect(await connection.text()).toContain('{"connected":true}');
     expect(observed).toEqual({ ok: true, value: [] });
+    const probe = await mcp.probe(
+      { server: "tracker", profile: "triage", tools: ["list_issues", "update_issue"] },
+      signal,
+    );
+    expect(probe).toMatchObject({ ok: true, tools: [{ name: "list_issues" }] });
+    expect(probeGrant).toEqual({ tracker: { resource, tools: ["list_issues"], scopes: ["read"] } });
 
     expect(
       await mcp.openAttempt({ runId }, { id: "unused", grantedAt: 0, expiresAt: 0, cap: 0 }),
@@ -202,6 +230,7 @@ it("wires preflight, a private egress binding and per-lease exchange through one
     };
     const stage = {
       ...attempt,
+      profile: { name: "triage", spec: { mcp: mixedGrants, context: { budget_tokens: 100 } } },
       stage: check.stage,
       permissions: "workspace_write" as const,
       outputs: [],
@@ -248,11 +277,18 @@ it("wires preflight, a private egress binding and per-lease exchange through one
     const claims = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString());
     expect(claims).toMatchObject({
       run_id: runId,
+      allowed: probeGrant,
       stageAccess: "read_only",
       repo: stage.repo.slug,
       stageId: "triage",
       attempt: 1,
     });
+    const discovery = await mcp.probe(
+      { server: "tracker", profile: "publish", tools: ["update_issue"] },
+      signal,
+    );
+    expect(discovery).toMatchObject({ ok: true, tools: [] });
+    expect(probeGrant).toEqual({ tracker: { resource, tools: [], scopes: ["read"] } });
     const args = {
       email: "test@example.com",
       key: "Bearer test-token-example",
@@ -273,6 +309,7 @@ it("wires preflight, a private egress binding and per-lease exchange through one
       key: "[REDACTED]",
       card: "[REDACTED]",
     });
+    expect(response.body.includes(large)).toBe(true);
     expect(response.body).toContain('"text":"[REDACTED] [REDACTED]"');
     expect(acceptedBearer === `Bearer ${token}`).toBe(true);
     const layout = isolatedLayout("codex", {
@@ -295,7 +332,7 @@ it("wires preflight, a private egress binding and per-lease exchange through one
       launch?.config.contents ?? "",
     )?.[1];
     if (!tokenEndpoint) throw new Error("MCP broker endpoint missing");
-    async function exchange(subjectToken: string) {
+    async function exchange(subjectToken: string, target: Record<string, string> = {}) {
       const assertion = await signClientAssertion(gatewayKey, {
         clientId: "factory-mcp-gateway",
         audience: mcp.brokerIssuer,
@@ -309,10 +346,14 @@ it("wires preflight, a private egress binding and per-lease exchange through one
           client_assertion_type: CLIENT_ASSERTION_TYPE,
           client_assertion: assertion,
           subject_token: subjectToken,
+          ...target,
           subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
           resource,
         }),
       });
+    }
+    for (const target of [{ run_id: "other" }, { repo: "team/other" }, { scope: "write" }]) {
+      expect((await exchange(token, target)).status).toBe(403);
     }
     expect(await (await exchange(token)).json()).toMatchObject({ expires_in: 10, scope: "read" });
     now = 1_008;

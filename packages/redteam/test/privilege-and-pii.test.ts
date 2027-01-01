@@ -9,6 +9,8 @@ import {
   keyResolver,
   mintRunToken,
   publicJwks,
+  type RegisteredLease,
+  readOnlyGrants,
   type StageBinding,
   signClientAssertion,
   TOKEN_EXCHANGE_GRANT,
@@ -49,6 +51,7 @@ async function fixture() {
     ttlSeconds: 60,
     allowed: { tracker: { resource, tools: ["list_issues"], scopes: ["issues:read"] } },
   });
+  let expected: RegisteredLease | undefined = lease;
   let calls = 0;
   const broker = createBroker({
     issuer,
@@ -59,6 +62,7 @@ async function fixture() {
         clientId: "gateway",
         keys: keyResolver({ jwks: publicJwks(gateway) }),
         runTokenAudience: audience,
+        expected: (jti) => (jti === claims.jti ? expected : undefined),
       },
     ],
     resources: [{ resource, issuer, tokenEndpoint: `${issuer}/oauth`, clientId: "broker" }],
@@ -81,6 +85,9 @@ async function fixture() {
     }),
   ).toEqual({ status: "registered" });
   return {
+    bind(change?: Partial<RegisteredLease>) {
+      expected = change && { ...lease, ...change };
+    },
     verify: (expected: StageBinding) =>
       verifyRunToken(token, { issuer, audience, keys, now, expected }),
     async exchange(target: Record<string, string>) {
@@ -164,6 +171,87 @@ it("refuses an active credential used for another run, repository, stage or atte
     attempt: "2",
   })) {
     expect(await f.exchange({ [name]: value })).toBe(403);
+  }
+});
+
+it("checks the registered lease even when the gateway sends no target fields", async () => {
+  const f = await fixture();
+  for (const change of [
+    { runId: "different" },
+    { repo: "team/other" },
+    { id: "other-lease" },
+    undefined,
+  ]) {
+    f.bind(change);
+    expect(await f.exchange({})).toBe(403);
+  }
+});
+
+it("preserves only explicit Git inspections on read-only stages", () => {
+  const inspections = ["diff", "show", "grep", "log"];
+  const policy = permissionPolicy(
+    {
+      name: "review",
+      description: "Review",
+      tools: {
+        allow: [
+          "Bash",
+          "Bash(git *)",
+          "Bash(git push *)",
+          ...inspections.map((verb) => `Bash(git ${verb} *)`),
+        ],
+      },
+    },
+    "read_only",
+  );
+  const decision = (command: string) =>
+    decidePermission(policy, { tool: "Bash", input: { command } }).decision;
+  for (const verb of inspections) expect(decision(`git ${verb} HEAD`)).toBe("allow");
+  for (const command of [
+    "git push origin main",
+    "git checkout main",
+    "git add .",
+    "git diff --output=file",
+    "git log HEAD && git push",
+    "git show HEAD > file",
+    "touch file",
+  ])
+    expect(decision(command)).toBe("deny");
+});
+
+it("agrees on common read tools at the broker and stage boundaries", () => {
+  const reads = [
+    "query_metrics",
+    "issue_read",
+    "getIssue",
+    "notion-search",
+    "get_commit",
+    "listEvents",
+    "search_logs",
+    "read_issue",
+    "describePod",
+    "fetchData",
+  ];
+  const writes = [
+    "write_issue",
+    "push",
+    "create_issue",
+    "comment_issue",
+    "getAndDelete",
+    "admin_read",
+    "unknown",
+  ];
+  const tools = [...reads, ...writes];
+  const allowed = readOnlyGrants({ tracker: { resource, tools, scopes: ["read", "write"] } });
+  expect(allowed.tracker).toEqual({ resource, tools: reads, scopes: ["read"] });
+  const policy = permissionPolicy({ name: "review", description: "Review" }, "read_only", [
+    { server: "tracker", tools },
+  ]);
+  for (const tool of tools) {
+    const request = { tool: `mcp__gateway__tracker_${tool}`, input: {} };
+    expect(decidePermission(policy, request).decision).toBe(
+      reads.includes(tool) ? "allow" : "deny",
+    );
   }
 });
 

@@ -334,10 +334,13 @@ describe("triage", () => {
     const [turn] = await fake.recorded();
     if (!turn) throw new Error("no turn recorded");
     const allowed = turn.args.slice(turn.args.indexOf("--allowedTools") + 1);
-    expect(allowed.slice(0, 6)).toEqual([
+    expect(allowed.slice(0, 9)).toEqual([
       "Read",
       "Glob",
       "Grep",
+      "Bash(git log *)",
+      "Bash(git show *)",
+      "Bash(git grep *)",
       "Write(./.factory-out/**)",
       "Edit(./.factory-out/**)",
       "mcp__factory__ask",
@@ -455,7 +458,8 @@ describe("triage", () => {
     expect(proxy.opened[0]?.pushRefs).toEqual([]);
     const [turn] = await fake.recorded();
     expect(turn?.args).toContain("--allowedTools");
-    expect(turn?.args).not.toContain("Bash(git log *)");
+    expect(turn?.args).toContain("Bash(git log *)");
+    expect(turn?.args).not.toContain("Bash(git push *)");
   });
 
   test("fails the attempt when the agent pushes from a read-only stage", async () => {

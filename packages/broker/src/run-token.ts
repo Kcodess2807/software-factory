@@ -95,6 +95,7 @@ export async function mintRunToken(
   const stageId = input.stageId ?? lease?.stageId;
   const repo = input.repo ?? lease?.repo;
   const attempt = input.attempt ?? lease?.attempt;
+  const stageAccess = input.stageAccess ?? lease?.stageAccess ?? "read_only";
   const claims: RunTokenClaims = {
     iss: input.issuer,
     sub: `run:${input.runId}`,
@@ -106,7 +107,7 @@ export async function mintRunToken(
     jti: input.jti ?? crypto.randomUUID(),
     run_id: input.runId,
     // A run without stage metadata (e.g. a connection probe) never acquires write access.
-    stageAccess: input.stageAccess ?? lease?.stageAccess ?? "read_only",
+    stageAccess,
     ...(stageId !== undefined && { stageId }),
     ...(attempt !== undefined && { attempt }),
     ...(repo !== undefined && { repo }),
@@ -114,7 +115,7 @@ export async function mintRunToken(
     profile: input.profile,
     act: { sub: input.actor ?? `bot:${input.team}` },
     ...(input.onBehalfOf === undefined ? {} : { obo: input.onBehalfOf }),
-    allowed: input.allowed,
+    allowed: stageAccess === "read_only" ? readOnlyGrants(input.allowed) : input.allowed,
   };
   const problem = claimsProblem(claims);
   if (problem !== undefined) throw new TypeError(`refusing to mint a run token: ${problem}`);
@@ -139,9 +140,12 @@ export interface RunTokenError {
   readonly detail: string;
 }
 
+/** Coordinator snapshot for a token on a shared gateway. Probes lack a repository. */
+export type RegisteredLease = BrokerLease & Pick<StageBinding, "runId" | "stageAccess">;
+
 export interface VerifyRunTokenOptions {
   /** Trusted consumer context, including the access required for this lease (write for push). */
-  readonly expected?: StageBinding;
+  readonly expected?: StageBinding | ((jti: string) => RegisteredLease | undefined);
   readonly issuer: string;
   readonly audience: string;
   readonly keys: KeyResolver;
@@ -181,10 +185,16 @@ export async function verifyRunToken(
   }
   const problem = claimsProblem(payload);
   if (problem !== undefined) return err({ code: "bad_claims", detail: problem });
-  const expected = options.expected;
+  // Resolve shared-gateway authority only after verifying the signed token identifier.
+  const expected =
+    typeof options.expected === "function"
+      ? options.expected(payload.jti as string)
+      : options.expected;
   if (
-    expected &&
-    (expected.runId !== payload.run_id ||
+    options.expected &&
+    (!expected ||
+      ("id" in expected && expected.id !== payload.lease_id) ||
+      expected.runId !== payload.run_id ||
       expected.stageId !== payload.stageId ||
       expected.repo !== payload.repo ||
       expected.attempt !== payload.attempt ||
@@ -225,11 +235,43 @@ function mutatingName(name: string): boolean {
   );
 }
 
-function readTool(tool: string): boolean {
+// Mirrored in agent-stage permissions. The cross-package suite checks both decisions.
+export function readTool(tool: string): boolean {
+  if (!/^[A-Za-z0-9_.-]{1,128}$/.test(tool)) return false;
+  const words = tool
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[._-]/);
+  if (
+    words.some(
+      (word) =>
+        !word ||
+        /^(write|push|admin|delete|edit|update|create|mutate|post|merge|publish|remove|set|add|comment)$/.test(
+          word,
+        ),
+    )
+  )
+    return false;
   return (
-    !mutatingName(tool) &&
-    /^(?:read|get|list|search|find|show|describe|fetch|lookup)(?:[._-][a-z0-9_-]+)?$/i.test(tool)
+    /^(read|get|list|search|query|find|show|describe|fetch|lookup)$/.test(words[0] ?? "") ||
+    words.at(-1) === "read" ||
+    /^[a-z0-9]+-search$/i.test(tool)
   );
+}
+
+/** Narrow profiles at issuance only. Verification rejects any over-broad signed claim. */
+export function readOnlyGrants(allowed: RunTokenClaims["allowed"]): Record<string, AllowedServer> {
+  const result: Record<string, AllowedServer> = Object.create(null);
+  for (const [name, server] of Object.entries(allowed)) {
+    const tools = server.tools.filter(readTool);
+    const scopes = server.scopes.filter(readScope);
+    // An explicitly empty tool list permits discovery but no tool calls.
+    if ((tools.length || !server.tools.length) && scopes.length)
+      result[name] = { ...server, tools, scopes };
+  }
+  if (Object.keys(allowed).length && !Object.keys(result).length)
+    throw new TypeError("read-only stage requires read tools and explicit read scopes");
+  return result;
 }
 
 /** Returns what is wrong with the claims' shape, or undefined when they are well formed. */

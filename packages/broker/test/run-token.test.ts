@@ -67,6 +67,33 @@ describe("run token", () => {
     expect(result.value.allowed.tracker?.tools).toEqual(["read_issue"]);
   });
 
+  it("narrows mixed grants before signing and refuses an all-write profile", async () => {
+    const { key, verify } = await setup();
+    const mixed = {
+      resource: TRACKER,
+      tools: ["get_commit", "issue_read", "update_issue"],
+      scopes: ["read", "write"],
+    };
+    const write = {
+      resource: "https://example.com/write",
+      tools: ["create_issue"],
+      scopes: ["write"],
+    };
+    const { token, claims } = await mintRunToken(key, {
+      ...baseInput(),
+      allowed: { mixed, write },
+    });
+    expect(claims.allowed).toEqual({
+      mixed: { resource: TRACKER, tools: ["get_commit", "issue_read"], scopes: ["read"] },
+    });
+    expect((await verify(token)).ok).toBe(true);
+    expect(mixed.tools).toHaveLength(3);
+    await expect(mintRunToken(key, { ...baseInput(), allowed: { write } })).rejects.toThrow(
+      "read-only",
+    );
+    expect(claimsProblem({ ...claims, allowed: { mixed } })).toContain("read-only");
+  });
+
   it("requires a complete write binding and refuses overrides of a scoped lease", async () => {
     const { key, keys } = await setup();
     const input = baseInput();

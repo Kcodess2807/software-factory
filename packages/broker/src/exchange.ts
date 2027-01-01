@@ -1,6 +1,6 @@
 import { authenticateClient, type ClientRecord, type ReplayCache } from "./client-auth.ts";
 import type { KeyResolver } from "./keys.ts";
-import { leaseScope, type StageBinding } from "./lease.ts";
+import { leaseScope } from "./lease.ts";
 import {
   ACCESS_TOKEN_TYPE,
   JWT_TOKEN_TYPE,
@@ -11,7 +11,12 @@ import {
   TOKEN_EXCHANGE_GRANT,
 } from "./oauth.ts";
 import { err, ok, type Result } from "./result.ts";
-import { type RunTokenClaims, readScope, verifyRunToken } from "./run-token.ts";
+import {
+  type RunTokenClaims,
+  readScope,
+  type VerifyRunTokenOptions,
+  verifyRunToken,
+} from "./run-token.ts";
 import type { RunRegistry } from "./runs.ts";
 import type { UpstreamResource, UpstreamTokenSource } from "./upstream.ts";
 
@@ -22,8 +27,8 @@ export interface GatewayClient extends ClientRecord {
    * token minted for another gateway is refused even if this one is fooled.
    */
   readonly runTokenAudience: string;
-  /** For a gateway dedicated to one stage, pin its authority independently of the JWT. */
-  readonly expected?: StageBinding;
+  /** Pin a dedicated gateway to a stage or resolve a shared gateway's registered authority. */
+  readonly expected?: VerifyRunTokenOptions["expected"];
 }
 
 export interface ExchangeContext {

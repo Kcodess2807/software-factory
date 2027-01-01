@@ -5,13 +5,21 @@ const MASK = "[REDACTED]";
 const SECRET_KEY =
   /^(?:authorization|bearer|(?:x[-_])?api[-_]?key|(?:access[-_]?|refresh[-_]?|auth[-_]?|api[-_]?)?token)$/i;
 const CREDENTIAL =
-  /\b(?:bearer\s+|(?:x[-_])?api[-_]?(?:key|token)["']?\s*[:=]\s*["']?)[^\s"',;<>]+|\b(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[a-z0-9_.-]+/gi;
-const EMAIL = /(?<![\w.+%-])[\w.!#$%&'*+/=?^`{|}~-]{1,64}@[\w-]+(?:\.[\w-]+)+/g;
-const SSN = /(?<!\d)\d{3}([- ]?)\d{2}\1\d{4}(?!\d)/g;
-// Match standard groups separately so an adjacent SSN or phone never becomes part of a card.
-const CARD = /(?<!\d)(?:\d{13,19}|\d{4}([ -])\d{4}\1\d{4}\1\d{4}|\d{4}([ -])\d{6}\2\d{5})(?!\d)/g;
+  /\b(?:(?:bearer|basic)\s+|(?:(?:x[-_])?api[-_]?(?:key|token)|(?:access|refresh|auth)[-_]?token)["']?\s*[:=]\s*["']?)[^\s"',;&<>]+|\b(?:gh[pousr]_|github_pat_|sk-|sk_live_|glpat-|xox[baprs]-)[a-z0-9_.-]+|\bAKIA[A-Z0-9]{16}\b|\beyJ[\w-]+\.[\w-]+\.[\w-]+/gi;
+const EMAIL =
+  /(?<![\w.+%-])[\w.!#$%&'*+/=?^`{|}~-]{1,64}@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,63}(?![\w-])/gi;
+const SSN = /(?<![a-z0-9])\d{3}([- ])\d{2}\1\d{4}(?![a-z0-9])/gi;
+// Only free-standing card strings. Never match a digit sequence inside a hash.
+const CARD =
+  /(?<![a-z0-9])(?:\d{13,19}|\d{4}([ -])\d{4}\1\d{4}\1\d{4}|\d{4}([ -])\d{6}\2\d{5})(?![a-z0-9])/gi;
 const PHONE =
-  /(?<!\d)(?:\+\d(?:[ ().-]?\d){7,14}|(?:\+?1[ .-]?)?(?:\(\d{3}\)|\d{3})[ .-]?\d{3}[ .-]?\d{4})(?!\d)/g;
+  /(?<![a-z0-9])(?:\+\d(?:[ ().-]?\d){7,14}|(?:\+?1[ .-]?)?(?:\(\d{3}\)[ .-]?|\d{3}[ .-])\d{3}[ .-]\d{4})(?![a-z0-9])/gi;
+
+// Both supported runtimes implement source-preserving JSON. The workspace targets ES2023.
+const lossless = JSON as typeof JSON & {
+  rawJSON(source: string): object;
+  isRawJSON(value: unknown): boolean;
+};
 
 function luhn(number: string): boolean {
   const digits = number.replaceAll(/\D/g, "");
@@ -27,7 +35,7 @@ function luhn(number: string): boolean {
 function scrub(text: string): string {
   return text
     .replace(CREDENTIAL, MASK)
-    .replace(EMAIL, MASK)
+    .replace(EMAIL, (address) => (address.toLowerCase() === "git@github.com" ? address : MASK))
     .replace(SSN, MASK)
     .replace(CARD, (candidate) => (luhn(candidate) ? MASK : candidate))
     .replace(PHONE, MASK);
@@ -50,37 +58,38 @@ export function createPiiRedactor(policy: GatewayPiiPolicy = {}) {
 
   function redact(value: unknown): unknown {
     if (typeof value === "string") return text(value);
-    if (typeof value === "number") {
-      // JSON may already have rounded a card number beyond Number.MAX_SAFE_INTEGER.
-      return (Number.isInteger(value) && !Number.isSafeInteger(value)) ||
-        scrub(String(value)) !== String(value)
-        ? MASK
-        : value;
-    }
-    if (!value || typeof value !== "object") return value;
+    if (!value || typeof value !== "object" || lossless.isRawJSON(value)) return value;
     if (Array.isArray(value)) return value.map(redact);
     const result: Record<string, unknown> = Object.create(null);
     for (const [key, item] of Object.entries(value)) {
       const safeKey = text(key);
       if (Object.hasOwn(result, safeKey)) throw new Error("ambiguous redacted keys");
-      result[safeKey] = SECRET_KEY.test(key) ? MASK : redact(item);
+      result[safeKey] = SECRET_KEY.test(key) && typeof item === "string" ? MASK : redact(item);
     }
     return result;
   }
 
   function rpc(message: unknown): unknown {
     if (Array.isArray(message)) return message.map(rpc);
-    if (!message || typeof message !== "object") return redact(message);
+    if (!message || typeof message !== "object" || lossless.isRawJSON(message))
+      return redact(message);
     // Keep JSON-RPC correlation IDs intact. Free-form keys and nested IDs are payload data.
     const { id, ...body } = message as Record<string, unknown>;
     const safe = redact(body) as Record<string, unknown>;
     if (typeof id === "string" && text(id) !== id) throw new Error("sensitive RPC identifier");
-    if (typeof id === "string" || typeof id === "number" || id === null) safe.id = id;
+    if (typeof id === "string" || typeof id === "number" || id === null || lossless.isRawJSON(id))
+      safe.id = id;
     return safe;
   }
 
   function json(value: string): string {
-    return JSON.stringify(rpc(JSON.parse(value)));
+    // JSON.parse alone rounds large numeric IDs before we can forward them.
+    const parsed = JSON.parse(value, (_key, item, context?: { source?: string }) =>
+      typeof item === "number" && !Number.isSafeInteger(item) && context?.source
+        ? lossless.rawJSON(context.source)
+        : item,
+    );
+    return JSON.stringify(rpc(parsed));
   }
 
   function event(lines: string[]): string {
@@ -106,9 +115,9 @@ export function createPiiRedactor(policy: GatewayPiiPolicy = {}) {
     let lines: string[] = [];
     let afterCR = false;
     let bytes = 0;
-    // Same per-message budget as the gateway's tools/list probe. SSE streams can stay open.
+    // Bound each JSON body or SSE event independently. SSE streams can stay open.
     const checkSize = (length: number) => {
-      if (length > 1024 * 1024) throw new Error("MCP message too large");
+      if (length > 8 * 1024 * 1024) throw new Error("MCP message too large");
     };
     function consume(chunk: string, end: boolean) {
       if (format !== "sse") {

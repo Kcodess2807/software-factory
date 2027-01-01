@@ -65,6 +65,7 @@ export type {
   AllowedServer,
   MintedRunToken,
   MintRunTokenInput,
+  RegisteredLease,
   RunTokenClaims,
   RunTokenError,
   RunTokenErrorCode,
@@ -74,7 +75,9 @@ export {
   claimsProblem,
   mintRunToken,
   RUN_TOKEN_TYP,
+  readOnlyGrants,
   readScope,
+  readTool,
   verifyRunToken,
 } from "./run-token.ts";
 export type {

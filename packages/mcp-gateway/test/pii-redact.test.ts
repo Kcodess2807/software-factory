@@ -1,3 +1,4 @@
+import { randomBytes, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { expect, it } from "vitest";
 import { createPiiRedactor, generateGatewayConfig } from "../src/index.ts";
@@ -8,14 +9,14 @@ const pii = createPiiRedactor();
 
 it("scrubs nested keys, credentials, numbers and adjacent identifiers without mutating input", () => {
   const data = {
-    list: [true, null, 7, 4111111111111111, 123456789, 2125550100],
+    list: [true, null, 7, "4111111111111111", 123456789, 2125550100],
     details: { "test@example.com": { apiKey: "test-token-key", access_token: "test-token-auth" } },
     text: "123-45-6789 4111 1111 1111 1111 +1 (212) 555-0100",
     other: "API_KEY=test-token-hidden; +44 20 7946 0958",
   };
   const safe = pii.redact(data);
   expect(safe).toEqual({
-    list: [true, null, 7, mask, mask, mask],
+    list: [true, null, 7, mask, 123456789, 2125550100],
     details: { [mask]: { apiKey: mask, access_token: mask } },
     text: [mask, mask, mask].join(" "),
     other: `${mask}; ${mask}`,
@@ -28,7 +29,7 @@ it("scrubs nested keys, credentials, numbers and adjacent identifiers without mu
 });
 
 it("limits exceptions to trusted whole repository identifiers", () => {
-  const repo = "team/project-2125550100";
+  const repo = "team/project-212-555-0100";
   const configured = createPiiRedactor({ safeRepoIdentifiers: [repo] });
   expect(configured.redact(repo)).toBe(repo);
   expect(configured.redact(`${repo} test@example.com`)).toBe(`team/project-${mask} ${mask}`);
@@ -76,4 +77,72 @@ it("never forwards malformed JSON or ambiguous redacted keys", async () => {
   await expect(filter('{"test@example.com":1,"other@example.com":2}', "json")).rejects.toThrow(
     "invalid MCP message",
   );
+});
+
+it("preserves repository identifiers and numeric data across 1,000 random records", async () => {
+  const records = Array.from({ length: 1000 }, (_, i) => ({
+    sha: randomBytes(20).toString("hex"),
+    uuid: randomUUID(),
+    seconds: 1800000000 + i,
+    milliseconds: 1800000000000 + i,
+    comment_id: 2345678901,
+    clone: "git@github.com:org/repo.git",
+    version: "pkg@10.0.1",
+    ids: ["123456789", "2125550100", "12125550100", "a4111111111111111b"],
+  }));
+  expect(pii.redact(records)).toEqual(records);
+  const result = await filter(
+    '{"id":1234567890123456789,"result":{"issue_id":9876543210987654321}}',
+    "json",
+  );
+  expect(result).toContain('"id":1234567890123456789');
+  expect(result).toContain('"issue_id":9876543210987654321');
+});
+
+it("preserves tools/list schemas and masks string values under sensitive keys", async () => {
+  const keys = ["token", "api_key", "authorization", "access_token"];
+  const properties = Object.fromEntries(
+    keys.map((key) => [key, { type: "string", description: "optional" }]),
+  );
+  const schema = {
+    jsonrpc: "2.0",
+    id: 2,
+    result: { tools: [{ name: "read", inputSchema: { type: "object", properties } }] },
+  };
+  expect(JSON.parse(await filter(JSON.stringify(schema), "json"))).toEqual(schema);
+  for (const key of keys)
+    expect(pii.redact({ [key]: "test-token-value" })).toEqual({ [key]: mask });
+});
+
+it("scrubs bare and labeled credentials and formatted domestic phone numbers", () => {
+  for (const value of [
+    "eyJtest.test-token.test-signature",
+    "glpat-test-token",
+    `AKIA${"TEST".repeat(4)}`,
+    "sk_live_test_token",
+    "access_token=test-token",
+    "Basic dGVzdDp0ZXN0",
+    "212-555-0100",
+    "(212) 555-0100",
+    "+12125550100",
+  ])
+    expect(pii.redact(value)).toBe(mask);
+});
+
+it("redacts multi-megabyte JSON and SSE messages and bounds individual messages", async () => {
+  const data = "x".repeat(2 * 1024 * 1024);
+  for (const format of ["json", "sse"] as const) {
+    const message = JSON.stringify({ result: { data, email: "test@example.com" } });
+    const body = format === "sse" ? `data: ${message}\n\n` : message;
+    const stream = Readable.from([body.slice(0, 900000), body.slice(900000)]).pipe(
+      pii.stream(format),
+    );
+    let output = "";
+    for await (const chunk of stream) output += chunk;
+    expect(output === body.replace("test@example.com", mask)).toBe(true);
+  }
+  const stream = Readable.from([JSON.stringify({ result: data.repeat(4) })]).pipe(
+    pii.stream("json"),
+  );
+  await expect(stream.toArray()).rejects.toThrow("invalid MCP message");
 });
