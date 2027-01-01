@@ -3919,7 +3919,7 @@ describe("live guidance", () => {
     });
   }
 
-  test("a preview command runs after setup and readiness is checked before publication", async () => {
+  async function readOnlyPreview(editCheckout: boolean) {
     const reserve = await import("node:net").then(({ createServer }) => createServer());
     reserve.listen(0, "127.0.0.1");
     await once(reserve, "listening");
@@ -3936,7 +3936,12 @@ describe("live guidance", () => {
         {
           prompt: `Preview port: ${port}`,
           stdout: "claude/simple.jsonl",
-          run: `while ! grep -q yes ${JSON.stringify(marker)}; do sleep 0.1; done; ${writeOutput(triage, "triage.json")}`,
+          run: [
+            `while ! grep -q yes ${JSON.stringify(marker)}; do sleep 0.1; done`,
+            "test ! -e .next/cache",
+            ...(editCheckout ? ["echo changed > README.md"] : []),
+            writeOutput(triage, "triage.json"),
+          ].join(" && "),
         },
       ],
     });
@@ -3947,26 +3952,45 @@ describe("live guidance", () => {
           setup: ["printf ready > preview-ready"],
           preview: {
             port,
-            ready_path: "/preview-ready",
-            command: `test -f preview-ready && python3 -m http.server ${port} --bind 127.0.0.1`,
+            ready_path: "/.next/cache",
+            // Wait for the harness to start so the cache write happens during the turn.
+            command: [
+              `while ! test -s ${JSON.stringify(fake.record)}; do sleep 0.1; done`,
+              "mkdir -p .next && cp preview-ready .next/cache",
+              `exec python3 -m http.server ${port} --bind 127.0.0.1`,
+            ].join(" && "),
           },
         },
       },
     });
+    let published: { port: number; cache: string } | undefined;
     const h = hooks({
       session: {
         onGuidance: () => () => {},
         delivered() {},
         async preview(opened, target) {
-          expect(opened).toBe(port);
-          expect(await (await fetch(new URL("/preview-ready", target))).text()).toBe("ready");
+          const cache = await (await fetch(new URL("/.next/cache", target))).text();
+          published = { port: opened, cache };
           await writeFile(marker, "yes");
           return { ok: true, value: { url: "http://preview.test:7400/" } };
         },
       },
     });
     const outcome = await createAgentStageExecutor(deps(fake.factory)).run(attempt, h);
-    expect(outcome.kind).toBe("submitted");
+    expect(published).toEqual({ port, cache: "ready" });
     expectCleanedUp();
+    return outcome;
+  }
+
+  test("a preview command runs after setup and writes its cache during a read-only turn", async () => {
+    expect((await readOnlyPreview(false)).kind).toBe("submitted");
+  });
+
+  test("a preview cache write does not excuse a read-only agent editing the checkout", async () => {
+    expect(await readOnlyPreview(true)).toMatchObject({
+      kind: "failed",
+      error: { code: "read_only_violation" },
+      retryable: false,
+    });
   });
 });

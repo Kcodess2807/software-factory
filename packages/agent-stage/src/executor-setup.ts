@@ -173,7 +173,8 @@ export async function run(this: Attempt): Promise<AgentStageOutcome> {
   );
   if (this.reason) return this.stopped();
   if (!prepared.ok) return this.failed(prepared.error);
-  if (stageAccess(request) === "read_only") {
+  const access = stageAccess(request);
+  if (access === "read_only") {
     // Keep fetches on the scoped proxy. Never let Git fall back to its fetch URL for pushes.
     const disabled = await this.git?.(["remote", "set-url", "--push", "origin", "/dev/null"]);
     if (disabled?.code !== 0)
@@ -196,15 +197,34 @@ export async function run(this: Attempt): Promise<AgentStageOutcome> {
     } else if (!this.hooks.session?.preview || !this.sandbox) {
       this.notes.push("This worker has no preview listener for its connection mode.");
     } else {
-      this.closePreview = startPreview({
-        sandbox: this.sandbox,
-        preview,
-        session: this.hooks.session,
-        signal: this.halt.signal,
-        cwd: REPO_DIR,
-        env: prepared.value,
-        note: (message) => this.notes.push(message),
-      });
+      // Dev servers write caches while the agent runs. Give a read-only stage's
+      // server a private copy, including setup files, destroyed with the sandbox.
+      // Write stages still preview the agent's live edits.
+      let cwd: string | undefined = REPO_DIR;
+      if (preview.command && access === "read_only") {
+        const copy = `preview-${crypto.randomUUID()}`;
+        const copied = await this.wait("sandbox_timeout", "copy preview checkout", () =>
+          runCommand(sandbox, ["cp", "-RP", `${REPO_DIR}/.`, copy], {
+            env: prepared.value,
+            signal: this.halt.signal,
+          }),
+        );
+        if (this.reason) return this.stopped();
+        cwd = copied.code === 0 ? copy : undefined;
+      }
+      if (!cwd) {
+        this.notes.push("The preview could not start because its checkout could not be copied.");
+      } else {
+        this.closePreview = startPreview({
+          sandbox: this.sandbox,
+          preview,
+          session: this.hooks.session,
+          signal: this.halt.signal,
+          cwd,
+          env: prepared.value,
+          note: (message) => this.notes.push(message),
+        });
+      }
     }
   }
 
@@ -232,14 +252,14 @@ export async function run(this: Attempt): Promise<AgentStageOutcome> {
     this.wait("sandbox_timeout", "verify read-only checkout", () =>
       checkoutDigest(sandbox, prepared.value, this.halt.signal),
     );
-  const before = stageAccess(request) === "read_only" ? await snapshot() : undefined;
+  const before = access === "read_only" ? await snapshot() : undefined;
   if (before && !before.ok) return this.failed(before.error);
   this.setStep("start harness session");
   const started = await this.startSession(driver.value, {
     ...spec.value,
     permissions: permissionPolicy(
       request.agent.meta,
-      stageAccess(request),
+      access,
       request.profile?.spec.mcp,
       request.repo.head ? request.repo.baseSha : undefined,
     ),
