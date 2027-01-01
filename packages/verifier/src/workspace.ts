@@ -378,7 +378,7 @@ export function createVerifierProvider(options: VerifierOptions): VerifierProvid
         signal.throwIfAborted();
         const existing = revisions.get(rev);
         if (existing) return existing.ready;
-        const box = provider.create(spec);
+        const box = provider.create(spec, signal);
         const pending = { box, ready: box.then((sandbox) => prepare(sandbox, rev)) };
         revisions.set(rev, pending);
         boxes.add(pending);

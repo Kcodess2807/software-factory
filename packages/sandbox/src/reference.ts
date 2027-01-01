@@ -31,7 +31,7 @@ type ReferenceOptions = {
   id: string;
   isolation: SandboxRef["isolation"];
   capabilities: SandboxCapabilities;
-  provision(id: string, spec: SandboxSpec): Promise<Backend>;
+  provision(id: string, spec: SandboxSpec, signal?: AbortSignal): Promise<Backend>;
 };
 
 export function unsupported(setting: string): never {
@@ -255,7 +255,8 @@ export function referenceProvider(options: ReferenceOptions): SandboxProvider {
   return {
     id: options.id,
     capabilities: () => options.capabilities,
-    async create(spec) {
+    async create(spec, signal) {
+      signal?.throwIfAborted();
       spec = structuredClone(spec);
       validate(spec, options.capabilities);
       const id = randomUUID();
@@ -265,7 +266,7 @@ export function referenceProvider(options: ReferenceOptions): SandboxProvider {
         labels: spec.labels ?? {},
         state: "running",
       };
-      const backend = await options.provision(id, spec);
+      const backend = await options.provision(id, spec, signal);
       ref.id = backend.id ?? id;
       const sandbox = manage(ref, spec, backend, () => boxes.delete(ref.id));
       boxes.set(ref.id, ref);

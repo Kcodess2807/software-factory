@@ -168,15 +168,14 @@ export function createDockerProvider(options: {
         "--filter",
         `label=${scopeLabel}=${prefix}`,
         "--no-trunc",
-        "-q",
+        "--format",
+        `{{.ID}} {{.Label "${ownerLabel}"}}`,
       ]),
     );
-    for (const id of networks.toString().trim().split("\n")) {
-      if (!/^[a-f0-9]{64}$/.test(id)) continue;
-      const owner = await capture(
-        docker(["network", "inspect", "--format", `{{index .Labels "${ownerLabel}"}}`, id]),
-      );
-      if (isDeadDockerOwner(owner.toString().trim())) await capture(docker(["network", "rm", id]));
+    for (const line of networks.toString().trim().split("\n")) {
+      const [id, owner] = line.split(" ");
+      if (!id || !/^[a-f0-9]{64}$/.test(id) || !owner || !isDeadDockerOwner(owner)) continue;
+      await capture(docker(["network", "rm", "--force", id]));
     }
     const volumes = await capture(
       docker([
@@ -235,7 +234,7 @@ export function createDockerProvider(options: {
       ...dockerCapabilities,
       secretInjection: !!options.resolveSecret,
     }),
-    async provision(id, spec: DockerSandboxSpec) {
+    async provision(id, spec: DockerSandboxSpec, signal) {
       const allowlist = spec.network?.mode === "allowlist";
       if (spec.devcontainer !== undefined && spec.image === undefined) {
         throw new SandboxError("invalid", "Resolve devcontainer to an image before provisioning");
@@ -313,10 +312,25 @@ export function createDockerProvider(options: {
         // so very short leases still start, then let Docker enforce crash-time expiration.
         let activate: (() => Promise<void>) | undefined;
         if (services) {
-          sidecars = await startSidecarServices(networkName, services, {
-            runId: spec.labels?.["io.agentrail.run"] ?? id,
-            labels: dockerOwnerLabels(prefix),
-          });
+          // After readiness only destroy() can detach the workload before removing its network.
+          signal?.throwIfAborted();
+          const startup = new AbortController();
+          const cancel = () => startup.abort(signal?.reason);
+          signal?.addEventListener("abort", cancel, { once: true });
+          try {
+            sidecars = await startSidecarServices(
+              networkName,
+              services,
+              {
+                runId: spec.labels?.["io.agentrail.run"] ?? id,
+                labels: dockerOwnerLabels(prefix),
+              },
+              startup.signal,
+            );
+          } finally {
+            signal?.removeEventListener("abort", cancel);
+          }
+          signal?.throwIfAborted();
         }
         if (spec.ports?.length) {
           try {
@@ -418,6 +432,7 @@ export function createDockerProvider(options: {
         await capture(invoke(["mkdir", "-m", "700", root], { stdin: false }));
         // The gateway lease begins after a potentially slow sandbox image pull.
         await activate?.();
+        signal?.throwIfAborted();
       } catch (error) {
         await destroy();
         throw error;

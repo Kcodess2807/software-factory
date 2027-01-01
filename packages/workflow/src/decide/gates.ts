@@ -351,6 +351,18 @@ export function passFailed(
       message: `${gate} failed.`,
     });
   }
+  function finishFailure(name: string, retriesUsed = 0, detail = `${name} failed.`) {
+    if (st?.kind === "gate" && (st.on_fail === "no_op" || st.on_fail === "fail"))
+      return status(m, st.on_fail === "fail" ? "failed" : "no_op", {
+        reason: "gate_failed",
+        detail,
+        stage: pass.stage,
+      });
+    return block(m, "gate_failed", detail, {
+      stage: pass.stage,
+      blocked: { gate: name, retriesUsed },
+    });
+  }
   // Only a recorded model decision can authorize a repair. In particular the
   // gate engine also calls a timeout "fail", without a model verdict.
   const waived = waivedGates(m, pass.artifactHash);
@@ -363,10 +375,18 @@ export function passFailed(
   const veto = vetoes[0];
   if (veto) {
     const author = changeAuthor(m, pass);
-    const used = author ? (m.s.gateRetries[author.id]?.used ?? 0) : 0;
+    const retries = author && own(m.s.gateRetries, author.id);
+    const used = retries?.used ?? 0;
+    // The event reports total gate retries. Translate each judge's remaining
+    // repairs into that same unit before applying the overall stage/run limit.
     const max = Math.min(
       author?.limits?.max_gate_retries ?? runLimits(m).max_gate_retries ?? 3,
-      ...vetoes.map((name) => judgeRetryPolicy(m.config.gates[name])?.max_attempts ?? 0),
+      ...vetoes.map(
+        (name) =>
+          used +
+          (judgeRetryPolicy(m.config.gates[name])?.max_attempts ?? 0) -
+          (own(retries?.judgeRepairs, name) ?? 0),
+      ),
     );
     const valid =
       pass.outcome === "failed" &&
@@ -389,18 +409,12 @@ export function passFailed(
         stage: pass.stage,
         blocked: { gate: veto },
       });
-    if (!author || used >= max || !feedback)
-      return block(
-        m,
-        "gate_failed",
-        used >= max
-          ? `${veto} exhausted its repair retries.`
-          : `${veto} has no safe repair target or feedback.`,
-        {
-          stage: pass.stage,
-          blocked: { gate: veto, retriesUsed: used },
-        },
-      );
+    if (used >= max) return finishFailure(veto, used, `${veto} exhausted its repair retries.`);
+    if (!author || !feedback)
+      return block(m, "gate_failed", `${veto} has no safe repair target or feedback.`, {
+        stage: pass.stage,
+        blocked: { gate: veto, retriesUsed: used },
+      });
     return retryAgent(m, author, "gate_failed", {
       gate: veto,
       fingerprint,
@@ -409,24 +423,7 @@ export function passFailed(
       retriesMax: max,
     });
   }
-  if (st?.kind === "gate") {
-    if (st.on_fail === "no_op")
-      return status(m, "no_op", {
-        reason: "gate_failed",
-        detail: `${gate} failed.`,
-        stage: pass.stage,
-      });
-    if (st.on_fail === "fail")
-      return status(m, "failed", {
-        reason: "gate_failed",
-        detail: `${gate} failed.`,
-        stage: pass.stage,
-      });
-    return block(m, "gate_failed", `${gate} failed.`, {
-      stage: pass.stage,
-      blocked: { gate, retriesUsed: 0 },
-    });
-  }
+  if (st?.kind === "gate") return finishFailure(gate);
   const targetId = st?.kind === "agent" ? st.on_gate_fail?.feedback_to : undefined;
   const target = targetId === undefined ? undefined : stageDef(m, targetId);
   const used = target ? (m.s.gateRetries[target.id]?.used ?? 0) : 0;

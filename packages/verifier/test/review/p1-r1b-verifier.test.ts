@@ -84,6 +84,7 @@ async function twoCommits() {
 /** A sandbox whose every command prints `stdoutBytes` of output. It records each spec. */
 function fakeSandboxes(stdoutBytes = 0) {
   const specs: SandboxSpec[] = [];
+  const signals: (AbortSignal | undefined)[] = [];
   const chunk = new Uint8Array(MiB).fill(120);
   const provider: SandboxProvider = {
     id: "review-fake",
@@ -99,8 +100,9 @@ function fakeSandboxes(stdoutBytes = 0) {
       warmPool: false,
       costReport: false,
     }),
-    async create(spec) {
+    async create(spec, signal) {
       specs.push(spec);
+      signals.push(signal);
       const box: Sandbox = {
         id: `box-${specs.length}`,
         async exec() {
@@ -134,23 +136,26 @@ function fakeSandboxes(stdoutBytes = 0) {
     },
     list: async () => [],
   };
-  return { provider, specs };
+  return { provider, specs, signals };
 }
 
 it("forwards runner services into each Docker verification sandbox", async () => {
   const fixture = await twoCommits();
   const boxes = fakeSandboxes();
   const services = { cache: { image: "redis:7.2" } };
+  const controller = new AbortController();
   const workspace = await createVerifierProvider({
     evidence: evidenceRecorder().evidence,
     sandboxProvider: boxes.provider,
     resolveRunner: () => ({ services }),
     namePrefix: "sf-p2-04-verifier",
-  })(fixture.change, { signal: new AbortController().signal });
+  })(fixture.change, { signal: controller.signal });
   try {
     await workspace.exec("head", { argv: ["true"] });
     await workspace.exec("base", { argv: ["true"] });
     expect(boxes.specs.map((s) => s.services)).toEqual([services, services]);
+    controller.abort();
+    expect(boxes.signals.map((signal) => signal?.aborted)).toEqual([true, true]);
   } finally {
     await workspace.dispose();
     await fixture.dispose();

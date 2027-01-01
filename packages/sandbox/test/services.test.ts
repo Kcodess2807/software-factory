@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -54,6 +55,10 @@ describe("Docker runner services", () => {
       "network",
       "create",
       "--internal",
+      "-o",
+      "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+      "-o",
+      "com.docker.network.bridge.gateway_mode_ipv6=isolated",
       "--label",
       "sf-sidecar=run-1",
       network,
@@ -114,11 +119,13 @@ describe("Docker runner services", () => {
       expect(calls.at(-1)).toEqual(["network", "rm", network]);
     }
   });
-  it("never removes a network it did not create", async () => {
+  it("never falls back to a host gateway or removes a network it did not create", async () => {
     const { calls, options } = harness(async () => {
-      throw Error("already exists");
+      throw Error("unsupported gateway mode");
     });
-    await expect(startSidecarServices(network, { db }, options)).rejects.toThrow("already exists");
+    await expect(startSidecarServices(network, { db }, options)).rejects.toThrow(
+      "unsupported gateway mode",
+    );
     expect(calls).toHaveLength(1);
   });
   it("bounds hanging probes and cleans up on abort during or after startup", async () => {
@@ -155,10 +162,40 @@ describe("Docker runner services", () => {
   });
 });
 
+it.skipIf(process.env.SANDBOX_REFERENCE_TESTS !== "1")(
+  "starts a reachable database on a real internal Docker bridge without a host gateway",
+  async () => {
+    const name = `sf-p2-04-${randomUUID()}`;
+    const image = "postgres:18-alpine";
+    const group = await startSidecarServices(
+      name,
+      {
+        db: {
+          image,
+          env: { POSTGRES_HOST_AUTH_METHOD: "trust" },
+          healthcheck: { cmd: ["pg_isready", "-h", "db", "-U", "postgres"], retries: 30 },
+        },
+      },
+      { runId: name },
+    );
+    try {
+      const { stdout } = await promisify(execFile)("docker", ["network", "inspect", name]);
+      const [bridge] = JSON.parse(stdout);
+      expect(bridge.Internal).toBe(true);
+      expect(bridge.IPAM.Config.length).toBeGreaterThan(0);
+      for (const pool of bridge.IPAM.Config) expect(pool.Gateway).toBeFalsy();
+      expect(Object.keys(bridge.Containers)).toHaveLength(1);
+    } finally {
+      await group.destroy();
+    }
+  },
+  120000,
+);
+
 // Exercise the real provider lifecycle in a child process. The Docker executable
 // records argv instead of contacting a daemon (transport captures PATH on import).
 it.skipIf(process.platform === "win32")(
-  "starts the workload only after readiness and removes its network last",
+  "starts the workload only after readiness and cleans up canceled provisioning",
   async () => {
     const dir = await mkdtemp(join(tmpdir(), "sf-p2-04-"));
     try {
@@ -167,6 +204,7 @@ it.skipIf(process.platform === "win32")(
         join(dir, "docker"),
         `#!/bin/sh
 printf '%s\\n' "$*" >> '${log}'
+if [ "$3" = "never-ready" ]; then touch '${dir}/probing'; exit 1; fi
 `,
         { mode: 0o755 },
       );
@@ -174,16 +212,37 @@ printf '%s\\n' "$*" >> '${log}'
       await writeFile(
         entry,
         `import {createDockerProvider} from ${JSON.stringify(resolve(import.meta.dirname, "../src/docker.ts"))};
+import {existsSync} from "node:fs";
+import assert from "node:assert/strict";
 const provider = createDockerProvider({image:"runner:1",containerNamePrefix:"sf-p2-04-test"});
 const box = await provider.create({ttlMs:30000, labels:{"io.agentrail.run":"run-1"}, services:${JSON.stringify({ db })}});
 await box.destroy();
+const controller = new AbortController();
+const poll = setInterval(() => {
+  if (existsSync(${JSON.stringify(join(dir, "probing"))})) controller.abort(Error("canceled probe"));
+}, 10);
+try {
+  const service = {image:"postgres:18-alpine", healthcheck:{cmd:["never-ready"], interval:"1m", retries:3}};
+  await assert.rejects(provider.create({ttlMs:30000, services:{db:service}}, controller.signal), /canceled probe/);
+} finally {
+  clearInterval(poll);
+}
 `,
       );
       await promisify(execFile)(process.execPath, [entry], {
         env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
         timeout: 20000,
       });
-      const calls = (await readFile(log, "utf8")).trim().split("\n");
+      const logLines = (await readFile(log, "utf8")).trim().split("\n");
+      const end = logLines.findIndex((c) => c.startsWith("network rm ")) + 1;
+      const calls = logLines.slice(0, end);
+      const canceled = logLines.slice(end);
+      expect(canceled.filter((c) => c.startsWith("run "))).toHaveLength(1);
+      expect(canceled).toContain(`network rm ${canceled[0]?.split(" ").at(-1)}`);
+      expect(canceled.filter((c) => c.startsWith("rm -f -v "))).toHaveLength(1);
+      expect(calls.find((c) => c.startsWith("network ls "))).toContain(
+        '--format {{.ID}} {{.Label "io.agentrail.owner"}}',
+      );
       const create = calls.find((c) => c.startsWith("network create --internal"));
       const network = create?.split(" ").at(-1);
       expect(network).toMatch(/^sf-p2-04-/);

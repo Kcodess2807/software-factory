@@ -974,6 +974,7 @@ export function createScheduler(options: SchedulerOptions) {
             controller.signal,
           ).catch((error: unknown) => {
             if (!judges.length) throw error;
+            if (!controller.signal.aborted) report(error);
             return {
               ok: false as const,
               error: { code: "gate_pass_failed", message: "Judge pass failed." },

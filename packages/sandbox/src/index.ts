@@ -139,7 +139,7 @@ export interface Sandbox {
 export interface SandboxProvider {
   readonly id: string;
   capabilities(): SandboxCapabilities;
-  create(spec: SandboxSpec): Promise<Sandbox>;
+  create(spec: SandboxSpec, signal?: AbortSignal): Promise<Sandbox>;
   list(labels?: Labels): Promise<SandboxRef[]>;
 }
 

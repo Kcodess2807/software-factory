@@ -147,7 +147,19 @@ export async function startSidecarServices(
   }
   // Do not interrupt create/run mid-command: wait for the daemon's bounded response before
   // removing by name. A failed network create must never remove somebody else's bridge.
-  await exec(["network", "create", "--internal", ...labels, networkName]);
+  // An internal bridge still assigns an address to the host by default.
+  // Require isolation for both families, including daemon-enabled IPv6.
+  await exec([
+    "network",
+    "create",
+    "--internal",
+    "-o",
+    "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+    "-o",
+    "com.docker.network.bridge.gateway_mode_ipv6=isolated",
+    ...labels,
+    networkName,
+  ]);
   let started = false;
   try {
     for (const [alias, service] of Object.entries(plan)) {

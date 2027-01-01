@@ -101,6 +101,40 @@ describe("llm_judge evaluator", () => {
     expect(out.findings?.[0]?.message).not.toContain("Code review rubric");
   });
 
+  it("redacts reformatted rubric criteria without hiding findings about short headings", async () => {
+    const rubric = [
+      "# Tests",
+      "- Check the empty input case",
+      "* Preserve every existing field",
+      "1. Require the original ordering",
+      "### Verify the parser returns an error",
+    ].join("\n");
+    const messages = [
+      "Missing: CHECK the   empty input case.",
+      "Preserve every existing field",
+      "Require the original\nordering",
+      "verify the parser returns an error",
+      "Tests fail on empty strings.",
+    ];
+    const model = createFakeJudgeModel(() => ({
+      ...FAIL,
+      findings: messages.map((message) => ({
+        severity: "high" as const,
+        message,
+        path: null,
+        line: null,
+      })),
+    }));
+    const out = await judge({
+      model,
+      loadRubric: async () => ({ ok: true, text: rubric }),
+    }).evaluate(ctx());
+    expect(out.findings?.map((f) => f.message)).toEqual([
+      ...Array(4).fill("The change does not meet a review criterion."),
+      messages[4],
+    ]);
+  });
+
   it("returns inconclusive when the judge says so", async () => {
     const out = await judge({
       model: createFakeJudgeModel(() => ({

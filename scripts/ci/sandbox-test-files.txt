@@ -7,6 +7,7 @@ packages/cli/test/worker-docker-routes.test.ts
 packages/harness/test/conformance.sandbox.test.ts
 packages/sandbox/test/docker.test.ts
 packages/sandbox/test/gateway.test.ts
+packages/sandbox/test/services.test.ts
 packages/sandbox/test/ssh-tunnel.test.ts
 packages/sandbox/test/ssh.test.ts
 packages/verifier/test/docker.test.ts

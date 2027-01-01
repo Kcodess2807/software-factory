@@ -528,7 +528,10 @@ export type RunView = WaitJournal & {
   judgeFeedback?: Record<string, GateFinding[]>;
   passCount: Record<string, number>;
   lastPassId?: string;
-  gateRetries: Record<string, { used: number; last?: string }>;
+  gateRetries: Record<
+    string,
+    { used: number; last?: string; judgeRepairs?: Record<string, number> }
+  >;
   errorRetries: Record<string, number>;
   approvals: Record<string, ApprovalRecord>;
   effects: Record<string, EffectRecord>;
@@ -1071,8 +1074,23 @@ export function reduceRun(
       const getOwn = <T>(record: Record<string, T>, key: string): T | undefined =>
         Object.hasOwn(record, key) ? record[key] : undefined;
       if (p.cause === "gate_failed") {
+        // Charge only scheduled repairs, never a raw veto or a manual rerun.
+        // Multiple vetoes in a single pass share the same author attempt.
+        let judgeRepairs = getOwn(s.gateRetries, id)?.judgeRepairs;
+        const pass = s.current.kind === "gates" ? s.passes[s.current.passId] : undefined;
+        if (pass && p.gate && pass.results[p.gate]?.judgeIndex !== undefined) {
+          judgeRepairs = { ...judgeRepairs };
+          for (const [name, result] of Object.entries(pass.results))
+            if (
+              result.judgeIndex !== undefined &&
+              result.enforcement === "soft_mandatory" &&
+              result.result === "fail"
+            )
+              setOwn(judgeRepairs, name, (getOwn(judgeRepairs, name) ?? 0) + 1);
+        }
         setOwn(s.gateRetries, id, {
           used: p.retriesUsed,
+          ...(judgeRepairs && { judgeRepairs }),
           ...(p.fingerprint === undefined ? {} : { last: p.fingerprint }),
         });
         setOwn(s.pending, id, {

@@ -346,21 +346,31 @@ async function decide(
   return { result: output.verdict, reason: "verdict", summary: `judge: ${said}` };
 }
 
+function reviewText(text: string) {
+  return text
+    .replace(/^[ \t]*(?:[-*+]|\d+[.)]|#{1,6})[ \t]+/gm, "")
+    .replace(/[\p{Cc}\p{Cf}]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim()
+    .toLowerCase();
+}
+
 /** Findings keep path/line only when the path is one of the changed files. */
 function mapFindings(output: JudgeOutput, change: Change, rubric: string): GateFinding[] {
   const privateLines = rubric
     .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+    .map(reviewText)
+    .filter((line) => line.length >= 16);
   const paths = new Set<string>();
   for (const f of change.files) {
     paths.add(f.path);
     if (f.previousPath) paths.add(f.previousPath);
   }
   return output.findings.map((f) => {
-    // A model may quote its instructions. Never put a verbatim rubric line in
-    // the public finding (including the feedback a repair attempt receives).
-    const message = privateLines.some((line) => f.message.includes(line))
+    // Catch quoted criteria even when the model drops Markdown formatting.
+    // Short headings like "Tests" occur in ordinary findings too.
+    const normalized = reviewText(f.message);
+    const message = privateLines.some((line) => normalized.includes(line))
       ? "The change does not meet a review criterion."
       : f.message;
     const out: GateFinding = { severity: f.severity, message };

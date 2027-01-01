@@ -25,6 +25,9 @@ async function simulate(
     attempts?: number;
     passFindings?: boolean;
     advisory?: boolean;
+    unitFirst?: boolean;
+    limit?: number;
+    onFail?: "fail" | "no_op";
   } = {},
 ) {
   const spec: LlmJudgeGate = {
@@ -36,6 +39,7 @@ async function simulate(
       ...(options.passFindings === undefined ? {} : { pass_findings: options.passFindings }),
     },
   };
+  const unit = { kind: "command", run: "bun test", enforcement: "hard_mandatory" } as const;
   const doc: FactoryDocument = {
     file: ".factory/workflows/example.judged.yaml",
     data: {
@@ -44,24 +48,37 @@ async function simulate(
       metadata: { name: workflow, version: 1 },
       spec: {
         artifacts: { change: { type: "git/change" } },
-        gates: { review: spec },
+        gates: { review: spec, ...(options.unitFirst && { unit }) },
         stages: [
           {
             id: "author",
             kind: "agent",
             permissions: "workspace_write",
             outputs: ["change"],
-            ...(!options.standalone && { gates: ["review"] }),
+            ...(options.limit !== undefined && { limits: { max_gate_retries: options.limit } }),
+            ...(!options.standalone && {
+              gates: options.unitFirst ? ["unit", "review"] : ["review"],
+            }),
+            ...(options.unitFirst && { on_gate_fail: { feedback_to: "author" } }),
           },
           ...(options.standalone
-            ? [{ id: "check", kind: "gate", input: "author.change", gates: ["review"] }]
+            ? [
+                {
+                  id: "check",
+                  kind: "gate",
+                  input: "author.change",
+                  gates: ["review"],
+                  ...(options.onFail && { on_fail: options.onFail }),
+                },
+              ]
             : []),
         ],
       },
     },
   };
   const resolved = await resolveGate("review", spec);
-  if (!resolved.ok) throw Error("invalid gate");
+  const tests = await resolveGate("unit", unit);
+  if (!resolved.ok || !tests.ok) throw Error("invalid gate");
   const requests: GatePassRequest[] = [];
   let recovered: Awaited<ReturnType<typeof setup>> | undefined;
   const runner: GatePassRunner = {
@@ -76,7 +93,7 @@ async function simulate(
           stage: request.stage,
           passId: request.passId,
           trigger: "submit",
-          gates: [resolved.gate],
+          gates: options.unitFirst ? [tests.gate, resolved.gate] : [resolved.gate],
           change: {
             artifactHash: request.change.hash,
             repo: { slug: "example/project", url: "https://example.com/project" },
@@ -98,6 +115,13 @@ async function simulate(
             },
           },
           evaluators: [
+            {
+              kinds: ["command"],
+              tier: "static",
+              async evaluate() {
+                return { result: requests.length === 1 ? "fail" : "pass", summary: "unit tests" };
+              },
+            },
             {
               kinds: ["llm_judge"],
               tier: "judge",
@@ -148,7 +172,14 @@ async function simulate(
       };
     },
   };
-  const t = await setup({ docs: [doc], scheduler: { gates: runner } });
+  const errors: unknown[] = [];
+  const t = await setup({
+    docs: [doc],
+    scheduler: {
+      gates: runner,
+      ...(steps.includes("crash") && { onError: (error: unknown) => errors.push(error) }),
+    },
+  });
   const id = await t.submit({ workflow });
   await t.drain();
   const view = await t.view(id);
@@ -156,6 +187,7 @@ async function simulate(
     t,
     id,
     requests,
+    errors,
     view,
     authors: [...t.executor.requests, ...(recovered?.executor.requests ?? [])],
   };
@@ -221,9 +253,29 @@ describe("fresh judge veto repairs", () => {
     expect(view.judgeHistory).toHaveLength(4);
     expect((await t.checkLog()).matches).toBe(true);
   });
+  it("keeps a judge repair after an earlier unit failure while respecting the total limit", async () => {
+    const repaired = await simulate(["fail", "fail", "pass"], { unitFirst: true, limit: 2 });
+    expect(repaired.view.status).toBe("succeeded");
+    expect(repaired.authors).toHaveLength(3);
+    expect(JSON.parse(repaired.authors[2]?.feedback?.text ?? "null")).toEqual([finding]);
+    expect(repaired.view.gateRetries.author?.used).toBe(2);
+    expect(repaired.view.gateRetries.author?.judgeRepairs).toEqual({ review: 1 });
+    expect((await repaired.t.checkLog()).matches).toBe(true);
+    const bounded = await simulate(["fail", "fail", "pass"], { unitFirst: true, limit: 1 });
+    expect(bounded.authors).toHaveLength(2);
+    expect(bounded.view.status).toBe("blocked");
+  });
+  for (const onFail of ["fail", "no_op"] as const)
+    it(`honors on_fail: ${onFail} after exhausting veto repairs`, async () => {
+      const { authors, view, t } = await simulate(["fail", "fail"], { standalone: true, onFail });
+      expect(authors).toHaveLength(2);
+      expect(view.status).toBe(onFail === "fail" ? "failed" : "no_op");
+      expect((await t.checkLog()).matches).toBe(true);
+    });
   it("ends on a model failure, runner crash or timeout without a repair", async () => {
     for (const failure of ["crash", "timeout", "error"] as const) {
-      const { authors, view } = await simulate([failure]);
+      const { authors, view, errors } = await simulate([failure]);
+      expect(errors).toEqual(failure === "crash" ? [Error("model runner crashed")] : []);
       expect(authors).toHaveLength(1);
       expect(view.current).toMatchObject({ kind: "blocked", reason: "gate_error" });
     }
