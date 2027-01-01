@@ -7,6 +7,7 @@
  * - `**` as a whole segment matches any number of segments: `a/**` is everything under `a`,
  *   and a leading or middle `**` + `/` also matches no segment at all (`**` + `/x` matches `x`).
  * - `[abc]`, `[a-z]` and `[!abc]` match one character; `{a,b}` matches either alternative.
+ * - Brackets also match themselves, so `app/[id]/**` covers a folder named `[id]` (Next.js routes).
  * - `\` makes the next character literal.
  * - A pattern that matches a directory matches everything inside it, so `auth` and `auth/`
  *   mean the same as `auth/**`.
@@ -24,8 +25,8 @@ type Token =
   | { kind: "star" }
   | { kind: "class"; negated: boolean; ranges: ReadonlyArray<readonly [number, number]> };
 
-/** One pattern segment: "**" for any number of path segments, or tokens for exactly one. */
-type Segment = "**" | Token[];
+/** One pattern segment: "**" for any number of path segments, or the readings of exactly one. */
+type Segment = "**" | Token[][];
 
 export type Glob = {
   /** The pattern as written. */
@@ -49,14 +50,18 @@ function expandBraces(pattern: string): string[] | undefined {
   let depth = 0;
   let open = -1;
   const commas: number[] = [];
-  for (let i = 0; i < pattern.length; i++) {
-    const char = pattern[i];
+  const chars = pattern.split("");
+  // Once one "[" has no closing bracket, no later one has: don't scan the rest again.
+  let noMoreClasses = false;
+  for (let i = 0; i < chars.length; i++) {
+    const char = chars[i];
     if (char === "\\") {
       i++;
-    } else if (char === "[") {
+    } else if (char === "[" && !noMoreClasses) {
       // A class runs to its closing bracket; braces inside it are literal.
-      const close = pattern.indexOf("]", i + 2);
-      if (close !== -1) i = close;
+      const parsed = parseClass(chars, i);
+      if (parsed) i = parsed.next - 1;
+      else noMoreClasses = true;
     } else if (char === "{") {
       if (depth === 0) open = i;
       depth++;
@@ -126,8 +131,16 @@ function parseClass(chars: string[], start: number): { token: Token; next: numbe
 
 function parseSegment(text: string): Segment {
   if (text === "**") return "**";
+  return text.includes("[") && text.includes("]")
+    ? [tokensOf(text, true), tokensOf(text, false)]
+    : [tokensOf(text, true)];
+}
+
+/** The tokens of one segment. Without `classes`, "[...]" is the text as written, wildcards too. */
+function tokensOf(text: string, classes: boolean): Token[] {
   const chars = Array.from(text);
   const tokens: Token[] = [];
+  let noMoreClasses = false;
   for (let i = 0; i < chars.length; ) {
     const char = chars[i] as string;
     if (char === "\\" && i + 1 < chars.length) {
@@ -140,12 +153,17 @@ function parseSegment(text: string): Segment {
     } else if (char === "?") {
       tokens.push({ kind: "one" });
       i++;
-    } else if (char === "[") {
+    } else if (char === "[" && !noMoreClasses) {
       const parsed = parseClass(chars, i);
-      if (parsed) {
+      if (parsed && !classes) {
+        const written = chars.slice(i, parsed.next).join("").replace(/\\(.)/gsu, "$1");
+        for (const c of written) tokens.push({ kind: "literal", char: c });
+        i = parsed.next;
+      } else if (parsed) {
         tokens.push(parsed.token);
         i = parsed.next;
       } else {
+        noMoreClasses = true;
         tokens.push({ kind: "literal", char });
         i++;
       }
@@ -216,7 +234,10 @@ function matchPath(pattern: readonly Segment[], path: readonly string[]): boolea
             s < path.length
           : go(p + 1, s) || (s < path.length && go(p, s + 1));
     } else {
-      result = s < path.length && matchSegment(segment, path[s] as string) && go(p + 1, s + 1);
+      result =
+        s < path.length &&
+        segment.some((tokens) => matchSegment(tokens, path[s] as string)) &&
+        go(p + 1, s + 1);
     }
     memo[at] = result ? 1 : -1;
     return result;

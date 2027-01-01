@@ -149,11 +149,25 @@ describe("R3a H7: a path belongs to one partition", () => {
     expect(globsMayOverlap("a/**/z.ts", "a/**/y.ts")).toBe(true);
     expect(globsMayOverlap("a/*/z.ts", "a/*/y.ts")).toBe(false);
     expect(globsMayOverlap("a/*/z", "a/b/*")).toBe(true);
+    // A bracketed name matches itself as well as the class, as in the gates' matcher.
+    expect(globsMayOverlap("app/[id]/**", "app/\\[id\\]/page.tsx")).toBe(true);
+    expect(globsMayOverlap("app/[id]/**", "app/[slug]/**")).toBe(false);
+    expect(globsMayOverlap("app/[*]/a", "app/\\[*\\]/a")).toBe(true);
+    expect(globsMayOverlap("app/[*]/a", "app/\\[id\\]/a")).toBe(false);
+    expect(globsMayOverlap("app/[?]/a", "app/\\[x\\]/a")).toBe(false);
+    expect(globsMayOverlap("[a\\]{b,c}]", "\\[a\\]\\{b,c\\}\\]")).toBe(true);
+    expect(globsMayOverlap("[a\\]{b,c}]", "\\[a\\]b\\]")).toBe(false);
     // An escaped character can end a class range, as in the gates' matcher.
     expect(globsMayOverlap("[a-\\-]", "A")).toBe(true);
     expect(globsMayOverlap("[a-\\]]", "]")).toBe(true);
     expect(globsMayOverlap("[a-\\]]", "A")).toBe(false);
     expect(globsMayOverlap("[a-\\\\]", "\\")).toBe(true);
+  });
+
+  it("stays fast on unclosed brackets before braces", () => {
+    const started = performance.now();
+    expect(globsMayOverlap(`${"[".repeat(994)}${"{a,b}".repeat(6)}`, "x")).toBe(false);
+    expect(performance.now() - started).toBeLessThan(500);
   });
 
   it("disqualifies a branch whose changed path another partition also owns, from a run pinned before the check", async () => {

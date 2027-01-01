@@ -170,10 +170,26 @@ describe("effectiveStage and passRunner (R3a M5)", () => {
 
 describe("globsMayOverlap against the gates' matcher", () => {
   const segment = fc.oneof(
-    fc.constantFrom("a", "b", "ab", "*", "?", "a*", "*b", "[ab]", "[!a]", "**", "{a,b}", "x.ts"),
+    fc.constantFrom(
+      "a",
+      "b",
+      "ab",
+      "*",
+      "?",
+      "a*",
+      "*b",
+      "[ab]",
+      "[!a]",
+      "\\[ab\\]",
+      "[ab]*",
+      "[*]",
+      "**",
+      "{a,b}",
+      "x.ts",
+    ),
   );
   const glob = fc.array(segment, { minLength: 1, maxLength: 4 }).map((s) => s.join("/"));
-  const pathSegment = fc.constantFrom("a", "b", "ab", "ba", "x.ts", "c");
+  const pathSegment = fc.constantFrom("a", "b", "ab", "ba", "x.ts", "c", "[ab]", "[!a]", "[*]");
   const path = fc.array(pathSegment, { minLength: 1, maxLength: 5 }).map((s) => s.join("/"));
 
   it("says two globs are disjoint only when no path matches both", () => {
