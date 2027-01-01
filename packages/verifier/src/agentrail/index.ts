@@ -14,7 +14,7 @@ import {
   SimulationError,
 } from "./client.ts";
 import { readLaunch, saveLaunch } from "./launch-record.ts";
-import { type Candidate, resolvePreview } from "./preview.ts";
+import { type Candidate, previewOrigin, resolvePreview } from "./preview.ts";
 import { resolveSimulation } from "./resolve.ts";
 import * as schema from "./schemas.ts";
 import { scorecardFor, summarize } from "./verdict.ts";
@@ -104,7 +104,7 @@ async function observe(
       preview &&
       (row.target !== "candidate" ||
         row.headSha !== preview.headSha ||
-        row.previewUrl !== preview.url)
+        previewOrigin(row.previewUrl)?.origin !== preview.url)
     )
       throw new SimulationError("Agentrail did not confirm the candidate preview and Git head.");
     for (;;) {
@@ -325,8 +325,11 @@ export function createAgentrailEvaluator(
             id: null,
           };
           // A failed write must not report the retired grant as an unconfirmed launch.
+          const previous = run.target;
           run = undefined;
-          run = access.launchDir ? await saveLaunch(access.launchDir, replacement) : replacement;
+          run = access.launchDir
+            ? await saveLaunch(access.launchDir, replacement, previous, signal)
+            : replacement;
         }
         runs.set(key, run);
         if (!run.id) {
@@ -340,7 +343,12 @@ export function createAgentrailEvaluator(
           );
           if (access.launchDir) {
             const { key, passId, target, pendingId } = run;
-            await saveLaunch(access.launchDir, { key, passId, target, id: pendingId });
+            await saveLaunch(
+              access.launchDir,
+              { key, passId, target, id: pendingId },
+              target,
+              ctx.signal,
+            );
           }
           run.id = run.pendingId;
           delete run.pendingId;

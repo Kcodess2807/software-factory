@@ -43,9 +43,17 @@ function publicIp(ip: string) {
   return isIP(ip) === 6 && globalV6.check(ip, "ipv6") && !reserved.check(ip, "ipv6");
 }
 
-async function safeOrigin(raw: string, fixture: boolean) {
+export function previewOrigin(raw: unknown) {
+  // Check the raw authority before URL parsing can erase empty userinfo, dot
+  // segments or empty query/fragment delimiters. A single root slash is fine.
+  if (typeof raw !== "string" || !/^https?:\/\/[^/?#@\\\s\p{Cc}]+\/?$/iu.test(raw)) return;
   const url = URL.parse(raw);
-  if (!url || (raw !== url.origin && raw !== `${url.origin}/`)) return false;
+  if (!url || url.username || url.password || url.pathname !== "/" || url.search || url.hash)
+    return;
+  return url;
+}
+
+async function safeOrigin(url: URL, fixture: boolean) {
   const host = url.hostname.replace(/^\[|\]$/g, "");
   if (fixture && (host === "127.0.0.1" || host === "::1"))
     return url.protocol === "http:" || url.protocol === "https:";
@@ -76,20 +84,22 @@ export async function resolvePreview(
     (port !== undefined && row.port !== port)
   )
     throw new SimulationError("No candidate preview matches this run, head and port.");
-  const { url, token, port: boundPort } = row;
+  const { token, port: boundPort } = row;
   const check = () => {
     if (!verifyPreviewGrant(token, { runId, headSha, port: boundPort, secret: source.secret }))
       throw new SimulationError("Candidate preview authorization is invalid or expired.");
   };
   check();
+  const url = previewOrigin(row.url);
   if (
+    !url ||
     !(await safeOrigin(
       url,
       access.loopbackFixture === true && !!access.fetch && access.fetch !== fetch,
     ))
   )
     throw new SimulationError("Candidate preview requires a public HTTPS origin.");
-  return { url, headSha, port: boundPort, check, token };
+  return { url: url.origin, headSha, port: boundPort, check, token };
 }
 
 export type Candidate = Awaited<ReturnType<typeof resolvePreview>>;

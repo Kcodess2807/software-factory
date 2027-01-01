@@ -5,6 +5,7 @@ import { parseEvalScorecard } from "@agentrail/contracts";
 import { mintPreviewGrant } from "@agentrail/sandbox/preview";
 import { describe, expect, it } from "vitest";
 import { pollingBudgetMs, retryDelayMs } from "../src/agentrail/client.ts";
+import { readLaunch, saveLaunch } from "../src/agentrail/launch-record.ts";
 import {
   type AgentrailAccess,
   createAgentrailEvaluator,
@@ -578,6 +579,28 @@ describe("candidate preview", () => {
     expect(absent.calls).toHaveLength(0);
   });
 
+  it("normalizes explicit default HTTPS ports for launch and execution matching", async () => {
+    const origin = "https://8.8.8.8";
+    for (const url of [origin, `${origin}:443`, `${origin}:443/`]) {
+      const f = fixture(
+        [
+          workspace,
+          scenario,
+          workflow,
+          launch,
+          { ...candidateExecution, previewUrl: url },
+          { ...verdict, scorecard },
+        ],
+        candidatePlan,
+        undefined,
+        [],
+        { preview: { secret, resolve: async () => ({ ...credentials(), url }) } },
+      );
+      expect((await f.run()).result, url).toBe("pass");
+      expect(f.calls[3]?.body).toMatchObject({ previewUrl: origin });
+    }
+  });
+
   it("blocks non-public origins even with a fetch override", async () => {
     for (const url of [
       previewUrl,
@@ -588,6 +611,13 @@ describe("candidate preview", () => {
       "https://2130706433",
       "https://169.254.169.254",
       "https://10.0.0.1",
+      "https://10.0.0.1:443",
+      "https://8.8.8.8:443/path",
+      "https://8.8.8.8:443/path/..",
+      "https://8.8.8.8:443?",
+      "https://8.8.8.8:443#",
+      "https://@8.8.8.8:443",
+      "https://user:pass@8.8.8.8:443",
       "https://172.31.255.255",
       "https://192.168.0.1",
       "https://100.100.100.200",
@@ -780,6 +810,38 @@ it("drops an unrequested service baseline without discarding the verdict", async
     delta: null,
     score: 87,
   });
+});
+
+it("preserves a newer launch when a delayed grant rotation resumes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sf-candidate-stale-"));
+  try {
+    const intent = await saveLaunch(dir, {
+      key: "a".repeat(64),
+      passId: "pass-1",
+      target: { scenarioId, workflowId, agentModelId, previewDigest: "first" },
+      id: null,
+    });
+    const rotate = (digest: string) => ({
+      ...intent,
+      target: { ...intent.target, previewDigest: digest, previewLaunchKey: digest.repeat(64) },
+    });
+    const controller = new AbortController();
+    const cancelled = saveLaunch(dir, rotate("b"), intent.target, controller.signal);
+    controller.abort();
+    await expect(cancelled).rejects.toThrow();
+    expect(await readLaunch(dir, intent.key)).toEqual(intent);
+
+    const delayed = () => saveLaunch(dir, rotate("b"), intent.target);
+    const newer = await saveLaunch(dir, rotate("c"), intent.target);
+    await expect(delayed()).rejects.toThrow("launch changed");
+    expect(await readLaunch(dir, intent.key)).toEqual(newer);
+    const confirmed = await saveLaunch(dir, { ...newer, id });
+    await expect(delayed()).rejects.toThrow("launch changed");
+    await expect(saveLaunch(dir, rotate("d"), newer.target)).rejects.toThrow("launch changed");
+    expect(await readLaunch(dir, intent.key)).toEqual(confirmed);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 it("replays the replacement key after a second lost acknowledgement and refuses to switch after confirmation", async () => {
