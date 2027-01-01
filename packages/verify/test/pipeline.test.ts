@@ -7,7 +7,7 @@ import { readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { type FactoryEvent, parseEvalScorecard, validate } from "@agentrail/contracts";
 import { digestOfSync } from "@agentrail/gates";
-import { EVAL_SCORECARD_LABEL } from "@agentrail/gates/evidence-summary";
+import { agentrailExecutionId, EVAL_SCORECARD_LABEL } from "@agentrail/gates/evidence-summary";
 import { projectLedger } from "@agentrail/ledger";
 import { createPreviewIngress, mintPreviewGrant } from "@agentrail/sandbox/preview";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -1628,13 +1628,12 @@ async function listen(server: Server) {
   return new URL(`http://127.0.0.1:${address.port}`);
 }
 
-it("replaces an unconfirmed candidate launch after grant rotation on the next PR pass", async () => {
-  const { gh, settings, log, target, keys } = await simulationFixture(
-    2,
-    undefined,
-    undefined,
-    true,
-  );
+async function rotationFixture(
+  lostResponses: number,
+  onFirstLaunch?: (dir: string) => Promise<void>,
+) {
+  const fixture = await simulationFixture(lostResponses, undefined, onFirstLaunch, true);
+  const { settings, target, gh } = fixture;
   const secret = "test-token-rotation";
   const binding = {
     runId: await verifyRunIdFor("github.com", SLUG, 7),
@@ -1644,19 +1643,34 @@ it("replaces an unconfirmed candidate launch after grant rotation on the next PR
   const app = createServer((_req, res) => res.end("candidate"));
   const upstream = await listen(app);
   const { server, token } = createPreviewIngress({ ...binding, secret, upstream, ttlMs: 60_000 });
+  const url = (await listen(server)).origin;
+  const verifier = (grant: string) =>
+    createPullRequestVerifier({
+      ...settings,
+      agentrail: {
+        ...settings.agentrail,
+        apiKey: "test-token-agentrail",
+        loopbackFixture: true,
+        preview: { secret, resolve: async () => ({ ...binding, url, token: grant }) },
+      },
+    });
+  const original = mintPreviewGrant({ ...binding, secret, ttlMs: 30_000 });
+  return {
+    ...fixture,
+    verifier,
+    original,
+    token,
+    async close() {
+      server.close();
+      app.close();
+      await gh.close();
+    },
+  };
+}
+
+it("replaces an unconfirmed candidate launch after grant rotation on the next PR pass", async () => {
+  const { verifier, original, token, target, log, keys, close } = await rotationFixture(2);
   try {
-    const url = (await listen(server)).origin;
-    const verifier = (grant: string) =>
-      createPullRequestVerifier({
-        ...settings,
-        agentrail: {
-          ...settings.agentrail,
-          apiKey: "test-token-agentrail",
-          loopbackFixture: true,
-          preview: { secret, resolve: async () => ({ ...binding, url, token: grant }) },
-        },
-      });
-    const original = mintPreviewGrant({ ...binding, secret, ttlMs: 30_000 });
     const first = verified(await verifier(original)(target, { signal: signal() }));
     expect(evidenceRows(log.events, first.artifactHash, first.passId)[0]).toMatchObject({
       result: "error",
@@ -1676,9 +1690,48 @@ it("replaces an unconfirmed candidate launch after grant rotation on the next PR
     expect(keys[2]).toMatch(/^[a-f0-9]{64}$/);
     expect(keys[2]).not.toBe(keys[0]);
   } finally {
-    server.close();
-    app.close();
-    await gh.close();
+    await close();
+  }
+});
+
+it("ends recovery after a grant change when only the pass log has the execution ID", async () => {
+  const { verifier, original, token, target, log, keys, id, launchDir, close } =
+    await rotationFixture(0, async (dir) => {
+      // The intent is durable, but neither attempt can save the acknowledged ID.
+      await rename(dir, `${dir}.saved`);
+      await writeFile(dir, "unavailable");
+    });
+  try {
+    const first = verified(await verifier(original)(target, { signal: signal() }));
+    const failed = evidenceRows(log.events, first.artifactHash, first.passId)[0];
+    expect(failed?.summary).toContain("Cannot save");
+    expect(failed?.metrics?.launch_unconfirmed).toBe(1);
+    const report = failed?.evidence?.[0];
+    expect(report && agentrailExecutionId(report)).toBe(id);
+    expect(keys).toHaveLength(1);
+    await rm(launchDir);
+    await rename(`${launchDir}.saved`, launchDir);
+    expect(JSON.parse(await readFile(`${launchDir}/${keys[0]}.json`, "utf8")).id).toBeNull();
+
+    const rerun = async () =>
+      verified(await verifier(token)(target, { signal: signal(), rerun: ["signup"] }));
+    const second = await rerun();
+    const refused = evidenceRows(log.events, second.artifactHash, second.passId)[0];
+    expect(refused?.result).toBe("error");
+    expect(refused?.summary).toContain("different preview");
+    expect(refused?.metrics?.launch_unconfirmed).toBe(0);
+    expect(keys).toHaveLength(1);
+
+    const third = await rerun();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toMatch(/^[a-f0-9]{64}$/);
+    expect(keys[1]).not.toBe(keys[0]);
+    expect(evidenceRows(log.events, third.artifactHash, third.passId)[0]).toMatchObject({
+      result: "fail",
+      metrics: { attempt: 1, launch_unconfirmed: 0, score: 0 },
+    });
+  } finally {
+    await close();
   }
 });
 

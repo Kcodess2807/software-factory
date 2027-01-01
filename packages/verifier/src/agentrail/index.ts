@@ -311,7 +311,8 @@ export function createAgentrailEvaluator(
         if (run.target.previewDigest !== previewDigest) {
           // An ID in memory or in the pass log also confirms a paid execution,
           // even if persisting the ID failed. Never move that execution to another head.
-          if (!previewDigest || run.id || run.pendingId)
+          if (run.pendingId) run.id ??= run.pendingId;
+          if (!previewDigest || run.id)
             throw new SimulationError("Saved Agentrail launch belongs to a different preview.");
           const previewLaunchKey = digestOfSync({
             previous: run.target.previewLaunchKey ?? run.key,
