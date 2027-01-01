@@ -69,6 +69,8 @@ export type RunnerSpec = {
    * parallel worktrees and fanout sandboxes.
    */
   shared_caches?: SharedCache[];
+  /** Named sidecars on the run's private network. Ports are container ports only. */
+  services?: { [key: string]: RunnerService };
 };
 
 /** One relative workspace directory shared across parallel worktrees/sandboxes. */
@@ -97,5 +99,18 @@ export type RunnerPreview = {
   ready_path?: string;
   db_branch?: {
     hook: string;
+  };
+};
+
+export type RunnerService = {
+  /** Use a numeric version tag (optionally prefixed with v) or a SHA-256 digest. */
+  image: string;
+  env?: { [key: string]: string };
+  ports?: number[];
+  healthcheck?: {
+    cmd: string[];
+    interval?: Duration;
+    timeout?: Duration;
+    retries?: number;
   };
 };

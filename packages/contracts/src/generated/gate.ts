@@ -89,6 +89,10 @@ export type LlmJudgeGate = GateCommon & {
    * (architecture plan §5.5).
    */
   enforcement?: "shadow" | "advisory" | "soft_mandatory";
+  veto_retry?: {
+    max_attempts: number;
+    pass_findings?: boolean;
+  };
 };
 
 /** The required CI checks are present and green. Fails closed when one is missing. */
@@ -183,3 +187,46 @@ export type GatePatch = {
   runner?: RunnerRef;
   [key: string]: unknown;
 };
+
+export type SimulationId = string;
+
+export type AgentrailSimulationParams = {
+  target: "deployed" | "candidate";
+  agent_model_id?: SimulationId;
+  allow_alternate_route?: boolean;
+  /** A holdout references a stored scenario only. No inline prompts or rubric. */
+  holdout?: boolean;
+  preview_port?: number;
+  baseline_ref?: string;
+  min_score?: number;
+} & (
+  | {
+    scenario_id: SimulationId;
+  }
+  | {
+    workflow_id: SimulationId;
+    ask: string;
+    judge_instructions?: string;
+  }
+  | {
+    job: string;
+    outcome?: string;
+    product_key?: string;
+    ask?: string;
+    judge_instructions?: string;
+    surface:
+      | "website"
+      | "docs"
+      | "api"
+      | "api_via_sdk"
+      | "sdk"
+      | "cli"
+      | "mcp_server"
+      | "web_app"
+      | "sign_up"
+      | "platform_app"
+      | "agent_skill"
+      | "extension"
+      | "other";
+  }
+);

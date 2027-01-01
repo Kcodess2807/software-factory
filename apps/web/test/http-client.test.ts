@@ -196,7 +196,16 @@ describe("routes", () => {
     }
     // The owner CLI issues sessions and opens the browser's login page.
     const cliRoutes = ["login", "loginCode", "factoryMcpSessions", "factoryMcpSessionRevoke"];
-    expect([...used, ...cliRoutes].sort()).toEqual(Object.keys(API_ROUTES).sort());
+    // Pin the review endpoints until the typed client exercises them above.
+    const reviewRoutes = {
+      blobRaw: "/api/v0/blobs/:hash/raw",
+      findingFeedback: "/api/v0/runs/:id/findings/feedback",
+      configRules: "/api/v0/config/rules",
+    };
+    expect(API_ROUTES).toMatchObject(reviewRoutes);
+    expect([...used, ...cliRoutes, ...Object.keys(reviewRoutes)].sort()).toEqual(
+      Object.keys(API_ROUTES).sort(),
+    );
     stopSession();
     off1();
     off2();
