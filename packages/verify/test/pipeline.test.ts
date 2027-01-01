@@ -9,7 +9,7 @@ import { type FactoryEvent, parseEvalScorecard, validate } from "@agentrail/cont
 import { digestOfSync } from "@agentrail/gates";
 import { EVAL_SCORECARD_LABEL } from "@agentrail/gates/evidence-summary";
 import { projectLedger } from "@agentrail/ledger";
-import { createPreviewIngress } from "@agentrail/sandbox/preview";
+import { createPreviewIngress, mintPreviewGrant } from "@agentrail/sandbox/preview";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   baseConfigLoader,
@@ -1627,6 +1627,60 @@ async function listen(server: Server) {
   if (!address || typeof address === "string") throw new Error("No bound preview port");
   return new URL(`http://127.0.0.1:${address.port}`);
 }
+
+it("replaces an unconfirmed candidate launch after grant rotation on the next PR pass", async () => {
+  const { gh, settings, log, target, keys } = await simulationFixture(
+    2,
+    undefined,
+    undefined,
+    true,
+  );
+  const secret = "test-token-rotation";
+  const binding = {
+    runId: await verifyRunIdFor("github.com", SLUG, 7),
+    headSha: target.headSha,
+    port: 3000,
+  };
+  const app = createServer((_req, res) => res.end("candidate"));
+  const upstream = await listen(app);
+  const { server, token } = createPreviewIngress({ ...binding, secret, upstream, ttlMs: 60_000 });
+  try {
+    const url = (await listen(server)).origin;
+    const verifier = (grant: string) =>
+      createPullRequestVerifier({
+        ...settings,
+        agentrail: {
+          ...settings.agentrail,
+          apiKey: "test-token-agentrail",
+          loopbackFixture: true,
+          preview: { secret, resolve: async () => ({ ...binding, url, token: grant }) },
+        },
+      });
+    const original = mintPreviewGrant({ ...binding, secret, ttlMs: 30_000 });
+    const first = verified(await verifier(original)(target, { signal: signal() }));
+    expect(evidenceRows(log.events, first.artifactHash, first.passId)[0]).toMatchObject({
+      result: "error",
+      metrics: { launch_unconfirmed: 1 },
+    });
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toMatch(/^[a-f0-9]{64}$/);
+    expect(keys[1]).toBe(keys[0]);
+
+    // Same PR and origin, new coordinator and bearer. Only the replacement may reach the app.
+    const second = verified(await verifier(token)(target, { signal: signal(), rerun: ["signup"] }));
+    expect(evidenceRows(log.events, second.artifactHash, second.passId)[0]).toMatchObject({
+      result: "fail",
+      metrics: { attempt: 1, launch_unconfirmed: 0, score: 0 },
+    });
+    expect(keys).toHaveLength(3);
+    expect(keys[2]).toMatch(/^[a-f0-9]{64}$/);
+    expect(keys[2]).not.toBe(keys[0]);
+  } finally {
+    server.close();
+    app.close();
+    await gh.close();
+  }
+});
 
 it("runs the exact PR head through authenticated ingress and keeps holdouts out of events, blobs and agent feedback", async () => {
   const sink = memoryEvidenceSink();

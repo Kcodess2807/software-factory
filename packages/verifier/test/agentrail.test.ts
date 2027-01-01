@@ -764,3 +764,59 @@ it("records deployed scores and hides private traces for holdouts", async () => 
   });
   expect(JSON.stringify(f.stored)).not.toContain("Signup");
 });
+
+it("drops an unrequested service baseline without discarding the verdict", async () => {
+  const f = fixture([...savedSteps, { ...verdict, scorecard }], { ...saved, holdout: true });
+  const result = await f.run();
+  expect(result.result).toBe("pass");
+  expect(result.metrics?.score).toBe(87);
+  expect(result.metrics?.baseline).toBeUndefined();
+  expect(result.metrics?.delta).toBeUndefined();
+  const card = parseEvalScorecard(JSON.parse(decode(f.stored[1]?.content ?? "")));
+  expect(card).toMatchObject({
+    baseline: null,
+    baselineRef: null,
+    comparable: false,
+    delta: null,
+    score: 87,
+  });
+});
+
+it("replays the replacement key after a second lost acknowledgement and refuses to switch after confirmation", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sf-candidate-rotation-"));
+  const original = credentials();
+  const replacement = {
+    ...original,
+    token: mintPreviewGrant({ ...binding, secret, ttlMs: 60_000 }),
+  };
+  const attempt = (replies: unknown[], grant: typeof original) =>
+    fixture(replies, candidatePlan, dir, [], {
+      loopbackFixture: true,
+      preview: { secret, resolve: async () => grant },
+    });
+  try {
+    const first = attempt([workspace, scenario, workflow, new Error("offline")], original);
+    expect((await first.run()).metrics?.launch_unconfirmed).toBe(1);
+    const second = attempt([new Error("lost again")], replacement);
+    expect((await second.run()).metrics?.launch_unconfirmed).toBe(1);
+    const key = second.calls[0]?.headers.get("Idempotency-Key");
+    expect(key).toMatch(/^[a-f0-9]{64}$/);
+    expect(key).not.toBe(first.calls[3]?.headers.get("Idempotency-Key"));
+    expect(second.calls[0]?.body).toMatchObject({
+      previewHeaders: { Authorization: `Bearer ${replacement.token}` },
+    });
+    const third = attempt([launch, candidateExecution, { ...verdict, scorecard }], replacement);
+    expect((await third.run()).result).toBe("pass");
+    expect(third.calls[0]?.headers.get("Idempotency-Key")).toBe(key);
+    expect(JSON.parse(decode(third.stored[0]?.content ?? "")).launchKey).toBe(key);
+    const switched = attempt([], original);
+    expect((await switched.run()).summary).toContain("different preview");
+    expect(switched.calls).toHaveLength(0);
+    // The first evaluator still has the original unconfirmed intent in memory.
+    // Even it must respect the ID the replacement evaluator has now saved.
+    expect((await first.run()).summary).toContain("different preview");
+    expect(first.calls).toHaveLength(4);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

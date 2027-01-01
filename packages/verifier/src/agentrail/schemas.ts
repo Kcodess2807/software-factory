@@ -175,7 +175,14 @@ export const scenarios = ajv.compile<{ items: Scenario[]; nextCursor: string | n
 export type LaunchRecord = {
   key: string;
   passId: string;
-  target: { workflowId: string; scenarioId: string; agentModelId: string; previewDigest?: string };
+  target: {
+    workflowId: string;
+    scenarioId: string;
+    agentModelId: string;
+    previewDigest?: string;
+    /** Only a rotated grant has a POST key distinct from the pass's stable lookup key. */
+    previewLaunchKey?: string;
+  };
   id: string | null;
 };
 export const launchRecord = ajv.compile<LaunchRecord>(
@@ -184,7 +191,13 @@ export const launchRecord = ajv.compile<LaunchRecord>(
     passId: string,
     target: {
       ...object({ workflowId: id, scenarioId: id, agentModelId: id }),
-      properties: { workflowId: id, scenarioId: id, agentModelId: id, previewDigest: string },
+      properties: {
+        workflowId: id,
+        scenarioId: id,
+        agentModelId: id,
+        previewDigest: string,
+        previewLaunchKey: { type: "string", pattern: "^[a-f0-9]{64}$" },
+      },
       additionalProperties: false,
     },
     id: nullable(id),

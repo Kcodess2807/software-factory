@@ -3,14 +3,12 @@
 A workflow describes a job. A scenario gives an agent the task and judging instructions.
 Factory launches one execution of that scenario and turns the verdict for that attempt into
 a gate result. The **Gates** tab shows the outcome, any recognized failure category, the
-attempt and the reported cost when available. Use **View execution in Agentrail** to
+attempt and the reported cost when available. For non-holdouts, use **View execution in Agentrail** to
 inspect the full trace, refine the scenario or compare other models.
 
-**Scope** — The Agentrail Customer API runs against the product configured in your
-workspace. A result recorded on a Factory change describes the deployed product.
-It cannot establish whether an unshipped PR fixes the issue. Factory accepts only `advisory` or
-`shadow` enforcement for this target. Use a separate mandatory gate to test the
-candidate in the verifier sandbox.
+**Scope** — A deployed simulation checks the product configured in your Agentrail
+workspace. A candidate simulation checks an authenticated preview of the exact PR
+head. Only a candidate simulation can be mandatory.
 
 ## Try the UI offline
 
@@ -64,7 +62,25 @@ at the base commit (`main`), not the working tree. The command prints the verdic
 
 ## Choose one setup under `with`
 
-Keep `target: deployed` in every case.
+Choose `target: deployed` for the live product with `advisory` or `shadow` enforcement.
+Use `target: candidate` for a PR preview. It also supports `soft_mandatory` and
+`hard_mandatory`. The coordinator must supply a public HTTPS preview and a valid
+short-lived grant for this run, Git head and port. A missing or stale preview
+cannot pass. Keep the preview address and bearer token out of YAML.
+
+For a holdout, set `holdout: true` and use the saved scenario mode only. Factory
+omits the prompt, rubric, behavior labels and trace link from gate evidence and
+agent feedback. For example, a candidate holdout can use this configuration.
+
+```yaml
+with:
+  target: candidate
+  preview_port: 3000
+  holdout: true
+  scenario_id: 20000000-0000-4000-8000-000000000002
+```
+
+Without a holdout, choose any of these modes.
 
 - **New job or matching workflow** — Give `job` and `surface`. Optionally set
   `product_key`, `outcome`, `ask` and `judge_instructions`. Factory uses the workspace's
@@ -112,11 +128,15 @@ Factory saves the execution ID as soon as Agentrail acknowledges it. If the writ
 fails, the automatic retry tries to save the ID again without another launch. If only
 the execution link reached the pass log, a rerun with the same inputs uses that ID
 to resume polling. If the response was lost or Factory could save neither the ID nor
-a link, the replacement pass replays the saved request and key. Keep
-this state available across restarts. Local runs without persistent state can only
+a link, the replacement pass replays the saved request and key. If the preview grant
+changes before an execution ID is known, Factory starts a new request with a new
+key. This may incur another charge if the original request reached Agentrail.
+Factory refuses to resume a known execution against a different preview grant.
+Keep this state available across restarts. Local runs without persistent state can only
 recover within the same process.
 
 A new pass that reaches this gate can incur a new charge, including
 a manual rerun of another gate. Agentrail receives the configured job, scenario settings
-and identifiers. Factory does not include the PR diff or checkout in the launch request.
+and identifiers. For candidates it also receives the preview URL, Git head and
+short-lived authorization header. Factory omits the PR diff and checkout from the launch request.
 The local report excludes raw transcripts and free-form judge output.

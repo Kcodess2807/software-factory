@@ -26,7 +26,9 @@ export async function saveLaunch(dir: string, record: LaunchRecord): Promise<Lau
   try {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await writeFile(temp, JSON.stringify(record), { mode: 0o600, flag: "wx" });
-    if (record.id) {
+    if (record.id || record.target.previewLaunchKey) {
+      // PR passes hold the per-run simulation lock. Replace an obsolete intent
+      // atomically at the original path so even a restart finds the replacement.
       await rename(temp, path);
     } else {
       // Publish a complete intent without replacing one a concurrent process already used.

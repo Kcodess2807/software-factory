@@ -86,12 +86,13 @@ export function scorecardFor(
   if (!raw || typeof raw !== "object") throw new SimulationError("Invalid Agentrail scorecard.");
   const data = raw as Record<string, unknown>;
   const holdout = plan.holdout === true;
+  const requestedBaseline = plan.baseline_ref !== undefined;
   if (
     (data.target !== undefined && data.target !== plan.target) ||
     (data.headSha !== undefined && data.headSha !== headSha) ||
     (data.holdout !== undefined && data.holdout !== holdout) ||
     (data.provider !== undefined && data.provider !== "agentrail_cloud") ||
-    (data.baselineRef != null && data.baselineRef !== plan.baseline_ref)
+    (requestedBaseline && data.baselineRef != null && data.baselineRef !== plan.baseline_ref)
   )
     throw new SimulationError("Agentrail scorecard does not match this evaluation.");
   const behaviors = data.behaviors;
@@ -103,10 +104,11 @@ export function scorecardFor(
     ...(!holdout && { traceUrl }),
     score: data.score,
     unit: data.unit,
-    baseline: data.baseline ?? null,
-    baselineRef: data.baselineRef ?? null,
-    comparable: data.comparable ?? false,
-    delta: data.delta ?? null,
+    // A workspace default is not part of the approved gate configuration.
+    baseline: requestedBaseline ? (data.baseline ?? null) : null,
+    baselineRef: requestedBaseline ? (data.baselineRef ?? null) : null,
+    comparable: requestedBaseline && (data.comparable ?? false),
+    delta: requestedBaseline ? (data.delta ?? null) : null,
     behaviors:
       holdout && Array.isArray(behaviors)
         ? behaviors.map((row) => ({ id: row?.id, label: null, status: row?.status }))

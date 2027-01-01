@@ -181,7 +181,7 @@ async function report(
         holdout: plan.holdout === true,
         artifactHash: ctx.change.artifactHash,
         passId: run.passId,
-        launchKey: run.key,
+        launchKey: run.target.previewLaunchKey ?? run.key,
         scenarioId: run.target.scenarioId,
         workflowId: run.target.workflowId,
         agentModelId: run.target.agentModelId,
@@ -282,6 +282,10 @@ export function createAgentrailEvaluator(
             token: preview.token,
           });
         const api = customerApi(access, signal, preview?.check);
+        if (preview && run && !run.id && !run.pendingId && access.launchDir) {
+          // A peer may have rotated or confirmed the launch since our last attempt.
+          run = (await readLaunch(access.launchDir, run.key)) ?? run;
+        }
         if (!run && access.launchDir) {
           run = await readLaunch(access.launchDir, key);
           for (const prior of recovery?.timedOut ?? []) {
@@ -304,12 +308,35 @@ export function createAgentrailEvaluator(
           const intent = { key, passId: launchPass, target, id: null };
           run = access.launchDir ? await saveLaunch(access.launchDir, intent) : intent;
         }
-        if (run.target.previewDigest !== previewDigest)
-          throw new SimulationError("Saved Agentrail launch belongs to a different preview.");
+        if (run.target.previewDigest !== previewDigest) {
+          // An ID in memory or in the pass log also confirms a paid execution,
+          // even if persisting the ID failed. Never move that execution to another head.
+          if (!previewDigest || run.id || run.pendingId)
+            throw new SimulationError("Saved Agentrail launch belongs to a different preview.");
+          const previewLaunchKey = digestOfSync({
+            previous: run.target.previewLaunchKey ?? run.key,
+            previewDigest,
+          }).replace(/^sha256:/, "");
+          const replacement: schema.LaunchRecord = {
+            key: run.key,
+            passId: run.passId,
+            target: { ...run.target, previewDigest, previewLaunchKey },
+            id: null,
+          };
+          // A failed write must not report the retired grant as an unconfirmed launch.
+          run = undefined;
+          run = access.launchDir ? await saveLaunch(access.launchDir, replacement) : replacement;
+        }
         runs.set(key, run);
         if (!run.id) {
           // Retry a failed ID write from memory without issuing another paid request.
-          run.pendingId ??= await launch(api, run.target, run.key, plan, preview);
+          run.pendingId ??= await launch(
+            api,
+            run.target,
+            run.target.previewLaunchKey ?? run.key,
+            plan,
+            preview,
+          );
           if (access.launchDir) {
             const { key, passId, target, pendingId } = run;
             await saveLaunch(access.launchDir, { key, passId, target, id: pendingId });
