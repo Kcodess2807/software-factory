@@ -1,8 +1,12 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { MAX_TIMER_MS } from "@agentrail/gates";
 import type { ValidateFunction } from "ajv";
+import type { PreviewSource } from "./preview.ts";
 
 export interface AgentrailAccess {
+  preview?: PreviewSource;
+  /** Explicit opt-in for an injected, local Customer API fixture only. */
+  loopbackFixture?: true;
   apiKey: string | undefined;
   fetch?: (url: URL, init: RequestInit) => Promise<Response>;
   pollMs?: number;
@@ -38,7 +42,11 @@ export function retryDelayMs(header: string | null, now = Date.now()) {
   return Number.isFinite(date) ? Math.min(MAX_TIMER_MS, Math.max(0, date - now)) : 5000;
 }
 
-export function customerApi(access: AgentrailAccess, signal: AbortSignal) {
+export function customerApi(
+  access: AgentrailAccess,
+  signal: AbortSignal,
+  checkPreview?: () => void,
+) {
   const wait = (ms = access.pollMs ?? 3000) => delay(ms, undefined, { signal });
   async function request<T>(
     path: string,
@@ -59,6 +67,7 @@ export function customerApi(access: AgentrailAccess, signal: AbortSignal) {
     };
     for (let retries = 0; ; retries++) {
       signal.throwIfAborted();
+      checkPreview?.();
       const response = await (access.fetch ?? fetch)(url, init);
       if (!response.ok) {
         await response.body?.cancel();
