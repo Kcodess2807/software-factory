@@ -32,6 +32,8 @@ export type Configured = {
 /** A stored scorecard as it was read. `null`: none is attached. */
 export type EvalRead = { scorecard: EvalScorecardView | null; scenarioId: string | null };
 export type JudgeAttempt = JudgeRetryRecord & { id: string; artifactHash: Sha256 };
+/** One judge in one place. Another stage or branch is another judge, not a later attempt. */
+export type JudgeHistory = { place: string; attempts: readonly JudgeAttempt[] };
 export type Props = {
   state: ReadState;
   gate: string;
@@ -47,7 +49,7 @@ export type Props = {
       /** The score the server's summary reports, where no scorecard is attached */
       fact: Extract<Fact, { kind: "agentrail_eval" }> | null;
       holdout: "open" | "holdout" | "unknown";
-      history: readonly JudgeAttempt[];
+      history: readonly JudgeHistory[];
     }
 );
 
@@ -86,21 +88,35 @@ const JUDGED = ["pass", "fail", "inconclusive", "missing"] as const;
 /**
  * Every verdict a judge gave in this run, oldest first, out of the run's own log. A recorded
  * verdict that the policy overruled keeps both: what the model said, and that it was a veto.
+ *
+ * Attempts are counted in each stage and branch on its own. Only the places that judged this
+ * version are told, with what they said about the versions before it.
  */
-export function judgeHistory(events: readonly FactoryEvent[], gate: string): JudgeAttempt[] {
-  const out: JudgeAttempt[] = [];
+export function judgeHistory(
+  events: readonly FactoryEvent[],
+  gate: string,
+  artifactHash: Sha256,
+): JudgeHistory[] {
+  const places = new Map<string, { place: string; attempts: JudgeAttempt[] }>();
   const seen = new Set<string>();
   for (const e of events) {
     if (e.type !== "gate.result_recorded" || e.payload.gate !== gate || seen.has(e.id)) continue;
     const p = e.payload;
     if (p.kind !== "llm_judge" || !p.judge || p.cached) continue;
     seen.add(e.id);
+    const { id: stage, branch } = p.stage;
+    const key = JSON.stringify([stage, branch ?? null]);
+    const at = places.get(key) ?? {
+      place: branch === undefined ? stage : `${stage}, branch ${branch}`,
+      attempts: [],
+    };
+    places.set(key, at);
     const said = JUDGED.find((v) => p.metrics?.[`judge_verdict_${v}`] === 1);
     const { confidence } = p.judge;
-    out.push({
+    at.attempts.push({
       id: e.id,
       artifactHash: p.artifactHash,
-      attempt: out.length + 1,
+      attempt: at.attempts.length + 1,
       model: p.judge.model,
       verdict:
         said === "missing"
@@ -113,7 +129,9 @@ export function judgeHistory(events: readonly FactoryEvent[], gate: string): Jud
       at: e.occurredAt,
     });
   }
-  return out;
+  return [...places.values()].filter((p) =>
+    p.attempts.some((a) => a.artifactHash === artifactHash),
+  );
 }
 
 /** The safe part of a gate's configuration: what it runs against and how much it counts. */
@@ -250,9 +268,9 @@ function ConfiguredRow({ gate, configured }: { gate: string; configured: Configu
   );
 }
 
-function History({ attempts, hash }: { attempts: readonly JudgeAttempt[]; hash: Sha256 }) {
+function History({ place, attempts, hash }: JudgeHistory & { hash: Sha256 }) {
   return (
-    <ol className="sf-rp-eval__history" aria-label="Judge history">
+    <ol className="sf-rp-eval__history" aria-label={`Judge history in ${place}`}>
       {attempts.map((a, i) => {
         const next = attempts[i + 1];
         return (
@@ -354,7 +372,12 @@ export function EvalScorecardPanel(props: Props) {
           Context unconfirmed: the record doesn't say whether the judge started fresh.
         </p>
         {history.length > 0 ? (
-          <History attempts={history} hash={row.artifactHash} />
+          history.map((h) => (
+            <div key={h.place} className="sf-fv__stack">
+              {history.length > 1 && <strong>{h.place}</strong>}
+              <History {...h} hash={row.artifactHash} />
+            </div>
+          ))
         ) : (
           <p className="sf-muted">Retry history unavailable.</p>
         )}

@@ -25,9 +25,11 @@ import {
 import {
   GatesAndCommitPanel,
   type Props as GatesProps,
+  retryOf,
 } from "../src/components/factory/GatesAndCommitPanel.tsx";
 import { createKeep, KeepDrafts, keyOf } from "../src/components/factory/ThreadWorkspace.tsx";
 import { readConfigured } from "../src/screens/factory/GuardrailsScreen.tsx";
+import { readEvals } from "../src/screens/factory/RunScreen.tsx";
 import { HASH, HASH2 } from "./helpers.ts";
 import { textOf } from "./wave4-render.ts";
 
@@ -119,6 +121,17 @@ const panel = (card: EvalScorecardView | null, over: object = {}) =>
     } as never),
   );
 
+/** Stored blobs by hash, each with its answers in turn. Null: the server is down. */
+const blobs = (answers: Record<string, (string | null)[]>) =>
+  ({
+    getBlob: async (hash: string) => {
+      const text = answers[hash]?.shift();
+      return text === null || text === undefined
+        ? { ok: false, error: "HTTP 503", status: 503 }
+        : { ok: true, value: { hash, text } };
+    },
+  }) as unknown as Parameters<typeof readEvals>[0];
+
 describe("a score", () => {
   it("is compared only with a baseline that says it can be", () => {
     expect(deltaText(score())).toBe("+5 points");
@@ -197,8 +210,8 @@ describe("a holdout", () => {
       focus: null,
       evals: {
         loading: false,
-        error: null,
-        byGate: new Map([["invite", { scorecard: hidden, scenarioId: SCENARIO }]]),
+        reload: () => {},
+        byGate: new Map([["invite", { scorecard: hidden, scenarioId: SCENARIO, error: null }]]),
       },
     });
     expect(markup).not.toContain("SENTINEL");
@@ -218,11 +231,69 @@ describe("a holdout", () => {
     expect(gates([row({ kind: "command" })])).toContain("SENTINEL");
   });
 
+  it("names its scenario from the report alone when there is no scorecard", async () => {
+    const report = {
+      hash: HASH2,
+      kind: "report" as const,
+      label: `Agentrail holdout execution ${SCENARIO}`,
+    };
+    const failed = row({ result: "error", evidence: [report] });
+    const byGate = await readEvals(
+      blobs({ [HASH2]: [JSON.stringify({ holdout: true, scenarioId: SCENARIO, ask: SECRET })] }),
+      [failed],
+    );
+    expect(byGate.get("invite")).toEqual({ scorecard: null, scenarioId: SCENARIO, error: null });
+    const markup = gates([failed], { evals: { loading: false, reload: () => {}, byGate } });
+    expect(textOf(markup)).toContain(`Scenario ${SCENARIO}`);
+    expect(markup).not.toContain("id not reported");
+    expect(markup).not.toContain("SENTINEL");
+  });
+
   it("gives its scenario id away and nothing else from the report", () => {
     const report = { holdout: true, scenarioId: SCENARIO, ask: SECRET };
     expect(holdoutScenario(JSON.stringify(report))).toBe(SCENARIO);
     expect(holdoutScenario(JSON.stringify({ ...report, holdout: false }))).toBeNull();
     expect(holdoutScenario(JSON.stringify({ ...report, scenarioId: SECRET }))).toBeNull();
+  });
+});
+
+describe("a stored scorecard", () => {
+  const link = (hash: string) => ({
+    hash,
+    kind: "report" as const,
+    label: "Agentrail evaluation scorecard",
+  });
+  const text = JSON.stringify(score());
+
+  it("that couldn't be read is read again on Retry", async () => {
+    const client = blobs({ [HASH2]: [null, text] });
+    const rows = [row({ evidence: [link(HASH2)] })];
+    const first = await readEvals(client, rows);
+    expect(first.get("invite")).toMatchObject({ scorecard: null, error: "HTTP 503" });
+
+    const calls: string[] = [];
+    const evals = { loading: false, byGate: first, reload: () => calls.push("scorecard") };
+    const run = () => calls.push("run");
+    expect(textOf(gates(rows, { evals }))).toContain("HTTP 503 Retry");
+    retryOf("invite", evals, run)();
+    expect(calls).toEqual(["scorecard"]);
+
+    const second = await readEvals(client, rows);
+    expect(second.get("invite")).toEqual({ scorecard: score(), scenarioId: null, error: null });
+    retryOf("invite", { ...evals, byGate: second }, run)();
+    expect(calls).toEqual(["scorecard", "run"]);
+  });
+
+  it("that fails leaves the other checks' scorecards alone", async () => {
+    const got = await readEvals(blobs({ [HASH]: [text], [HASH2]: [null] }), [
+      row({ evidence: [link(HASH2)] }),
+      row({ name: "pay", evidence: [link(HASH)] }),
+      row({ name: "lint", kind: "command", evidence: [link(HASH)] }),
+    ]);
+    expect([...got].map(([name, r]) => [name, r.error])).toEqual([
+      ["invite", "HTTP 503"],
+      ["pay", null],
+    ]);
   });
 });
 
@@ -235,6 +306,7 @@ describe("a judge", () => {
       payload: {
         gate: "ai_review",
         kind: "llm_judge",
+        stage: { id: "implement", attempt: Number(id) },
         result,
         artifactHash: HASH,
         cached: false,
@@ -254,7 +326,12 @@ describe("a judge", () => {
       verdict("5", "pass", { cached: true }),
     ];
     expect(
-      judgeHistory(events, "ai_review").map((a) => [a.attempt, a.verdict, a.vetoed, a.confidence]),
+      judgeHistory(events, "ai_review", HASH)[0].attempts.map((a) => [
+        a.attempt,
+        a.verdict,
+        a.vetoed,
+        a.confidence,
+      ]),
     ).toEqual([
       [1, "pass", true, 0.8],
       [2, null, false, 0.8],
@@ -266,6 +343,7 @@ describe("a judge", () => {
     const history = judgeHistory(
       [verdict("1", "fail", { artifactHash: HASH2 }), verdict("2", "pass")],
       "ai_review",
+      HASH,
     );
     const text = textOf(
       panel(null, {
@@ -279,6 +357,67 @@ describe("a judge", () => {
     expect(text).toContain("Judged again in attempt 2");
     expect(text).toContain("Context unconfirmed");
     expect(text.toLowerCase()).not.toContain("fresh context");
+  });
+});
+
+describe("judges in several places", () => {
+  const verdict = (id: number, stage: object, result: string, artifactHash = HASH): FactoryEvent =>
+    ({
+      id: `e${id}`,
+      type: "gate.result_recorded",
+      occurredAt: `2026-11-24T15:0${id}:00Z`,
+      payload: {
+        gate: "ai_review",
+        kind: "llm_judge",
+        stage,
+        result,
+        artifactHash,
+        cached: false,
+        evidence: [],
+        judge: { model: "vendor/judge" },
+      },
+    }) as unknown as FactoryEvent;
+  const branch = (name: string, attempt = 1) => ({ id: "implement", attempt, branch: name });
+  const numbers = (events: FactoryEvent[], hash = HASH) =>
+    judgeHistory(events, "ai_review", hash).map((h) => [
+      h.place,
+      h.attempts.map((a) => [a.attempt, a.vetoed]),
+    ]);
+
+  it("never turn two branches into a first and a second attempt", () => {
+    const events = [verdict(1, branch("a"), "fail", HASH2), verdict(2, branch("b"), "pass")];
+    expect(numbers(events)).toEqual([["implement, branch b", [[1, false]]]]);
+    expect(numbers(events, HASH2)).toEqual([["implement, branch a", [[1, true]]]]);
+  });
+
+  it("count the retries of one branch, whichever order they came in", () => {
+    const events = [
+      verdict(1, branch("a"), "fail", HASH2),
+      verdict(2, branch("b"), "fail", HASH2),
+      verdict(3, branch("a", 2), "pass"),
+    ];
+    expect(numbers(events)).toEqual([
+      [
+        "implement, branch a",
+        [
+          [1, true],
+          [2, false],
+        ],
+      ],
+    ]);
+  });
+
+  it("are told apart by name when both judged this version", () => {
+    const events = [
+      verdict(1, { id: "implement", attempt: 1 }, "pass"),
+      verdict(2, { id: "verify", attempt: 1 }, "fail"),
+    ];
+    const judge = row({ name: "ai_review", kind: "llm_judge", judge: { model: "vendor/judge" } });
+    const text = textOf(
+      panel(null, { row: judge, history: judgeHistory(events, "ai_review", HASH) }),
+    );
+    expect(text).toMatch(/implement .*Attempt 1 .*Pass.*verify .*Attempt 1 .*Veto/);
+    expect(text).not.toContain("Attempt 2");
   });
 });
 

@@ -283,5 +283,8 @@ export function disclosureOf(
 }
 
 /** A check's one line of text, or null when it might give a holdout away. */
-export const summaryOf = (row: GateRow, facts?: readonly Fact[]): string | null =>
-  disclosureOf(row, facts) === "open" ? (row.summary ?? null) : null;
+export const summaryOf = (
+  row: GateRow,
+  facts?: readonly Fact[],
+  scorecard?: { holdout: boolean } | null,
+): string | null => (disclosureOf(row, facts, scorecard) === "open" ? (row.summary ?? null) : null);

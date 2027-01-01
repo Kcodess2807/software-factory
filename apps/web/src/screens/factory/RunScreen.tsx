@@ -307,6 +307,7 @@ function usePinned(now: ReviewKey | null, settled: boolean, state: ViewState) {
   };
 }
 
+const NO_EVALS: EvalReads["byGate"] = new Map();
 const NO_CARDS: readonly EvidenceCard[] = [];
 const NO_MARKS: { active: string | null; done: readonly string[] } = { active: null, done: [] };
 type Writes = Readonly<Record<string, { feedback?: WriteState; rule?: WriteState }>>;
@@ -319,30 +320,45 @@ async function demoProof(client: FactoryClient, runId: string) {
   return run && { proof: run.reviewProof, of: run.evidenceHash, shots: run.attachments ?? [] };
 }
 
-/** The scorecards the verifier stored with these checks, each read by its own hash. */
-async function readEvals(client: FactoryClient, rows: readonly GateRow[]) {
-  const byGate = new Map<
-    string,
-    { scorecard: ReturnType<typeof readScorecard>; scenarioId: string | null }
-  >();
+/**
+ * What the verifier stored with these evaluations, each read by its own hash: the scorecard, and
+ * for a holdout which scenario it was. A holdout without a scorecard still has its report.
+ */
+export async function readEvals(
+  client: Pick<FactoryClient, "getBlob">,
+  rows: readonly GateRow[],
+): Promise<EvalReads["byGate"]> {
   const text = async (hash: Sha256) => {
     const blob = await client.getBlob(hash);
     if (!blob.ok) throw new Error(blob.error);
     return blob.value.text;
   };
-  for (const row of rows) {
-    const link = row.kind === EVAL_KIND ? row.evidence?.find(isScorecardLink) : undefined;
-    if (!link) continue;
-    const scorecard = readScorecard(await text(link.hash));
-    if (!scorecard || (row.metrics?.score ?? scorecard.score) !== scorecard.score)
+  const read = async (row: GateRow) => {
+    const link = row.evidence?.find(isScorecardLink);
+    const report = row.evidence?.find(isHoldoutLink);
+    const scorecard = link ? readScorecard(await text(link.hash)) : null;
+    if (link && (!scorecard || (row.metrics?.score ?? scorecard.score) !== scorecard.score))
       throw new Error(`The scorecard of ${row.name} doesn't match the check.`);
-    const report = scorecard.holdout ? row.evidence?.find(isHoldoutLink) : undefined;
-    byGate.set(row.name, {
-      scorecard,
-      scenarioId: report ? holdoutScenario(await text(report.hash)) : null,
-    });
-  }
-  return byGate;
+    return { scorecard, scenarioId: report ? holdoutScenario(await text(report.hash)) : null };
+  };
+  const stored = rows.filter(
+    (r) => r.kind === EVAL_KIND && r.evidence?.some((e) => isScorecardLink(e) || isHoldoutLink(e)),
+  );
+  return new Map(
+    await Promise.all(
+      stored.map(async (row) => {
+        const got = await read(row).then(
+          (r) => ({ ...r, error: null }),
+          (e: unknown) => ({
+            scorecard: null,
+            scenarioId: null,
+            error: e instanceof Error ? e.message : String(e),
+          }),
+        );
+        return [row.name, got] as const;
+      }),
+    ),
+  );
 }
 
 const findingKeyOf = (k: FindingKey): string =>
@@ -608,8 +624,8 @@ export function useProof({
   );
   const evals: EvalReads = {
     loading: stored.loading,
-    error: stored.error,
-    byGate: stored.data ?? new Map(),
+    byGate: stored.data ?? NO_EVALS,
+    reload: stored.reload,
   };
   const main = cards.find((c) =>
     scope?.revisions.some((r) => c.approving.some((a) => a.hash === r.hash)),
@@ -637,6 +653,9 @@ export function useProof({
             : { kind: "active" };
   const reload = () => {
     pin.reset();
+    // Their keys don't change with a reload, so they have to be asked again by name
+    extra.reload();
+    stored.reload();
     onReload();
   };
 
@@ -696,6 +715,7 @@ export function useProof({
       placement={place}
       detail={detail}
       briefs={briefs}
+      evals={evals.byGate}
       proof={proof}
       onOpenArtifact={onOpenArtifact}
       onOpenGate={(evidence, gate) =>
@@ -764,6 +784,7 @@ export function useProof({
     tour: tourPanel,
     shots,
     facts,
+    evals: evals.byGate,
     changed:
       !moved && pin.change && scope
         ? { text: pin.change.reason, was: scope.evidenceHashes, now: pin.change.replacement }
@@ -949,7 +970,9 @@ function RunViews({ runId }: { runId: string }) {
   }
   const repo = change?.artifact.git?.repo ?? detail.workItem?.repo ?? scope.repo;
   const recorded = choiceOf(detail, repo, hosted !== null);
-  const evidence = change ? evidenceFor(detail.evidence, runId, change.revision.hash) : null;
+  const evidence = change
+    ? evidenceFor(detail.evidence, runId, change.revision.hash, change.artifact.name)
+    : null;
   const scanner = missingScannerIn(evidence?.gates ?? []);
   const canPatch =
     client.patchSelection !== undefined &&

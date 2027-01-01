@@ -54,6 +54,7 @@ import { TextArea } from "../ui/text-area.tsx";
 import { TextField } from "../ui/text-field.tsx";
 import type { Act, ViewState } from "./FactoryShell.tsx";
 import {
+  type EvalReads,
   evidenceFor,
   gateVerdict,
   isMandatory,
@@ -61,7 +62,7 @@ import {
   readinessOf,
 } from "./GatesAndCommitPanel.tsx";
 import { HashLine, usePatchLock } from "./PatchDiffPane.tsx";
-import { type Fact, summaryOf } from "./ReviewProof.ts";
+import { disclosureOf, type Fact } from "./ReviewProof.ts";
 import {
   holdReason,
   Icon,
@@ -109,6 +110,8 @@ export type ProofParts = {
   tour: ReactNode;
   shots: ReactNode;
   facts: readonly Fact[];
+  /** Scorecards as they were read, by the check's name */
+  evals: EvalReads["byGate"];
   /** The evidence isn't what it was when this review opened. Nothing is decided on the new one
    * before it has been loaded. */
   changed: { text: string; was: readonly Sha256[]; now: Sha256 | null } | null;
@@ -217,7 +220,7 @@ export function cardsFor(
 ): Map<EvidenceCard, Binding[]> {
   const cards = new Map<EvidenceCard, Binding[]>();
   for (const b of bindsTo) {
-    const card = evidenceFor(detail.evidence, detail.run.id, b.hash);
+    const card = evidenceFor(detail.evidence, detail.run.id, b.hash, b.name);
     if (card) cards.set(card, [...(cards.get(card) ?? []), b]);
   }
   return cards;
@@ -238,9 +241,18 @@ export function proofOf(
   const named = (about: readonly Binding[], lines: readonly string[]) =>
     bindsTo.length > 1 ? lines.map((l) => `${about.map((b) => b.name).join(", ")}: ${l}`) : lines;
   if (bindsTo.length === 0) blockers.push("Nothing is bound to this approval.");
-  for (const b of bindsTo)
-    if (!covered.has(b) && !isReadOnly(detail, b))
+  for (const b of bindsTo) {
+    if (covered.has(b)) continue;
+    // The same bytes under another name were checked as something else. That proves nothing here,
+    // and it isn't the same as having no checks either, so even a plan waits for its own.
+    const other = evidenceFor(detail.evidence, detail.run.id, b.hash)?.approving.find(
+      (a) => a.hash === b.hash,
+    );
+    if (other)
+      blockers.push(...named([b], [`The evidence for these bytes is for “${other.name}”.`]));
+    else if (!isReadOnly(detail, b))
       blockers.push(...named([b], ["There is no evidence for this version."]));
+  }
   const main = detail.run.artifact?.hash;
   for (const [card, about] of cards) {
     const needsChecks = about.some((b) => !isReadOnly(detail, b));
@@ -819,6 +831,9 @@ function ReviewPanel({
               </li>
             )}
             {card.gates.map((g) => {
+              // A finding quotes its scenario as a summary may, so one answer covers both
+              const scorecard = props.parts?.evals.get(g.name)?.scorecard;
+              const open = disclosureOf(g, props.parts?.facts, scorecard) === "open";
               const v = gateVerdict(
                 g,
                 about.map((b) => b.hash),
@@ -843,10 +858,20 @@ function ReviewPanel({
                     {v.text}
                   </Status>{" "}
                   {g.name}
-                  {summaryOf(g, props.parts?.facts) && (
-                    <span className="sf-muted"> {g.summary}</span>
+                  {open ? (
+                    <>
+                      {g.summary && <span className="sf-muted"> {g.summary}</span>}
+                      {parts?.findings(card, g)}
+                    </>
+                  ) : (
+                    g.findings &&
+                    g.findings.length > 0 && (
+                      <span className="sf-muted">
+                        {" "}
+                        {plural(g.findings.length, "finding")}, not shown: this may be a holdout
+                      </span>
+                    )
                   )}
-                  {parts?.findings(card, g)}
                 </li>
               );
             })}
@@ -1224,6 +1249,30 @@ export function askActions(item: InboxItem): AskAction[] {
   return actions;
 }
 
+/**
+ * A row names its check but not what kind it is, so nobody can tell there whether the check's own
+ * words are about a holdout. The row then only says which check it is.
+ */
+export const plainWhy = (item: InboxItem): string => {
+  if (!("gate" in item) || !item.gate.summary || !item.why.includes(item.gate.summary))
+    return item.why;
+  const rest = item.why.replace(item.gate.summary, "").replace(/[\s:.]+$/, "");
+  return rest === "" ? `${item.gate.name} needs a decision` : rest;
+};
+
+/** What the check behind a row found, once the run itself says that it may be shown. */
+export function gateText(
+  item: InboxItem,
+  detail: Pick<RunDetailResponse, "run" | "evidence"> | null,
+): string | null {
+  if (!("gate" in item) || detail?.run.id !== item.run.id) return null;
+  const { name, artifactHash, summary } = item.gate;
+  const row = evidenceFor(detail.evidence, item.run.id, artifactHash)?.gates.find(
+    (g) => g.name === name && g.artifactHash === artifactHash,
+  );
+  return row && disclosureOf(row) === "open" ? summary : null;
+}
+
 function AskPanel({
   props,
   item,
@@ -1249,6 +1298,7 @@ function AskPanel({
   const off = hold !== null || blocked || outcome?.ok === true;
   const tooLong = guidanceProblem(text);
   const info = "blocked" in item ? item.blocked : undefined;
+  const told = gateText(item, props.detail);
   const barred = item.actions.find((a) => a.disabledReason !== undefined)?.disabledReason;
   return (
     <section
@@ -1260,7 +1310,7 @@ function AskPanel({
     >
       <header className="sf-ad__title">
         <h3 id={`${id}-title`}>{item.title}</h3>
-        <p>{item.why}</p>
+        <p>{told === null ? plainWhy(item) : item.why}</p>
       </header>
       {(state.stale || guard.stale) && <StaleNote onReload={onReload} />}
       {state.error !== null && <LoadError text={state.error} onReload={onReload} />}
@@ -1318,7 +1368,12 @@ function AskPanel({
       {"gate" in item && (
         <section className="sf-ad__binding" aria-label="The check">
           <h4>{item.gate.name}</h4>
-          <p>{item.gate.summary}</p>
+          <p>
+            {told ??
+              (props.detail
+                ? "What it found isn't shown, because it may be about a holdout."
+                : "What it found shows once the run has loaded.")}
+          </p>
           <HashLine label="For version" hash={item.gate.artifactHash} />
         </section>
       )}
@@ -2120,7 +2175,7 @@ export function ApprovalHashDrawer(props: Props) {
                           {r.riskTier && <Badge>{r.riskTier} risk</Badge>}
                         </span>
                         <strong>{r.title}</strong>
-                        <span>{r.why}</span>
+                        <span>{plainWhy(r)}</span>
                         <span className="sf-muted">
                           {[
                             nameOf(r.owner),

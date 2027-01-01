@@ -51,6 +51,7 @@ import {
   EVAL_KIND,
   executionHref,
   type Fact,
+  isHoldoutLink,
   isScorecardLink,
 } from "./ReviewProof.ts";
 import {
@@ -114,8 +115,10 @@ export interface Props {
 }
 export type EvalReads = {
   loading: boolean;
-  error: string | null;
-  byGate: ReadonlyMap<string, EvalRead>;
+  /** One check's failed read says nothing about the others, so each has its own `error`. */
+  byGate: ReadonlyMap<string, EvalRead & { error: string | null }>;
+  /** Reads them again. The run's own reload doesn't: the hashes are still the same. */
+  reload: () => void;
 };
 
 /* ------------------------------------------------------------------ what a check proves */
@@ -164,8 +167,11 @@ export function gateVerdict(
 export const isMandatory = (row: Pick<GateRow, "enforcement">): boolean =>
   row.enforcement !== "advisory" && row.enforcement !== "shadow";
 
-const covers = (card: EvidenceCard, hashes: readonly Sha256[]): boolean =>
-  hashes.length > 0 && hashes.every((h) => card.approving.some((a) => a.hash === h));
+const covers = (card: EvidenceCard, hashes: readonly Sha256[], name?: string): boolean =>
+  hashes.length > 0 &&
+  hashes.every((h) =>
+    card.approving.some((a) => a.hash === h && (name === undefined || a.name === name)),
+  );
 
 /**
  * The newest evidence a run has for one version. The server makes a card for each artifact. Another
@@ -175,7 +181,9 @@ export const evidenceFor = (
   cards: readonly EvidenceCard[],
   runId: RunId,
   hash: Sha256,
-): EvidenceCard | null => cards.find((c) => c.runId === runId && covers(c, [hash])) ?? null;
+  /** The artifact's name. Two artifacts may have the same bytes, and each needs its own checks. */
+  name?: string,
+): EvidenceCard | null => cards.find((c) => c.runId === runId && covers(c, [hash], name)) ?? null;
 
 export type Readiness = {
   ok: boolean;
@@ -586,6 +594,16 @@ const toneOf = (row: GateRow, v: Verdict): Tone =>
       ? "neutral"
       : GATE_TONE[v.state];
 
+/** What Retry does under a check. A failed read is asked for again itself, not only the run. */
+export const retryOf = (
+  gate: string,
+  evals: EvalReads | undefined,
+  onReload: () => void,
+): (() => void) => {
+  const failed = evals?.byGate.get(gate)?.error ?? null;
+  return evals && failed !== null ? evals.reload : onReload;
+};
+
 const NO_READ: EvalRead = { scorecard: null, scenarioId: null };
 
 function GateDetails({ row, props }: { row: GateRow; props: Props }) {
@@ -598,11 +616,12 @@ function GateDetails({ row, props }: { row: GateRow; props: Props }) {
   const holdout = disclosureOf(row, facts, read.scorecard);
   const events = props.detail.events;
   const history = useMemo(
-    () => (row.kind === "llm_judge" ? judgeHistory(events, row.name) : []),
-    [events, row.kind, row.name],
+    () => (row.kind === "llm_judge" ? judgeHistory(events, row.name, row.artifactHash) : []),
+    [events, row.kind, row.name, row.artifactHash],
   );
   const fact = facts.find((f) => f.kind === "agentrail_eval" && f.gate === row.name);
-  const attached = evaluation && row.evidence?.some(isScorecardLink);
+  const attached = evaluation && row.evidence?.some((e) => isScorecardLink(e) || isHoldoutLink(e));
+  const failed = props.evals?.byGate.get(row.name)?.error ?? null;
   const panel = (evaluation || row.kind === "llm_judge") && (
     <EvalScorecardPanel
       surface="gates"
@@ -610,8 +629,8 @@ function GateDetails({ row, props }: { row: GateRow; props: Props }) {
       state={
         attached && props.evals?.loading
           ? { kind: "loading" }
-          : attached && props.evals?.error
-            ? { kind: "error", message: props.evals.error }
+          : attached && failed !== null
+            ? { kind: "error", message: failed }
             : row.artifactHash !== props.revision.hash
               ? {
                   kind: "stale",
@@ -626,7 +645,7 @@ function GateDetails({ row, props }: { row: GateRow; props: Props }) {
       fact={fact?.kind === "agentrail_eval" ? fact : null}
       holdout={holdout}
       history={history}
-      onReload={props.onReload}
+      onReload={retryOf(row.name, props.evals, props.onReload)}
     />
   );
   // Nothing of a holdout's own text is put on the page, and neither is text that might be one's
@@ -1337,8 +1356,8 @@ export function GatesAndCommitPanel(props: Props) {
   // Details of another run prove nothing here, and neither does its evidence
   const card =
     detail.run.id === runId
-      ? (evidenceFor(detail.evidence, runId, hash) ??
-        (props.evidence && evidenceFor([props.evidence], runId, hash)))
+      ? (evidenceFor(detail.evidence, runId, hash, artifact.name) ??
+        (props.evidence && evidenceFor([props.evidence], runId, hash, artifact.name)))
       : null;
   const checks = readinessOf(card, [hash], { missingScanner: props.missingScanner });
   const version = versionProblem(revision, artifact);

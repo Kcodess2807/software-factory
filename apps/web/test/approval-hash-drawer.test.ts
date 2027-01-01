@@ -14,13 +14,16 @@ import {
   awayDraft,
   awayProblem,
   awayRequest,
+  cardsFor,
   decideRequest,
   decisionBlock,
   decisionKey,
   decisionLock,
+  gateText,
   isTypingIn,
   movedSince,
   type Props,
+  plainWhy,
   proofOf,
   type Review,
   type Reviewed,
@@ -381,6 +384,72 @@ describe("what a decision needs", () => {
     const foreign = detail({ evidence: [card([gate()], { runId: "r_2" })] });
     expect(proofOf(foreign, reviewed.bindsTo).ok).toBe(false);
     expect(open(review({ detail: foreign }))).toEqual(["request_changes", "reject"]);
+  });
+
+  it("doesn't count the checks of another artifact with the same bytes", () => {
+    const other = [{ name: "config", hash: HASH }];
+    const both = [...reviewed.bindsTo, ...other];
+    expect(proofOf(detail(), reviewed.bindsTo).ok).toBe(true);
+    expect(proofOf(detail(), other)).toMatchObject({
+      ok: false,
+      recorded: false,
+      blockers: ["The evidence for these bytes is for “change”."],
+    });
+    // One artifact's checks don't cover the other one beside it
+    expect(proofOf(detail(), both).ok).toBe(false);
+    const own = card([gate({ name: "config_lint" })], {
+      approving: [{ name: "config", type: "text/plain", hash: HASH }],
+    });
+    const each = detail({ evidence: [card([gate()]), own] });
+    expect(proofOf(each, both).ok).toBe(true);
+    expect([...cardsFor(each, other).keys()]).toEqual([own]);
+  });
+
+  it("never shows what a holdout's check found", () => {
+    const secret = "SENTINEL: invite Zed twice";
+    const evaluation = gate({
+      name: "invite",
+      kind: "builtin.agentrail_simulation",
+      enforcement: "advisory",
+      summary: secret,
+      findings: [{ severity: "low", message: secret, findingId: "f1" }],
+    });
+    const show = (row: object, scorecard: { holdout: boolean } | null) => {
+      const shown = detail({ evidence: [card([row])] });
+      const parts = {
+        facts: [],
+        changed: null,
+        evals: new Map([["invite", { scorecard, scenarioId: null, error: null }]]),
+        findings: (_: unknown, g: { findings?: { message: string }[] }) =>
+          g.findings?.map((f) => f.message).join(),
+      };
+      return html({ detail: shown, approval: approval(), reviewed, parts } as never);
+    };
+    // Said to be a holdout, and not said to be anything
+    for (const scorecard of [{ holdout: true }, null]) {
+      const markup = show(evaluation, scorecard);
+      expect(markup).toContain("invite");
+      expect(markup).not.toContain("SENTINEL");
+      expect(textOf(markup)).toContain("1 finding, not shown");
+    }
+    expect(show(evaluation, { holdout: false })).toContain("SENTINEL");
+    expect(show({ ...evaluation, kind: "command" }, null)).toContain("SENTINEL");
+  });
+
+  it("keeps a check's words off a row until the run says what it is", () => {
+    const summary = "SENTINEL: Zed wasn't invited";
+    const asked = item({
+      kind: "inconclusive",
+      why: `invite could not decide: ${summary}`,
+      gate: { name: "invite", summary, artifactHash: HASH, enforcement: "soft_mandatory" },
+    });
+    expect(plainWhy(asked)).toBe("invite could not decide");
+    expect(plainWhy(item({ why: "The change needs review." }))).toBe("The change needs review.");
+    const told = (over: object) =>
+      gateText(asked, detail({ evidence: [card([gate({ name: "invite", ...over })])] }));
+    expect(told({})).toBe(summary);
+    expect(told({ kind: "builtin.agentrail_simulation" })).toBeNull();
+    expect(gateText(asked, null)).toBeNull();
   });
 
   it("asks for no checks of a plan, but still for those that ran", () => {

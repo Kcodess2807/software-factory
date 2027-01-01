@@ -17,7 +17,7 @@ import { plural } from "../../lib/format.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
-import { evidenceFor, gateVerdict, isMandatory } from "./GatesAndCommitPanel.tsx";
+import { type EvalReads, evidenceFor, gateVerdict, isMandatory } from "./GatesAndCommitPanel.tsx";
 import { HashLine } from "./PatchDiffPane.tsx";
 import {
   type Brief,
@@ -34,6 +34,8 @@ export interface Props extends ReviewProps {
   placement: "run" | "drawer";
   detail: RunDetailResponse;
   briefs: readonly Brief[];
+  /** Scorecards as they were read, by the check's name */
+  evals?: EvalReads["byGate"];
   proof: { ok: boolean; blockers: readonly string[]; warnings: readonly string[] };
   onOpenArtifact: (binding: Binding) => void;
   onOpenGate: (evidenceHash: Sha256, gate: GateRow["name"]) => void;
@@ -43,7 +45,7 @@ export interface Props extends ReviewProps {
 export function cardsIn(detail: Pick<RunDetailResponse, "evidence">, scope: ReviewKey) {
   const cards = new Set<EvidenceCard>();
   for (const b of scope.bindings) {
-    const card = evidenceFor(detail.evidence, scope.runId, b.hash);
+    const card = evidenceFor(detail.evidence, scope.runId, b.hash, b.name);
     if (card && scope.evidenceHashes.includes(card.evidenceHash)) cards.add(card);
   }
   return [...cards];
@@ -420,7 +422,7 @@ export function PyramidSummaryCard(props: Props) {
                 ))}
                 <ul className="sf-fv__plain">
                   {c.gates.map((row) => {
-                    const text = summaryOf(row, facts);
+                    const text = summaryOf(row, facts, props.evals?.get(row.name)?.scorecard);
                     return (
                       <li key={row.name}>
                         <Status tone={factTone(row, hashes)}>
