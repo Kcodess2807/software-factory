@@ -97,13 +97,18 @@ export function permissionPolicy(
       ">",
       "<",
       "\n",
+      '"',
+      "'",
+      "\\",
       "`",
-      "$(",
-      "--output",
+      "$",
+      // Git accepts abbreviated long options and grouped short options.
+      "--ou",
+      "--op",
+      " -*O",
+      "\t-*O",
       "--ext-diff",
       "--textconv",
-      "--open-files-in-pager",
-      " -O",
     ]) {
       deny.push(`Bash(git *${part}*)`);
     }

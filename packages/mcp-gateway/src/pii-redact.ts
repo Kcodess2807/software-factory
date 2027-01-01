@@ -4,14 +4,18 @@ import type { GatewayPiiPolicy } from "./config.ts";
 const MASK = "[REDACTED]";
 const SECRET_KEY =
   /^(?:authorization|bearer|(?:x[-_])?api[-_]?key|(?:access[-_]?|refresh[-_]?|auth[-_]?|api[-_]?)?token)$/i;
+const AUTH = /\b(bearer|basic)[ \t]+([\w.~+/-]+=*)/gi;
+const ASSIGNMENT =
+  /\b(?:(?:x[-_])?api[-_]?(?:key|token)|(?:access|refresh|auth)[-_]?token)["']?\s*([:=])\s*["']?([\w.~+/-]{12,}=*)/gi;
+// A hyphen belongs to the JWT alphabet. Don't restart inside the same candidate.
 const CREDENTIAL =
-  /\b(?:(?:bearer|basic)\s+|(?:(?:x[-_])?api[-_]?(?:key|token)|(?:access|refresh|auth)[-_]?token)["']?\s*[:=]\s*["']?)[^\s"',;&<>]+|\b(?:gh[pousr]_|github_pat_|sk-|sk_live_|glpat-|xox[baprs]-)[a-z0-9_.-]+|\bAKIA[A-Z0-9]{16}\b|\beyJ[\w-]+\.[\w-]+\.[\w-]+/gi;
+  /\b(?:gh[pousr]_|github_pat_|sk-|sk_live_|glpat-|xox[baprs]-)[a-z0-9_.-]+|\bAKIA[A-Z0-9]{16}\b|(?<![\w-])eyJ[\w-]+\.[\w-]+\.[\w-]+/gi;
 const EMAIL =
   /(?<![\w.+%-])[\w.!#$%&'*+/=?^`{|}~-]{1,64}@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,63}(?![\w-])/gi;
 const SSN = /(?<![a-z0-9])\d{3}([- ])\d{2}\1\d{4}(?![a-z0-9])/gi;
 // Only free-standing card strings. Never match a digit sequence inside a hash.
 const CARD =
-  /(?<![a-z0-9])(?:\d{13,19}|\d{4}([ -])\d{4}\1\d{4}\1\d{4}|\d{4}([ -])\d{6}\2\d{5})(?![a-z0-9])/gi;
+  /(?<![a-z0-9])(?:4\d{12}|\d{14,19}|\d{4}([ -])\d{4}\1\d{4}\1\d{4}|\d{4}([ -])\d{6}\2\d{5})(?![a-z0-9])/gi;
 const PHONE =
   /(?<![a-z0-9])(?:\+\d(?:[ ().-]?\d){7,14}|(?:\+?1[ .-]?)?(?:\(\d{3}\)[ .-]?|\d{3}[ .-])\d{3}[ .-]\d{4})(?![a-z0-9])/gi;
 
@@ -32,10 +36,40 @@ function luhn(number: string): boolean {
   return sum % 10 === 0;
 }
 
+function redactAuth(match: string, scheme: string, value: string): string {
+  if (value.length >= 16) return MASK;
+  // Short Basic credentials still encode a user/password separator. Ordinary
+  // words following "basic" or "bearer" should survive in documentation.
+  if (
+    scheme.toLowerCase() === "basic" &&
+    /^[a-z0-9+/]+={0,2}$/i.test(value) &&
+    value.length % 4 === 0 &&
+    Buffer.from(value, "base64").includes(0x3a)
+  )
+    return MASK;
+  return match;
+}
+
+function redactEmail(address: string, offset: number, source: string): string {
+  // The email local-part grammar also accepts the two slashes in ssh://git@host.
+  const end = offset + address.length;
+  if (
+    address.toLowerCase() === "git@github.com" ||
+    (/^git@/i.test(address) && /^:\S/.test(source.slice(end, end + 2))) ||
+    (/^\/\/git@/i.test(address) && source.slice(offset - 4, offset).toLowerCase() === "ssh:")
+  )
+    return address;
+  return MASK;
+}
+
 function scrub(text: string): string {
   return text
+    .replace(AUTH, redactAuth)
+    .replace(ASSIGNMENT, (match, separator: string, value: string) =>
+      separator === "=" || /[^a-z]/i.test(value) ? MASK : match,
+    )
     .replace(CREDENTIAL, MASK)
-    .replace(EMAIL, (address) => (address.toLowerCase() === "git@github.com" ? address : MASK))
+    .replace(EMAIL, redactEmail)
     .replace(SSN, MASK)
     .replace(CARD, (candidate) => (luhn(candidate) ? MASK : candidate))
     .replace(PHONE, MASK);

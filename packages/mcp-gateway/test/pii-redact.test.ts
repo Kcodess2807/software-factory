@@ -120,13 +120,59 @@ it("scrubs bare and labeled credentials and formatted domestic phone numbers", (
     "glpat-test-token",
     `AKIA${"TEST".repeat(4)}`,
     "sk_live_test_token",
-    "access_token=test-token",
+    "access_token=test-token-1",
+    "api_key: test-token-example",
     "Basic dGVzdDp0ZXN0",
+    "Basic dGVzdDp0ZXN0MTIz",
+    "Bearer test-token-value",
     "212-555-0100",
     "(212) 555-0100",
     "+12125550100",
   ])
     expect(pii.redact(value)).toBe(mask);
+});
+
+it("preserves authentication prose and type declarations", () => {
+  for (const text of [
+    "This is a basic example",
+    "Basic auth is supported",
+    "uses bearer tokens",
+    "Basic authentication",
+    "access_token: string",
+    "interface Grant { access_token: string; api_key: string; }",
+    "access_token=test-token",
+  ])
+    expect(pii.redact(text)).toBe(text);
+  expect(pii.redact("Basic auth is supported. Bearer test-token-example")).toBe(
+    `Basic auth is supported. ${mask}`,
+  );
+});
+
+it("preserves SSH Git remotes while redacting email addresses in the same text", () => {
+  for (const remote of [
+    "ssh://git@github.com/o/r",
+    "git@gitlab.com:o/r",
+    "git@bitbucket.org:o/r",
+    "ssh://git@code.example.com:2222/o/r.git",
+  ]) {
+    expect(pii.redact(`clone ${remote} for test@example.com`)).toBe(`clone ${remote} for ${mask}`);
+  }
+  expect(pii.redact("git@example.com")).toBe(mask);
+  expect(pii.redact("git@example.com: contact")).toBe(`${mask}: contact`);
+});
+
+it("preserves a Luhn-valid millisecond timestamp in text and masks a 13-digit Visa", () => {
+  expect(pii.redact('{"at":1700000000004}')).toBe('{"at":1700000000004}');
+  expect(pii.redact("4222222222222")).toBe(mask);
+});
+
+it("scans 160 KiB of repeated JWT prefixes within 200 ms", () => {
+  const text = "eyJ-".repeat(40 * 1024);
+  const start = performance.now();
+  const output = pii.redact(text);
+  const elapsed = performance.now() - start;
+  expect(output === text).toBe(true);
+  expect(elapsed).toBeLessThan(200);
 });
 
 it("redacts multi-megabyte JSON and SSE messages and bounds individual messages", async () => {
