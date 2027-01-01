@@ -67,6 +67,7 @@ import {
 import { type Hunk, rangeText } from "../../components/factory/PatchDiffPane.tsx";
 import { PyramidSummaryCard } from "../../components/factory/PyramidSummaryCard.tsx";
 import {
+  checkKey,
   EVAL_KIND,
   isHoldoutLink,
   isScorecardLink,
@@ -307,7 +308,7 @@ function usePinned(now: ReviewKey | null, settled: boolean, state: ViewState) {
   };
 }
 
-const NO_EVALS: EvalReads["byGate"] = new Map();
+const NO_EVALS: EvalReads["byCheck"] = new Map();
 const NO_CARDS: readonly EvidenceCard[] = [];
 const NO_MARKS: { active: string | null; done: readonly string[] } = { active: null, done: [] };
 type Writes = Readonly<Record<string, { feedback?: WriteState; rule?: WriteState }>>;
@@ -327,7 +328,7 @@ async function demoProof(client: FactoryClient, runId: string) {
 export async function readEvals(
   client: Pick<FactoryClient, "getBlob">,
   rows: readonly GateRow[],
-): Promise<EvalReads["byGate"]> {
+): Promise<EvalReads["byCheck"]> {
   const text = async (hash: Sha256) => {
     const blob = await client.getBlob(hash);
     if (!blob.ok) throw new Error(blob.error);
@@ -355,7 +356,7 @@ export async function readEvals(
             error: e instanceof Error ? e.message : String(e),
           }),
         );
-        return [row.name, got] as const;
+        return [checkKey(row), got] as const;
       }),
     ),
   );
@@ -624,7 +625,7 @@ export function useProof({
   );
   const evals: EvalReads = {
     loading: stored.loading,
-    byGate: stored.data ?? NO_EVALS,
+    byCheck: stored.data ?? NO_EVALS,
     reload: stored.reload,
   };
   const main = cards.find((c) =>
@@ -715,7 +716,7 @@ export function useProof({
       placement={place}
       detail={detail}
       briefs={briefs}
-      evals={evals.byGate}
+      evals={evals.byCheck}
       proof={proof}
       onOpenArtifact={onOpenArtifact}
       onOpenGate={(evidence, gate) =>
@@ -784,7 +785,7 @@ export function useProof({
     tour: tourPanel,
     shots,
     facts,
-    evals: evals.byGate,
+    evals: evals.byCheck,
     changed:
       !moved && pin.change && scope
         ? { text: pin.change.reason, was: scope.evidenceHashes, now: pin.change.replacement }

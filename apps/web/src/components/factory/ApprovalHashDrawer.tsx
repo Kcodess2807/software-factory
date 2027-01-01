@@ -62,7 +62,7 @@ import {
   readinessOf,
 } from "./GatesAndCommitPanel.tsx";
 import { HashLine, usePatchLock } from "./PatchDiffPane.tsx";
-import { disclosureOf, type Fact } from "./ReviewProof.ts";
+import { checkKey, disclosureOf, type Fact } from "./ReviewProof.ts";
 import {
   holdReason,
   Icon,
@@ -110,8 +110,8 @@ export type ProofParts = {
   tour: ReactNode;
   shots: ReactNode;
   facts: readonly Fact[];
-  /** Scorecards as they were read, by the check's name */
-  evals: EvalReads["byGate"];
+  /** Scorecards as they were read, by `checkKey` */
+  evals: EvalReads["byCheck"];
   /** The evidence isn't what it was when this review opened. Nothing is decided on the new one
    * before it has been loaded. */
   changed: { text: string; was: readonly Sha256[]; now: Sha256 | null } | null;
@@ -832,8 +832,9 @@ function ReviewPanel({
             )}
             {card.gates.map((g) => {
               // A finding quotes its scenario as a summary may, so one answer covers both
-              const scorecard = props.parts?.evals.get(g.name)?.scorecard;
-              const open = disclosureOf(g, props.parts?.facts, scorecard) === "open";
+              const scorecard = props.parts?.evals.get(checkKey(g))?.scorecard;
+              const facts = props.parts?.facts.filter((f) => f.evidenceHash === card.evidenceHash);
+              const open = disclosureOf(g, facts, scorecard) === "open";
               const v = gateVerdict(
                 g,
                 about.map((b) => b.hash),

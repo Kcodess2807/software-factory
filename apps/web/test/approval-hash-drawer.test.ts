@@ -2,7 +2,13 @@
  * Approvals: which version a decision is about, when it can't be given, what the keys do, what is
  * sent, and what Away Mode may change.
  */
-import type { ApprovalView, InboxItem, MeResponse, RunDetailResponse } from "@agentrail/contracts";
+import type {
+  ApprovalView,
+  GateRow,
+  InboxItem,
+  MeResponse,
+  RunDetailResponse,
+} from "@agentrail/contracts";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
@@ -32,6 +38,8 @@ import {
   sameBindings,
   withdrawBlock,
 } from "../src/components/factory/ApprovalHashDrawer.tsx";
+import { checkKey } from "../src/components/factory/ReviewProof.ts";
+import { readEvals } from "../src/screens/factory/RunScreen.tsx";
 import { HASH, HASH2, NOW } from "./helpers.ts";
 import { textOf } from "./wave4-render.ts";
 
@@ -419,7 +427,7 @@ describe("what a decision needs", () => {
       const parts = {
         facts: [],
         changed: null,
-        evals: new Map([["invite", { scorecard, scenarioId: null, error: null }]]),
+        evals: new Map([[checkKey(row as never), { scorecard, scenarioId: null, error: null }]]),
         findings: (_: unknown, g: { findings?: { message: string }[] }) =>
           g.findings?.map((f) => f.message).join(),
       };
@@ -434,6 +442,85 @@ describe("what a decision needs", () => {
     }
     expect(show(evaluation, { holdout: false })).toContain("SENTINEL");
     expect(show({ ...evaluation, kind: "command" }, null)).toContain("SENTINEL");
+  });
+
+  it("never lets one artifact's scorecard speak for another's check of the same name", async () => {
+    const report = { kind: "report" as const, label: "Agentrail evaluation scorecard" };
+    const invite = (text: string, artifactHash: string, scorecard: string, over: object = {}) =>
+      gate({
+        name: "invite",
+        kind: "builtin.agentrail_simulation",
+        enforcement: "advisory",
+        artifactHash,
+        summary: `${text} summary`,
+        findings: [{ severity: "low", message: `${text} finding`, findingId: text }],
+        evidence: [{ ...report, hash: scorecard }],
+        ...over,
+      }) as unknown as GateRow;
+    const score = (holdout: boolean) =>
+      JSON.stringify({
+        target: "candidate",
+        provider: "agentrail_cloud",
+        holdout,
+        score: 90,
+        unit: "/100",
+        baseline: null,
+        baselineRef: null,
+        comparable: false,
+        delta: null,
+        behaviors: [],
+      });
+    const [openCard, heldCard] = [`sha256:${"1".repeat(64)}`, `sha256:${"2".repeat(64)}`];
+    const client = {
+      getBlob: async (hash: string) => ({
+        ok: true,
+        value: { hash, text: score(hash === heldCard) },
+      }),
+    } as unknown as Parameters<typeof readEvals>[0];
+    const b = { name: "config", hash: HASH2 };
+    const open = { text: "OPEN", hash: openCard };
+    // The second one withholds its text: as a holdout, or by not saying what it is
+    for (const held of [
+      { text: "SENTINEL", hash: heldCard },
+      { text: "SENTINEL", hash: heldCard, over: { evidence: [] } },
+    ])
+      for (const order of [
+        [open, held],
+        [held, open],
+      ] as { text: string; hash: string; over?: object }[][]) {
+        const rows = order.map((o, i) => invite(o.text, [HASH, HASH2][i], o.hash, o.over));
+        const evidence = rows.map((r, i) =>
+          card([r], {
+            evidenceHash: `evidence ${i}`,
+            approving: [
+              { name: ["change", "config"][i], type: "git/change", hash: r.artifactHash },
+            ],
+          }),
+        );
+        for (const list of [evidence, [...evidence].reverse()]) {
+          const both = [...reviewed.bindsTo, b];
+          const shown = detail({
+            evidence: list,
+            artifacts: [artifact(), artifact({ name: "config", hash: HASH2, git: undefined })],
+          });
+          const evals = await readEvals(client, rows);
+          const markup = html({
+            detail: shown,
+            approval: approval({ bindsTo: both }),
+            reviewed: { ...reviewed, bindsTo: both },
+            parts: {
+              facts: [],
+              changed: null,
+              evals,
+              findings: (_: unknown, g: { findings?: { message: string }[] }) =>
+                g.findings?.map((f) => f.message).join(),
+            },
+          } as never);
+          expect(markup).toContain("OPEN summary");
+          expect(markup).toContain("OPEN finding");
+          expect(markup).not.toContain("SENTINEL");
+        }
+      }
   });
 
   it("keeps a check's words off a row until the run says what it is", () => {

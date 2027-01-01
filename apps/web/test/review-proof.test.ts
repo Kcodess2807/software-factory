@@ -23,6 +23,7 @@ import {
 } from "../src/components/factory/PyramidSummaryCard.tsx";
 import {
   type Brief,
+  checkKey,
   disclosureOf,
   executionHref,
   parsePlace,
@@ -466,6 +467,40 @@ describe("an evaluation's own text", () => {
       "javascript:alert(1)",
     ])
       expect(executionHref(bad)).toBeNull();
+  });
+});
+
+describe("two artifacts with a check of the same name", () => {
+  const evaluation = (artifactHash: string, scorecard: string) =>
+    gate({
+      name: "invite",
+      kind: "builtin.agentrail_simulation",
+      artifactHash,
+      evidence: [{ hash: scorecard, kind: "report", label: "Agentrail evaluation scorecard" }],
+    });
+  const open = evaluation(HASH, TOUR);
+  const held = evaluation(HASH2, EVIDENCE);
+
+  it("have a key and a fact each, whichever comes first", () => {
+    expect(checkKey(open)).not.toBe(checkKey(held));
+    // The same bytes under two names still differ by what was stored for each
+    expect(checkKey(open)).not.toBe(checkKey({ ...open, evidence: held.evidence }));
+    const fact = (artifactHash: string, score: number | null) =>
+      ({
+        evidenceHash: EVIDENCE,
+        artifactHash,
+        kind: "agentrail_eval",
+        gate: "invite",
+        score,
+        unit: "/100",
+        target: "candidate",
+      }) as const;
+    const facts = [fact(HASH, 96), fact(HASH2, null)];
+    for (const order of [facts, [...facts].reverse()]) {
+      expect(disclosureOf(open, order)).toBe("open");
+      expect(disclosureOf(held, order)).toBe("holdout");
+    }
+    expect(disclosureOf(held, [facts[0]])).toBe("unknown");
   });
 });
 

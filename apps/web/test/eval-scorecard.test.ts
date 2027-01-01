@@ -27,6 +27,7 @@ import {
   type Props as GatesProps,
   retryOf,
 } from "../src/components/factory/GatesAndCommitPanel.tsx";
+import { checkKey } from "../src/components/factory/ReviewProof.ts";
 import { createKeep, KeepDrafts, keyOf } from "../src/components/factory/ThreadWorkspace.tsx";
 import { readConfigured } from "../src/screens/factory/GuardrailsScreen.tsx";
 import { readEvals } from "../src/screens/factory/RunScreen.tsx";
@@ -211,7 +212,9 @@ describe("a holdout", () => {
       evals: {
         loading: false,
         reload: () => {},
-        byGate: new Map([["invite", { scorecard: hidden, scenarioId: SCENARIO, error: null }]]),
+        byCheck: new Map([
+          [checkKey(row()), { scorecard: hidden, scenarioId: SCENARIO, error: null }],
+        ]),
       },
     });
     expect(markup).not.toContain("SENTINEL");
@@ -238,12 +241,16 @@ describe("a holdout", () => {
       label: `Agentrail holdout execution ${SCENARIO}`,
     };
     const failed = row({ result: "error", evidence: [report] });
-    const byGate = await readEvals(
+    const byCheck = await readEvals(
       blobs({ [HASH2]: [JSON.stringify({ holdout: true, scenarioId: SCENARIO, ask: SECRET })] }),
       [failed],
     );
-    expect(byGate.get("invite")).toEqual({ scorecard: null, scenarioId: SCENARIO, error: null });
-    const markup = gates([failed], { evals: { loading: false, reload: () => {}, byGate } });
+    expect(byCheck.get(checkKey(failed))).toEqual({
+      scorecard: null,
+      scenarioId: SCENARIO,
+      error: null,
+    });
+    const markup = gates([failed], { evals: { loading: false, reload: () => {}, byCheck } });
     expect(textOf(markup)).toContain(`Scenario ${SCENARIO}`);
     expect(markup).not.toContain("id not reported");
     expect(markup).not.toContain("SENTINEL");
@@ -269,18 +276,22 @@ describe("a stored scorecard", () => {
     const client = blobs({ [HASH2]: [null, text] });
     const rows = [row({ evidence: [link(HASH2)] })];
     const first = await readEvals(client, rows);
-    expect(first.get("invite")).toMatchObject({ scorecard: null, error: "HTTP 503" });
+    expect(first.get(checkKey(rows[0]))).toMatchObject({ scorecard: null, error: "HTTP 503" });
 
     const calls: string[] = [];
-    const evals = { loading: false, byGate: first, reload: () => calls.push("scorecard") };
+    const evals = { loading: false, byCheck: first, reload: () => calls.push("scorecard") };
     const run = () => calls.push("run");
     expect(textOf(gates(rows, { evals }))).toContain("HTTP 503 Retry");
-    retryOf("invite", evals, run)();
+    retryOf(rows[0], evals, run)();
     expect(calls).toEqual(["scorecard"]);
 
     const second = await readEvals(client, rows);
-    expect(second.get("invite")).toEqual({ scorecard: score(), scenarioId: null, error: null });
-    retryOf("invite", { ...evals, byGate: second }, run)();
+    expect(second.get(checkKey(rows[0]))).toEqual({
+      scorecard: score(),
+      scenarioId: null,
+      error: null,
+    });
+    retryOf(rows[0], { ...evals, byCheck: second }, run)();
     expect(calls).toEqual(["scorecard", "run"]);
   });
 
@@ -290,7 +301,7 @@ describe("a stored scorecard", () => {
       row({ name: "pay", evidence: [link(HASH)] }),
       row({ name: "lint", kind: "command", evidence: [link(HASH)] }),
     ]);
-    expect([...got].map(([name, r]) => [name, r.error])).toEqual([
+    expect([...got].map(([key, r]) => [JSON.parse(key)[1], r.error])).toEqual([
       ["invite", "HTTP 503"],
       ["pay", null],
     ]);

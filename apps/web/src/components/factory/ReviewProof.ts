@@ -262,6 +262,26 @@ export const isHoldoutLink = (e: EvidenceLink): boolean =>
   e.kind === "report" && e.label?.startsWith(HOLDOUT_LABEL) === true;
 
 /**
+ * One check of one artifact. Two artifacts under one decision may run checks of the same name, and
+ * what was stored for one of them must never speak for the other.
+ */
+export const checkKey = (row: GateRow): string =>
+  JSON.stringify([
+    row.artifactHash,
+    row.name,
+    ...(row.evidence ?? [])
+      .filter((e) => isScorecardLink(e) || isHoldoutLink(e))
+      .map((e) => e.hash),
+  ]);
+
+/** What the server's summary says about this evaluation of this artifact. */
+export const evalFactOf = (row: GateRow, facts: readonly Fact[]) =>
+  facts.find(
+    (f): f is Extract<Fact, { kind: "agentrail_eval" }> =>
+      f.kind === "agentrail_eval" && f.gate === row.name && f.artifactHash === row.artifactHash,
+  ) ?? null;
+
+/**
  * Whether an evaluation's own text may be shown. Only a producer's positive word counts: its
  * scorecard, a link it makes for open scenarios alone, or a score it withholds for holdouts.
  * `unknown` is treated as a holdout.
@@ -276,9 +296,8 @@ export function disclosureOf(
   if (inline?.holdout || row.evidence?.some(isHoldoutLink)) return "holdout";
   if (inline) return "open";
   if (row.evidence?.some((e) => executionHref(e.url) !== null)) return "open";
-  const fact = facts.find((f) => f.kind === "agentrail_eval" && f.gate === row.name);
-  if (fact?.kind === "agentrail_eval" && fact.artifactHash === row.artifactHash)
-    return fact.score === null ? "holdout" : "open";
+  const fact = evalFactOf(row, facts);
+  if (fact) return fact.score === null ? "holdout" : "open";
   return "unknown";
 }
 

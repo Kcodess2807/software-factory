@@ -21,6 +21,7 @@ import { type EvalReads, evidenceFor, gateVerdict, isMandatory } from "./GatesAn
 import { HashLine } from "./PatchDiffPane.tsx";
 import {
   type Brief,
+  checkKey,
   EVAL_KIND,
   type Fact,
   type ReviewKey,
@@ -34,8 +35,8 @@ export interface Props extends ReviewProps {
   placement: "run" | "drawer";
   detail: RunDetailResponse;
   briefs: readonly Brief[];
-  /** Scorecards as they were read, by the check's name */
-  evals?: EvalReads["byGate"];
+  /** Scorecards as they were read, by `checkKey` */
+  evals?: EvalReads["byCheck"];
   proof: { ok: boolean; blockers: readonly string[]; warnings: readonly string[] };
   onOpenArtifact: (binding: Binding) => void;
   onOpenGate: (evidenceHash: Sha256, gate: GateRow["name"]) => void;
@@ -422,7 +423,11 @@ export function PyramidSummaryCard(props: Props) {
                 ))}
                 <ul className="sf-fv__plain">
                   {c.gates.map((row) => {
-                    const text = summaryOf(row, facts, props.evals?.get(row.name)?.scorecard);
+                    const text = summaryOf(
+                      row,
+                      facts.filter((f) => f.evidenceHash === c.evidenceHash),
+                      props.evals?.get(checkKey(row))?.scorecard,
+                    );
                     return (
                       <li key={row.name}>
                         <Status tone={factTone(row, hashes)}>

@@ -47,8 +47,10 @@ import {
   versionProblem,
 } from "./PatchDiffPane.tsx";
 import {
+  checkKey,
   disclosureOf,
   EVAL_KIND,
+  evalFactOf,
   executionHref,
   type Fact,
   isHoldoutLink,
@@ -115,8 +117,8 @@ export interface Props {
 }
 export type EvalReads = {
   loading: boolean;
-  /** One check's failed read says nothing about the others, so each has its own `error`. */
-  byGate: ReadonlyMap<string, EvalRead & { error: string | null }>;
+  /** By `checkKey`. One check's failed read says nothing about the others, so each has its own `error`. */
+  byCheck: ReadonlyMap<string, EvalRead & { error: string | null }>;
   /** Reads them again. The run's own reload doesn't: the hashes are still the same. */
   reload: () => void;
 };
@@ -596,11 +598,11 @@ const toneOf = (row: GateRow, v: Verdict): Tone =>
 
 /** What Retry does under a check. A failed read is asked for again itself, not only the run. */
 export const retryOf = (
-  gate: string,
+  row: GateRow,
   evals: EvalReads | undefined,
   onReload: () => void,
 ): (() => void) => {
-  const failed = evals?.byGate.get(gate)?.error ?? null;
+  const failed = evals?.byCheck.get(checkKey(row))?.error ?? null;
   return evals && failed !== null ? evals.reload : onReload;
 };
 
@@ -612,16 +614,17 @@ function GateDetails({ row, props }: { row: GateRow; props: Props }) {
   const facts = props.facts ?? [];
   const inline = "scorecard" in row ? readScorecard(JSON.stringify(row.scorecard)) : null;
   const read =
-    props.evals?.byGate.get(row.name) ?? (inline ? { ...NO_READ, scorecard: inline } : NO_READ);
+    props.evals?.byCheck.get(checkKey(row)) ??
+    (inline ? { ...NO_READ, scorecard: inline } : NO_READ);
   const holdout = disclosureOf(row, facts, read.scorecard);
   const events = props.detail.events;
   const history = useMemo(
     () => (row.kind === "llm_judge" ? judgeHistory(events, row.name, row.artifactHash) : []),
     [events, row.kind, row.name, row.artifactHash],
   );
-  const fact = facts.find((f) => f.kind === "agentrail_eval" && f.gate === row.name);
+  const fact = evalFactOf(row, facts);
   const attached = evaluation && row.evidence?.some((e) => isScorecardLink(e) || isHoldoutLink(e));
-  const failed = props.evals?.byGate.get(row.name)?.error ?? null;
+  const failed = props.evals?.byCheck.get(checkKey(row))?.error ?? null;
   const panel = (evaluation || row.kind === "llm_judge") && (
     <EvalScorecardPanel
       surface="gates"
@@ -642,10 +645,10 @@ function GateDetails({ row, props }: { row: GateRow; props: Props }) {
       row={row}
       headSha={props.revision.headSha}
       read={read}
-      fact={fact?.kind === "agentrail_eval" ? fact : null}
+      fact={fact}
       holdout={holdout}
       history={history}
-      onReload={retryOf(row.name, props.evals, props.onReload)}
+      onReload={retryOf(row, props.evals, props.onReload)}
     />
   );
   // Nothing of a holdout's own text is put on the page, and neither is text that might be one's
@@ -752,7 +755,7 @@ function GateItem({
     if (asked !== null) name.current?.focus();
   }, [asked]);
   const text =
-    disclosureOf(row, props.facts, props.evals?.byGate.get(row.name)?.scorecard) === "open"
+    disclosureOf(row, props.facts, props.evals?.byCheck.get(checkKey(row))?.scorecard) === "open"
       ? row.summary
       : null;
   return (
