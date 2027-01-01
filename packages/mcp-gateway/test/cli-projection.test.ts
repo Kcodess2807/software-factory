@@ -82,3 +82,74 @@ it("refuses collisions, unsafe identifiers and unsupported constraints", () => {
     projectToolsAsCli([{ name: "x", inputSchema: { type: "object", oneOf: [] } }]),
   ).toThrow();
 });
+
+it("allows extra nested fields only where granted and keeps command flags closed", () => {
+  for (const additionalProperties of [true, false]) {
+    const cli = projectToolsAsCli([
+      {
+        name: "filter",
+        inputSchema: {
+          type: "object",
+          additionalProperties: true,
+          properties: {
+            where: {
+              type: "object",
+              additionalProperties,
+              properties: { count: { type: "integer" } },
+              required: ["count"],
+            },
+          },
+        },
+      },
+    ]);
+    const extra = () => cli.validate(["filter", "--where", '{"count":2,"extra":{"active":true}}']);
+    if (additionalProperties) {
+      expect(extra().arguments.where).toEqual({ count: 2, extra: { active: true } });
+    } else expect(extra).toThrow();
+    expect(() => cli.validate(["filter", "--where", '{"count":"wrong"}'])).toThrow();
+    expect(() => cli.validate(["filter", "--where", '{"extra":true}'])).toThrow();
+    expect(() => cli.validate(["filter", "--extra", "1"])).toThrow();
+  }
+});
+
+it("compares JSON enums by object contents and array order", () => {
+  const cli = projectToolsAsCli([
+    {
+      name: "select",
+      inputSchema: {
+        type: "object",
+        properties: {
+          tags: { type: "array", items: { type: "string" }, enum: [["a", "b"]] },
+          filter: {
+            type: "object",
+            additionalProperties: true,
+            enum: [{ region: "us", values: [1, 2] }],
+          },
+        },
+      },
+    },
+  ]);
+  expect(
+    cli.validate(["select", "--tags", '["a","b"]', "--filter", '{"values":[1,2],"region":"us"}'])
+      .arguments,
+  ).toEqual({ tags: ["a", "b"], filter: { region: "us", values: [1, 2] } });
+  expect(() => cli.validate(["select", "--tags", '["b","a"]'])).toThrow();
+  expect(() => cli.validate(["select", "--filter", '{"region":"us","values":[1,3]}'])).toThrow();
+  expect(() =>
+    cli.validate(["select", "--filter", '{"region":"us","values":[1,2],"extra":true}']),
+  ).toThrow();
+});
+
+it("takes a leading double dash literally only in a joined flag value", () => {
+  const cli = projectToolsAsCli([search]);
+  expect(
+    cli.validate([search.name, "--q=--draft=1", "--limit", "3", "--archived=false"]).arguments,
+  ).toEqual({ q: "--draft=1", limit: 3, archived: false });
+  for (const args of [
+    ["--q", "--limit"],
+    ["--q=ok", "--unknown=x"],
+    ["--q=ok", "--q", "again"],
+    ["--q=ok", "--limit="],
+  ])
+    expect(() => cli.validate([search.name, ...args])).toThrow();
+});

@@ -185,13 +185,19 @@ function cacheSettings(
   let extended = false;
   if (provider === "anthropic") {
     // Only visit vendor-defined breakpoints. Never rewrite tool input, schemas or user data.
+    let shortSeen = false;
     function breakpoint(block: unknown) {
       if (!block || typeof block !== "object" || !("cache_control" in block)) return;
       const control = block.cache_control;
       if (control == null) return;
       if (typeof control !== "object" || !("type" in control) || control.type !== "ephemeral")
         throw Error("Invalid cache control");
-      const ttl = ("ttl" in control ? control.ttl : undefined) ?? upstream.anthropicCacheTtl;
+      const explicit = "ttl" in control ? control.ttl : undefined;
+      if (explicit === "5m") shortSeen = true;
+      // Longer cache entries must precede shorter ones in prompt order.
+      const ttl =
+        explicit ??
+        (shortSeen && upstream.anthropicCacheTtl === "1h" ? undefined : upstream.anthropicCacheTtl);
       if (ttl !== undefined && ttl !== "5m" && ttl !== "1h") throw Error("Invalid TTL");
       if (ttl && (!("ttl" in control) || control.ttl !== ttl)) {
         Object.assign(control, { ttl });
@@ -200,12 +206,13 @@ function cacheSettings(
       requested = true;
       extended ||= ttl === "1h";
     }
-    breakpoint(body);
     if (Array.isArray(body.tools)) body.tools.forEach(breakpoint);
     if (Array.isArray(body.system)) body.system.forEach(breakpoint);
     if (Array.isArray(body.messages))
       for (const message of body.messages)
         if (Array.isArray(message?.content)) message.content.forEach(breakpoint);
+    // Automatic caching places the top-level breakpoint at the end.
+    breakpoint(body);
   } else if (provider === "openai") {
     const key =
       body.prompt_cache_key === undefined ? upstream.promptCacheKey : body.prompt_cache_key;

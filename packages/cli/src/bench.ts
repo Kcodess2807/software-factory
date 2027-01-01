@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, parse as parsePath, resolve, sep } from "node:path";
-import { type BenchmarkSuite, validate } from "@agentrail/contracts";
+import { type BenchmarkSuite, validate, validateRef } from "@agentrail/contracts";
 import {
   type BenchmarkExecuteInput,
   type BenchmarkExecutor,
@@ -75,6 +75,50 @@ function loadSuite(path: string) {
   return { suite, manifest };
 }
 
+type Simulation = NonNullable<BenchmarkObservation["simulation"]>;
+
+function count(value: unknown): boolean {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+// Both replay and live observations cross an untrusted JSON boundary. In particular,
+// dropping unpricedAttempts would make an unknown price look like a free run.
+function isSimulation(value: unknown): value is Simulation {
+  return (
+    isRec(value) &&
+    Object.keys(value).every((key) =>
+      [
+        "configDigest",
+        "status",
+        "reason",
+        "path",
+        "inputTokens",
+        "outputTokens",
+        "unpricedAttempts",
+        "assumedGates",
+      ].includes(key),
+    ) &&
+    validateRef("common.schema.json#/$defs/Sha256", value.configDigest).ok &&
+    validateRef("common.schema.json#/$defs/RunStatus", value.status).ok &&
+    (value.reason === undefined || typeof value.reason === "string") &&
+    count(value.inputTokens) &&
+    count(value.outputTokens) &&
+    count(value.unpricedAttempts) &&
+    Array.isArray(value.assumedGates) &&
+    value.assumedGates.every((gate) => typeof gate === "string") &&
+    Array.isArray(value.path) &&
+    value.path.every(
+      (step) =>
+        isRec(step) &&
+        Object.keys(step).every((key) => ["stage", "kind", "skipped"].includes(key)) &&
+        validateRef("artifact-manifest.schema.json#/$defs/StageInstance", step.stage).ok &&
+        (step.kind === undefined ||
+          validateRef("stage.schema.json#/$defs/StageKind", step.kind).ok) &&
+        (step.skipped === undefined || typeof step.skipped === "string"),
+    )
+  );
+}
+
 function observation(raw: unknown, suite: BenchmarkSuite): BenchmarkObservation {
   const metric = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
   if (
@@ -83,6 +127,7 @@ function observation(raw: unknown, suite: BenchmarkSuite): BenchmarkObservation 
     !Object.values(raw.gateResults).every((v) => v === "pass" || v === "fail") ||
     !metric(raw.costUsd) ||
     !metric(raw.latencyMs) ||
+    (raw.simulation !== undefined && !isSimulation(raw.simulation)) ||
     (raw.humanReviewMs !== undefined && !metric(raw.humanReviewMs)) ||
     (raw.externalScores !== undefined &&
       (!isRec(raw.externalScores) ||
@@ -98,6 +143,7 @@ function observation(raw: unknown, suite: BenchmarkSuite): BenchmarkObservation 
     gateResults: raw.gateResults as BenchmarkObservation["gateResults"],
     costUsd: raw.costUsd,
     latencyMs: raw.latencyMs,
+    ...(raw.simulation !== undefined && { simulation: raw.simulation }),
     ...(raw.humanReviewMs !== undefined && { humanReviewMs: raw.humanReviewMs }),
     ...(raw.externalScores !== undefined && {
       externalScores: raw.externalScores as Record<string, number>,
@@ -158,7 +204,7 @@ function table(report: BenchmarkReport) {
     rows.push([
       v.id,
       `${(v.qualityScore * 100).toFixed(2)}%`,
-      v.medianCostUsd.toFixed(4),
+      v.costComplete === false ? "unpriced" : v.medianCostUsd.toFixed(4),
       String(v.medianLatencyMs),
       [v.paretoCostQuality && "cost", v.paretoLatencyQuality && "latency"]
         .filter(Boolean)

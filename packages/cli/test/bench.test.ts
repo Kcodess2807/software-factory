@@ -332,3 +332,131 @@ it("serves ledger scopes over the owner socket, checks evidence, and persists re
     await repo.dispose();
   }
 }, 30000);
+
+const simulation = {
+  configDigest: `sha256:${"a".repeat(64)}`,
+  status: "succeeded",
+  reason: "complete",
+  path: [{ stage: { id: "implement", attempt: 1 }, kind: "agent" }],
+  inputTokens: 40,
+  outputTokens: 12,
+  unpricedAttempts: 1,
+  assumedGates: ["tests"],
+};
+
+it("excludes unpriced zero-dollar simulations from the replay cost frontier", async () => {
+  const io = fixture(
+    measurements.map(({ key, response }, i) => ({
+      key,
+      response: {
+        ...response,
+        gateResults: { tests: "pass" },
+        costUsd: i < 2 ? 0 : 1,
+        simulation: { ...simulation, unpricedAttempts: i < 2 ? 1 : 0 },
+      },
+    })),
+  );
+  const result = await runAsync(["bench", "--json"], io);
+  expect(result.code, result.stderr).toBe(0);
+  const report = JSON.parse(result.stdout);
+  expect(report.frontiers).toEqual({ costVsQuality: ["slow"], latencyVsQuality: ["quick"] });
+  expect(report.recommendations.bestValue).toBe("slow");
+  expect(report.variants[0].costComplete).toBe(false);
+  expect(report.variants[0].cases[0].simulation).toEqual(simulation);
+  expect((await runAsync(["bench"], io)).stdout).toMatch(/quick +100.00% +unpriced/);
+});
+
+it("rejects malformed benchmark simulation fields before scoring", async () => {
+  for (const invalid of [
+    null,
+    {},
+    { ...simulation, configDigest: "invalid" },
+    { ...simulation, status: "unknown" },
+    { ...simulation, reason: 1 },
+    { ...simulation, inputTokens: -1 },
+    { ...simulation, outputTokens: 0.1 },
+    { ...simulation, unpricedAttempts: "1" },
+    { ...simulation, assumedGates: [false] },
+    { ...simulation, path: [{ stage: { id: "attempt", attempt: 0 } }] },
+    { ...simulation, path: [{ stage: simulation.path[0]?.stage, kind: "invalid" }] },
+    { ...simulation, path: [{ stage: simulation.path[0]?.stage, skipped: 1 }] },
+  ]) {
+    const io = fixture(
+      measurements.map(({ key, response }) => ({
+        key,
+        response: { ...response, simulation: invalid },
+      })),
+    );
+    expect((await runAsync(["bench"], io)).code).toBe(1);
+  }
+});
+
+it("matches classified docs work when scope classes are omitted, without pooling evidence", async () => {
+  const repo = await checkout({
+    short: true,
+    files: { "workflows/acme.yaml": workflow.replace(", classes: [docs]", "") },
+  });
+  try {
+    const { agents } = await repo.start();
+    const config = agents?.factory.get("acme.triage");
+    if (!agents || !config) throw Error("Missing agents or workflow");
+    await agents.findings.tick();
+    const setup = earnedAutonomy([config], { tenantId: "local", teamId: "local" }, {});
+    const authority = setup.bind({
+      handle: (cmd) => agents.engine.core.handle(cmd),
+      underAuthority: agents.engine.core.retentionTransaction,
+    });
+    const snapshot = (workClass: string) =>
+      setup.snapshot(
+        authority,
+        config,
+        {
+          template: config.pin,
+          configDigest: config.configDigest,
+          risk: { tier: "low", rule: "triage" },
+          workClass,
+        },
+        "review",
+      );
+    const docs = await snapshot("docs");
+    if (!docs) throw Error("Missing docs scope");
+    expect(authority.policy(docs.scopeKey)?.scope.taskClass).toBe("docs");
+    const other = await snapshot("ci");
+    expect(other).toBeDefined();
+    expect(other?.scopeKey).not.toBe(docs.scopeKey);
+    expect(await snapshot("unclassified")).toBeUndefined();
+  } finally {
+    await repo.dispose();
+  }
+}, 30000);
+
+it("changes the authority scope when active notes or run summaries enter context", async () => {
+  const repo = await checkout({ short: true, files: { "workflows/acme.yaml": workflow } });
+  try {
+    let started = await repo.start();
+    for (const kind of ["note", "run_summary"] as const) {
+      const previous = Object.keys(started.agents?.engine.options.autonomyProjections ?? {});
+      expect(previous).toHaveLength(1);
+      const result = await started.agents?.server.context?.service.create(
+        { key: kind, actor: { kind: "user", id: OWNER } },
+        {
+          kind,
+          content: {
+            scope: { level: "team" },
+            title: "Release instructions",
+            body: "Review the release.",
+            ...(kind === "run_summary" && { runId: "r_example" }),
+          },
+        },
+      );
+      expect(result).toMatchObject({ ok: true });
+      await started.close();
+      started = await repo.start();
+      expect(Object.keys(started.agents?.engine.options.autonomyProjections ?? {})).not.toEqual(
+        previous,
+      );
+    }
+  } finally {
+    await repo.dispose();
+  }
+}, 30000);

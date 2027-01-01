@@ -173,3 +173,26 @@ it("preserves original request bytes for existing breakpoints and cache keys", a
     expect(server.requests.at(-1)?.body).toBe(raw);
   }
 });
+
+it("does not add a one-hour cache breakpoint after an explicit five-minute one", async () => {
+  const marker = { type: "ephemeral" };
+  const short = { type: "ephemeral", ttl: "5m" };
+  await send(
+    "anthropic/v1/messages",
+    {
+      system: [{ type: "text", text: "prefix", cache_control: short }],
+      messages: [
+        { role: "user", content: [{ type: "text", text: "question", cache_control: marker }] },
+      ],
+      cache_control: marker,
+    },
+    { anthropicCacheTtl: "1h" },
+  );
+  const request = server.requests[0];
+  if (!request) throw Error("No upstream request");
+  const body = JSON.parse(request.body);
+  expect(body.system[0].cache_control).toEqual(short);
+  expect(body.messages[0].content[0].cache_control).toEqual(marker);
+  expect(body.cache_control).toEqual(marker);
+  expect(request.headers["anthropic-beta"]).not.toContain("extended-cache");
+});

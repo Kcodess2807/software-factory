@@ -72,6 +72,7 @@ import {
   type AutonomyPolicy,
   type AutonomyState,
   decisionAuthoritySnapshot,
+  KNOWN_LABELS,
 } from "@agentrail/ledger";
 import { createGitProxyClient, createNetClient } from "@agentrail/net";
 import {
@@ -218,6 +219,21 @@ function humanOnly(workflow: CompiledWorkflow) {
 type Team = { tenantId: string; teamId: string };
 type ContextPins = AutonomyPolicy["behavior"]["contextRecords"];
 
+// Work-item classes are open strings. Cover the standard triage vocabulary and
+// the ledger's known classifications, with independent evidence for each class.
+// Workflows can name additional classes explicitly in their scope.
+const classifiedTasks = new Set([
+  "bugfix",
+  "feature",
+  "docs",
+  "deps",
+  "ci",
+  "test",
+  "refactor",
+  "chore",
+  ...Object.values(KNOWN_LABELS),
+]);
+
 async function currentPolicy(tx: StoreTransaction) {
   const raw = await tx.get("projection", JSON.stringify(["teamPolicy"]));
   return raw ? teamPolicyView({ teamPolicy: JSON.parse(raw) }) : undefined;
@@ -266,7 +282,8 @@ export function earnedAutonomy(
     }
     for (const [stage, action] of actions)
       for (const riskTier of settings.scope.tiers)
-        for (const taskClass of settings.scope.classes ?? ["unclassified"]) {
+        for (const taskClass of settings.scope.classes ?? classifiedTasks) {
+          if (taskClass === "unclassified") continue;
           const scope = {
             ...team,
             action,
@@ -294,7 +311,7 @@ export function earnedAutonomy(
     async snapshot(
       authority: Phase4Authority,
       workflow: CompiledWorkflow,
-      run: RunView,
+      run: Pick<RunView, "template" | "risk" | "workClass" | "configDigest">,
       stage: string,
     ) {
       if (
@@ -553,7 +570,8 @@ export async function prepareAgents(input: AgentsInput): Promise<WorkspaceAgents
       context.reader.model
         .view()
         .records()
-        .filter((r) => r.kind !== "run_summary" && r.kind !== "note" && r.status === "active")
+        // Notes and related run summaries can both enter a prompt pack.
+        .filter((r) => r.status === "active")
         .map((r) => [r.id, r.digest]),
     );
   };

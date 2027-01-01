@@ -11,22 +11,36 @@ function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a))
+    return Array.isArray(b) && a.length === b.length && a.every((item, i) => jsonEqual(item, b[i]));
+  if (!object(a) || !object(b)) return false;
+  const keys = Object.keys(a);
+  return (
+    keys.length === Object.keys(b).length &&
+    keys.every((key) => Object.hasOwn(b, key) && jsonEqual(a[key], b[key]))
+  );
+}
+
+const reserved = new Set(["__proto__", "constructor", "prototype"]);
+
 function checkName(name: string) {
-  if (
-    !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(name) ||
-    ["__proto__", "constructor", "prototype"].includes(name)
-  )
+  if (!/^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(name) || reserved.has(name))
     throw Error("Invalid tool or flag name");
 }
 
 type Field = { type: Kind; fields?: Fields; accepts(value: unknown): boolean };
 type Fields = Map<string, Field & { required: boolean }>;
 
-function matches(fields: Fields, value: unknown): boolean {
+function matches(fields: Fields, value: unknown, additional = false): boolean {
   if (!object(value)) return false;
   for (const [name, field] of fields)
     if (field.required && !Object.hasOwn(value, name)) return false;
-  return Object.entries(value).every(([key, v]) => fields.get(key)?.accepts(v));
+  return Object.entries(value).every(([key, v]) => {
+    const field = fields.get(key);
+    return field ? field.accepts(v) : additional && !reserved.has(key);
+  });
 }
 
 function properties(schema: Record<string, unknown>): Fields {
@@ -66,7 +80,7 @@ function compile(schema: unknown): Field {
     case "object": {
       const nested = properties(schema);
       fields = nested;
-      accepts = (value) => matches(nested, value);
+      accepts = (value) => matches(nested, value, schema.additionalProperties === true);
       break;
     }
     case "array": {
@@ -90,7 +104,7 @@ function compile(schema: unknown): Field {
   return {
     type,
     ...(fields && { fields }),
-    accepts: (v) => accepts(v) && (!choices || choices.includes(v)),
+    accepts: (v) => accepts(v) && (!choices || choices.some((choice) => jsonEqual(choice, v))),
   };
 }
 
@@ -120,17 +134,18 @@ export function projectToolsAsCli(tools: readonly CliTool[]) {
     const fields = name && granted.get(name);
     if (!fields) throw Error("Tool not granted");
     const values: Record<string, unknown> = Object.create(null);
-    for (let i = 0; i < args.length; i += 2) {
-      const flag = args[i] ?? "";
-      const key = flag.slice(2);
+    for (let i = 0; i < args.length; ) {
+      const flag = args[i++] ?? "";
+      const separator = flag.indexOf("=");
+      const key = flag.slice(2, separator < 0 ? undefined : separator);
       const field = fields.get(key);
-      const raw = args[i + 1];
+      const raw = separator < 0 ? args[i++] : flag.slice(separator + 1);
       if (
         !flag.startsWith("--") ||
         !field ||
         Object.hasOwn(values, key) ||
         typeof raw !== "string" ||
-        raw.startsWith("--")
+        (separator < 0 && raw.startsWith("--"))
       )
         throw Error("Invalid or duplicate tool flag");
       try {
