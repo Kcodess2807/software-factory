@@ -1,10 +1,13 @@
 import type { FactoryEvent, MeResponse } from "@agentrail/contracts";
-import { API_ROUTES } from "@agentrail/contracts";
+import { API_ROUTES, parseCognitiveTour } from "@agentrail/contracts";
 import { beforeEach, describe, expect, it } from "vitest";
 import { REFUSAL_TEXT } from "../src/data/actions.ts";
-import { NOT_AVAILABLE, type RunAction } from "../src/data/client.ts";
+import { NOT_AVAILABLE, type RunAction, sha256Bytes } from "../src/data/client.ts";
 import { createDemoBackend } from "../src/data/demo/backend.ts";
 import { BLOB_HASH, BLOB_TEXT } from "../src/data/demo/blobs.ts";
+import { inviteCaptures } from "../src/data/demo/invite-captures.ts";
+import { inviteFinding, inviteRun } from "../src/data/demo/review-proof.ts";
+import { createFixtureClient } from "../src/data/fixture-client.ts";
 import {
   AGENT_CAPABILITIES,
   connectHostedWorkspace,
@@ -110,6 +113,22 @@ describe("routes", () => {
     await c.estimate({ title: "Add SSO login" });
     await c.listWorkflows();
     await c.getBlob(BLOB_HASH.planWebhookV2);
+    await c.getBlobBytes(BLOB_HASH.planWebhookV2);
+    await c.getFindingFeedback(VERIFY_ID);
+    await c.submitFindingFeedback(VERIFY_ID, {
+      findingId: "invite-case",
+      artifactHash: BLOB_HASH.planWebhookV2,
+      value: "not_useful",
+      reason: "wrong_scope",
+      idempotencyKey: "feedback",
+    });
+    await c.saveRepoRule({
+      expectedDigest: null,
+      targetFile: "AGENTS.md",
+      ruleText: "Preserve email case.",
+      mode: "pr",
+      idempotencyKey: "rule",
+    });
     await c.getDirectory();
     await c.listNodes();
     expect(await c.mintNodeToken?.({ role: "replica", pools: ["test"] })).toEqual({
@@ -196,16 +215,7 @@ describe("routes", () => {
     }
     // The owner CLI issues sessions and opens the browser's login page.
     const cliRoutes = ["login", "loginCode", "factoryMcpSessions", "factoryMcpSessionRevoke"];
-    // Pin the review endpoints until the typed client exercises them above.
-    const reviewRoutes = {
-      blobRaw: "/api/v0/blobs/:hash/raw",
-      findingFeedback: "/api/v0/runs/:id/findings/feedback",
-      configRules: "/api/v0/config/rules",
-    };
-    expect(API_ROUTES).toMatchObject(reviewRoutes);
-    expect([...used, ...cliRoutes, ...Object.keys(reviewRoutes)].sort()).toEqual(
-      Object.keys(API_ROUTES).sort(),
-    );
+    expect([...used, ...cliRoutes].sort()).toEqual(Object.keys(API_ROUTES).sort());
     stopSession();
     off1();
     off2();
@@ -1276,4 +1286,164 @@ it("passes through workspace revisions and exposes conflicts without retrying mu
       body: { workflowMarkdown: "workflow" },
     },
   ]);
+});
+
+describe("review proof and calibration", () => {
+  it("binds the demo walkthrough, diff, screenshot pair and personal feedback to the same change", async () => {
+    const fixture = createFixtureClient({ latency: 0 });
+    const detail = await fixture.getRun(inviteRun);
+    const proof = detail?.reviewProof;
+    if (!proof || !detail?.artifactHash) throw Error("missing proof");
+    expect(parseCognitiveTour(proof.tour)?.artifactHash).toBe(detail.artifactHash);
+    expect(proof.pyramid.evidenceHash).toBe(detail.evidenceHash);
+    const patch = await fixture.getPatchDiff?.(inviteRun);
+    expect(patch?.ok && patch.value.revision.hash).toBe(detail.artifactHash);
+    expect(proof.tour.stops.flatMap((s) => s.target?.hunkId ?? [])).toEqual(["h1", "h2"]);
+    expect(
+      detail.attachments?.filter((a) => a.kind === "screenshot").map((s) => s.capture?.side),
+    ).toEqual(["before", "after"]);
+    for (const shot of inviteCaptures) {
+      const bytes = await fixture.getBlobBytes(shot.hash);
+      if (!bytes.ok) throw Error(bytes.error);
+      const digest = await crypto.subtle.digest("SHA-256", bytes.value.bytes);
+      expect(
+        "sha256:" +
+          Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, "0")).join(""),
+      ).toBe(shot.hash);
+    }
+    const req = {
+      findingId: inviteFinding,
+      artifactHash: detail.artifactHash,
+      value: "useful",
+      reason: "duplicate",
+      idempotencyKey: "feedback-1",
+    } as const;
+    const saved = await fixture.submitFindingFeedback(inviteRun, req);
+    expect(saved).toMatchObject({ ok: true, counts: { useful: 1, not_useful: 0 } });
+    expect(await fixture.submitFindingFeedback(inviteRun, req)).toEqual(saved);
+    expect(await fixture.getFindingFeedback(inviteRun)).toEqual(saved);
+    const rule = {
+      expectedDigest: null,
+      targetFile: "AGENTS.md",
+      ruleText: "Trim incoming addresses.",
+      mode: "direct",
+      idempotencyKey: "first",
+    } as const;
+    const direct = await fixture.saveRepoRule(rule);
+    expect(direct).toMatchObject({ ok: true, mode: "direct" });
+    expect(await fixture.saveRepoRule(rule)).toEqual(direct);
+    expect(await fixture.saveRepoRule({ ...rule, idempotencyKey: "next" })).toMatchObject({
+      ok: false,
+    });
+    expect((await fixture.getRun(inviteRun))?.approvalViews).toEqual(detail.approvalViews);
+    fixture.setActingAs("u_priya");
+    expect(await fixture.getFindingFeedback(inviteRun)).toMatchObject({
+      counts: { useful: 0, not_useful: 1 },
+    });
+  });
+  it("drops stale proof facts and stops while invite gates rerun", async () => {
+    const client = createFixtureClient({ latency: 0 });
+    const proof = async () => (await client.getRun(inviteRun))?.reviewProof;
+    const before = await proof();
+    expect(before?.pyramid.facts.map((f) => f.gate)).toContain("tests");
+    expect((await client.act(inviteRun, { kind: "rerun_gate", gate: "tests" })).ok).toBe(true);
+    const rerun = await proof();
+    expect(rerun?.tour.hash).not.toBe(before?.tour.hash);
+    expect(rerun?.pyramid.facts.map((f) => f.gate)).toEqual(["invite_teammate", "ai_review"]);
+    expect(rerun?.tour.stops.flatMap((s) => s.gate ?? [])).toEqual(["invite_teammate"]);
+    expect(rerun?.pyramid.rationale.some((r) => r.text.includes("7 of 7"))).toBe(false);
+    expect((await client.act(inviteRun, { kind: "rerun_gate" })).ok).toBe(true);
+    const all = await proof();
+    expect(all?.pyramid.facts).toEqual([]);
+    expect(all?.tour.stops.some((s) => s.kind === "proof")).toBe(false);
+  });
+  it("matches Web Crypto at SHA-256 block and padding boundaries", async () => {
+    const input = Uint8Array.from({ length: 131 }, (_, i) => i);
+    for (const size of [0, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128]) {
+      const bytes = input.subarray(3, 3 + size);
+      const expected = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+      const hex = Array.from(expected, (n) => n.toString(16).padStart(2, "0")).join("");
+      expect(sha256Bytes(bytes)).toBe(`sha256:${hex}`);
+    }
+  });
+  it("verifies PNG bytes on HTTP team origins without SubtleCrypto", async () => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, "crypto");
+    if (!original) throw Error("missing crypto");
+    const shot = inviteCaptures[0];
+    const image = Uint8Array.from(atob(shot.base64), (c) => c.charCodeAt(0));
+    const client = createHttpClient({
+      baseUrl: "http://mini:7347",
+      me: ME,
+      EventSource: FakeEventSource,
+      fetch: async () => new Response(image.slice(), { headers: { "content-type": "image/png" } }),
+    });
+    try {
+      Object.defineProperty(globalThis, "crypto", { configurable: true, value: {} });
+      expect((await client.getBlobBytes(shot.hash)).ok).toBe(true);
+      image[20] = (image[20] ?? 0) ^ 1;
+      expect(await client.getBlobBytes(shot.hash)).toMatchObject({
+        ok: false,
+        error: "Invalid screenshot evidence",
+      });
+    } finally {
+      Object.defineProperty(globalThis, "crypto", original);
+    }
+  });
+  it("reads raw bytes without a text conversion or cache and rejects a changed byte", async () => {
+    const shot = inviteCaptures[0];
+    const image = Uint8Array.from(atob(shot.base64), (c) => c.charCodeAt(0));
+    const paths: string[] = [];
+    const client = createHttpClient({
+      me: ME,
+      EventSource: FakeEventSource,
+      fetch: async (input) => {
+        paths.push(input);
+        return new Response(image.slice(), { headers: { "content-type": "image/png" } });
+      },
+    });
+    const res = await client.getBlobBytes(shot.hash);
+    expect(res.ok && new Uint8Array(res.value.bytes)).toEqual(image);
+    image[20] = 0;
+    image[21] = 255;
+    expect(await client.getBlobBytes(shot.hash)).toMatchObject({ ok: false });
+    expect(paths).toEqual(
+      Array(2).fill(API_ROUTES.blobRaw.replace(":hash", encodeURIComponent(shot.hash))),
+    );
+  });
+  it("validates readback, preserves HTTP conflicts and surfaces the proof with mapped details", async () => {
+    const { c } = agentClient();
+    expect((await c.getRun(inviteRun))?.reviewProof?.tour.stops[1]?.target?.hunkId).toBe("h1");
+    const { hash } = inviteCaptures[0];
+    const req = {
+      artifactHash: hash,
+      findingId: inviteFinding,
+      value: "not_useful",
+      reason: "wrong_scope",
+      idempotencyKey: "first",
+    } as const;
+    const record = { ...req, runId: inviteRun, actor: ME, id: "f", at: new Date().toISOString() };
+    const snapshot = { ok: true, counts: { useful: 0, not_useful: 1 }, records: [record] };
+    const client = createHttpClient({
+      me: ME,
+      EventSource: FakeEventSource,
+      fetch: async (input, init) => {
+        if (input === API_ROUTES.configRules)
+          return Response.json({ ok: false, error: "stale" }, { status: 409 });
+        if (init?.method === "POST") expect(JSON.parse(String(init.body))).toEqual(req);
+        return Response.json(snapshot);
+      },
+    });
+    expect(await client.submitFindingFeedback(inviteRun, req)).toEqual(snapshot);
+    expect(await client.getFindingFeedback(inviteRun)).toEqual(snapshot);
+    expect((await client.getFindingFeedback("r_other")).ok).toBe(false);
+    expect(
+      await client.saveRepoRule({
+        mode: "direct",
+        ruleText: "Trim inputs.",
+        targetFile: "AGENTS.md",
+        expectedDigest: null,
+        idempotencyKey: "rule",
+      }),
+    ).toMatchObject({ ok: false, status: 409, error: "stale" });
+  });
 });

@@ -15,6 +15,12 @@ export {
   summaryOfRows,
 } from "./card.ts";
 export { CHECK_NAME } from "./checks.ts";
+export {
+  buildReviewProof,
+  type ReviewHunk,
+  type ReviewProof,
+  reviewHunks,
+} from "./cognitive-tour.ts";
 export type { ConfigLoader, FactoryConfig, LoadConfigResult, LoadedWorkflow } from "./config.ts";
 export type * from "./contract.ts";
 export {

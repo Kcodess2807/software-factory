@@ -46,7 +46,7 @@ import {
   type LedgerState,
   reduceLedger,
 } from "@agentrail/ledger";
-import { blobLedger, foldBlobEvent } from "@agentrail/workflow";
+import { blobLedger, foldBlobEvent, retentionExpiry } from "@agentrail/workflow";
 import {
   type ApprovalState,
   approvalView,
@@ -103,6 +103,7 @@ interface CardState {
   /** Tiers of the gates in the latest pass, from `gate.pass_started.plan` (or guessed by kind). */
   tiers: Map<string, GateTier>;
   recordedAt: Map<string, string>;
+  findingEvents: Map<string, EventId>;
   verifiedAt?: string;
   verifier?: EvidenceCard["verifier"];
   /** Outcome of the latest pass over this hash, when one completed. */
@@ -266,6 +267,7 @@ function snapshotRun(run: RunState) {
             rows: [...card.rows],
             tiers: [...card.tiers],
             recordedAt: [...card.recordedAt],
+            findingEvents: [...card.findingEvents],
           },
         ] as const,
     ),
@@ -289,6 +291,7 @@ function restoreRun(run: ReturnType<typeof snapshotRun>): RunState {
           rows: new Map(card.rows),
           tiers: new Map(card.tiers),
           recordedAt: new Map(card.recordedAt),
+          findingEvents: new Map(card.findingEvents ?? []),
         },
       ]),
     ),
@@ -357,6 +360,8 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
   const workItems = new Map<string, WorkItem>(saved?.workItems);
   const artifacts = new Map<string, ArtifactManifest>(saved?.artifacts);
   let content = blobLedger();
+  // Indexed alongside the retention ledger, including after checkpoint restoration.
+  const reviewRefs = new Map<string, { runId: string; event: EventId }[]>();
   let folded = 0;
   const restrictedRuns = new Set(saved?.restrictedRuns);
   const restrictedWorkItems = new Set(saved?.restrictedWorkItems);
@@ -372,6 +377,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         rows: new Map(),
         tiers: new Map(),
         recordedAt: new Map(),
+        findingEvents: new Map(),
         feedbackSent: false,
       };
       run.cards.set(hash, c);
@@ -777,6 +783,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         if (p.trigger === "verify_only") run.verifyOnly = true;
         const c = card(run, p.artifactHash);
         delete c.outcome;
+        delete c.verifiedAt;
         c.tiers.clear();
         const plan = new Map((p.plan ?? []).map((g) => [g.gate, g]));
         for (const gate of p.gates) {
@@ -830,6 +837,8 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         c.rows.set(p.gate, row);
         run.gateSpecs.set(p.gate, { kind: p.kind, enforcement: p.enforcement });
         c.recordedAt.set(p.gate, e.occurredAt);
+        if (p.findings?.length) c.findingEvents.set(p.gate, e.id);
+        else c.findingEvents.delete(p.gate);
         c.verifiedAt = e.occurredAt;
         break;
       }
@@ -887,8 +896,26 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
   }
 
   function classifiedContent() {
-    for (; folded < history.log.length; folded++)
-      foldBlobEvent(content, history.log[folded]!, undefined, true);
+    for (; folded < history.log.length; folded++) {
+      const event = history.log[folded];
+      if (!event) continue;
+      foldBlobEvent(content, event, undefined, true);
+      const add = (hash: string, runId: string) => {
+        const refs = reviewRefs.get(hash) ?? [];
+        refs.push({ runId, event: event.id });
+        reviewRefs.set(hash, refs);
+      };
+      if (event.type === "gate.result_recorded") {
+        for (const ref of event.payload.evidence) add(ref.hash, event.payload.runId);
+      } else if (
+        event.type === "artifact.recorded" &&
+        event.typeVersion === 1 &&
+        event.payload.manifest.type !== RESUME_ARTIFACT_TYPE
+      ) {
+        const { hash, producedBy } = event.payload.manifest;
+        add(hash, producedBy.runId);
+      }
+    }
     return content;
   }
   function markRestrictedRun(id: string, workItemId?: string) {
@@ -1227,6 +1254,25 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         checking: c.outcome === undefined,
       });
     }
+    // Identifiers decorate the view only. Never change the gate rows hashed by the verifier.
+    for (const row of rows) {
+      row.findings?.forEach((finding, index) => {
+        finding.findingId ??= sha256Hex(
+          canonical([
+            result.runId,
+            c.hash,
+            row.name,
+            // Snapshots from before per-gate event tracking only have the result timestamp.
+            c.findingEvents.get(row.name) ?? c.recordedAt.get(row.name),
+            index,
+          ]),
+        );
+      });
+    }
+    const screenshots = rows.flatMap(
+      (row) => row.evidence?.filter((link) => link.kind === "screenshot") ?? [],
+    );
+    if (screenshots.length) result.attachments = screenshots;
     if (summary.riskTier) result.riskTier = summary.riskTier;
     if (c.verifiedAt) result.verifiedAt = c.verifiedAt;
     if (summary.isolation) result.verifier = { isolation: summary.isolation };
@@ -1413,6 +1459,22 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         },
       });
     }
+    const escalated =
+      s.riskTier === "high" ||
+      s.status === "blocked" ||
+      [...(c?.rows.values() ?? [])].some(
+        (row) =>
+          row.result === "inconclusive" ||
+          (row.kind === "llm_judge" && (row.result === "fail" || row.metrics?.vetoed === 1)),
+      );
+    for (const item of items)
+      item.disposition =
+        escalated ||
+        item.kind === "blocked" ||
+        item.kind === "inconclusive" ||
+        item.kind === "override_request"
+          ? "escalation"
+          : "routine";
     return items;
   }
 
@@ -1437,6 +1499,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       for (const event of history.log) full.add(event);
       history = full;
       content = blobLedger();
+      reviewRefs.clear();
       folded = 0;
     },
     ledgerEntries(query: { from?: string; to?: string } = {}) {
@@ -1551,7 +1614,18 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       if (!content.classification(key)) return undefined;
       // Only explicit download references are served. Operational blobs belong to the engine.
       if (!refEvent && !blobReferences.has(key)) return { state: "missing" } as const;
-      return content.read(key, { restricted, now: now(), ...(refEvent && { refEvent }) });
+      const at = now();
+      const state = content.read(key, { restricted, now: at, ...(refEvent && { refEvent }) });
+      if (refEvent || state.state !== "live") return state;
+      // A live reference in a different stream cannot revive a deleted run attachment.
+      // The hash-level read above already checked sensitivity. Look up each event
+      // directly rather than scanning the hash's full reference list for every candidate.
+      const ref = reviewRefs.get(hash)?.find(({ runId, event }) => {
+        if (!runs.has(runId) || (!restricted && restrictedRuns.has(runId))) return false;
+        const entry = content.reference(event, key);
+        return entry && !content.tombstone(entry) && !retentionExpiry(entry, content.team(), at);
+      });
+      return ref ? { ...state, reviewRunId: ref.runId } : state;
     },
     restrictedRun: (id: string) => restrictedRuns.has(id),
     restrictedEvent,

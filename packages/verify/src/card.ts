@@ -28,6 +28,8 @@ import {
 } from "@agentrail/gates/evidence-summary";
 import { gitPointer } from "@agentrail/github";
 
+import { buildReviewProof, type ReviewHunk, type ReviewProof } from "./cognitive-tour.ts";
+
 export { type ReadinessContext, readinessOf, summaryOfRows };
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
@@ -48,9 +50,12 @@ export type CardInput = {
   costUsd?: number;
   durationMs?: number;
   readiness?: ReadinessContext;
+  hunks?: readonly ReviewHunk[];
 };
 
-export type CardResult = { ok: true; card: EvidenceCard } | { ok: false; error: string };
+export type CardResult =
+  | { ok: true; card: EvidenceCard; proof: ReviewProof }
+  | { ok: false; error: string };
 
 const STATUS: Record<Change["files"][number]["status"], NonNullable<FileChange["status"]>> = {
   added: "added",
@@ -267,5 +272,15 @@ export async function buildEvidenceCard(input: CardInput): Promise<CardResult> {
       error: `the evidence card does not match its schema: ${first?.pointer || "/"} ${first?.message ?? ""}`,
     };
   }
-  return { ok: true, card };
+  try {
+    const proof = buildReviewProof({
+      run: { id: card.runId },
+      change: { name: "change", hash: change.artifactHash },
+      hunks: input.hunks ?? [],
+      card,
+    });
+    return { ok: true, card, proof };
+  } catch {
+    return { ok: false, error: "Review proof does not match the evidence card" };
+  }
 }

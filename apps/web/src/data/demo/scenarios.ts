@@ -33,6 +33,7 @@ import type {
   WorkItem,
 } from "@agentrail/contracts";
 import { BLOB_HASH } from "./blobs.ts";
+import { attachInviteProof, inviteRun } from "./review-proof.ts";
 
 /** An approval as the backend stores it; the viewer's rights are worked out per request. */
 export type StoredApproval = Omit<ApprovalView, "viewer">;
@@ -585,6 +586,7 @@ function change(d: Draft, o: ChangeOpts): BoundArtifact {
     cost: d.run.cost,
     time: d.run.time,
   };
+  if (id === inviteRun) attachInviteProof(card);
   d.evidence.unshift(card);
   if (o.transcript)
     d.transcripts?.push({
