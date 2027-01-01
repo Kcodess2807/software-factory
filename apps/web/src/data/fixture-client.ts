@@ -44,6 +44,8 @@ import {
 } from "./client.ts";
 import { toInboxItem, toRunDetail, toRunSummary } from "./contract-map.ts";
 import { type ActionOutcome, createDemoBackend, runningStageOf } from "./demo/backend.ts";
+import { inviteCaptures } from "./demo/invite-captures.ts";
+import { demoCalibration, inviteDiff, inviteRun } from "./demo/review-proof.ts";
 import { OWNER as DEMO_OWNER, demoRuns, type Log, phase2Runs } from "./demo/scenarios.ts";
 import { DEMO_DIRECTORY, demoDirectory, demoNodes, demoNodeView, demoRoles } from "./demo/team.ts";
 import { wave4Runs } from "./demo/wave4.ts";
@@ -765,6 +767,7 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     };
   }
 
+  const calibration = demoCalibration();
   const client: FixtureClient = {
     source: "fixtures",
     capabilities: FULL_CAPABILITIES,
@@ -776,7 +779,10 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     listPeople: () => wait(clone(fixtures.people)),
     listInbox: () =>
       wait([
-        ...agent.inbox(principal()).map(toInboxItem),
+        ...agent.inbox(principal()).map((i) => ({
+          ...toInboxItem(i),
+          ...(i.disposition && { disposition: i.disposition }),
+        })),
         ...clone(deriveInbox([...runs.values()], people)),
       ]),
     listRuns: () =>
@@ -786,7 +792,11 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
       ]),
     getRun(id) {
       const detail = agent.detail(id, principal());
-      if (detail) return wait(toRunDetail(detail, people));
+      if (detail)
+        return wait({
+          ...toRunDetail(detail, people),
+          ...(detail.reviewProof && { reviewProof: detail.reviewProof }),
+        });
       return wait(runs.has(id) ? clone(runs.get(id) as RunDetail) : null);
     },
     listLedger: (query) => wait(clone(entriesInGroups(ledger, query?.group))),
@@ -903,6 +913,51 @@ export function createFixtureClient(opts: FixtureClientOptions = {}): FixtureCli
     },
     estimate: (request) => wait({ ok: true as const, value: agent.estimate(request) }),
     listWorkflows: () => wait(agent.workflows()),
+    async getPatchDiff(runId) {
+      const detail = agent.detail(runId, principal());
+      const change = detail?.artifacts?.find((a) => a.hash === detail.run.artifact?.hash);
+      if (runId !== inviteRun || !change?.git) return { ok: false, error: "Diff unavailable" };
+      const { baseSha, headSha } = change.git;
+      return {
+        ok: true,
+        value: { revision: { runId, hash: change.hash, baseSha, headSha }, diff: inviteDiff },
+      };
+    },
+    async getBlobBytes(hash, signal) {
+      const shot = inviteCaptures.find((s) => s.hash === hash);
+      if (!shot || signal?.aborted || !may(currentViewer(), "read"))
+        return { ok: false, error: "Screenshot unavailable" };
+      const bytes = Uint8Array.from(atob(shot.base64), (c) => c.charCodeAt(0)).buffer;
+      return { ok: true, value: { hash, mediaType: "image/png", bytes } };
+    },
+    async getFindingFeedback(runId) {
+      if (!agent.has(runId) && !runs.has(runId)) return { ok: false, error: "Run unavailable" };
+      return calibration.feedback(
+        runId,
+        principal(),
+        agent.detail(runId, principal())?.evidence[0],
+        at(),
+      );
+    },
+    async submitFindingFeedback(runId, req) {
+      const no = refusal("approvals.decide", may(currentViewer(), "approvals.decide"));
+      if (no && !no.ok) return no;
+      return calibration.feedback(
+        runId,
+        principal(),
+        agent.detail(runId, principal())?.evidence[0],
+        at(),
+        req,
+      );
+    },
+    async saveRepoRule(req) {
+      const no = refusal(
+        "team_policy.manage",
+        may(currentViewer(), "team_policy.manage") || may(currentViewer(), "nodes.manage"),
+      );
+      if (no && !no.ok) return no;
+      return calibration.save(principal(), req);
+    },
     getBlob(hash) {
       const blob = agent.blob(hash) ?? teamCalls.findingsBlob(hash);
       return wait(

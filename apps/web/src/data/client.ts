@@ -18,6 +18,7 @@ import type {
   BudgetsResponse,
   CiStewardActionRequest,
   CiStewardStatus,
+  CognitiveTourView,
   ConfigApplyRequest,
   ConfigApplyResponse,
   ConfigFileResponse,
@@ -40,6 +41,8 @@ import type {
   DiffLineComment,
   DirectoryCommand,
   DirectoryResponse,
+  FindingFeedbackRequest,
+  FindingFeedbackResponse,
   FindingsReportsResponse,
   LedgerEntry,
   NodeSummary,
@@ -54,9 +57,12 @@ import type {
   PushKeyResponse,
   PushRegistrationResponse,
   PushSubscriptionRequest,
+  PyramidSummaryView,
   QuickCommandsResponse,
   ResourcesResponse,
   RunPreviewsResponse,
+  SaveRepoRuleRequest,
+  SaveRepoRuleResponse,
   SessionEvent,
   Sha256,
   SourceResolveRequest,
@@ -246,6 +252,11 @@ export interface WorkspaceClient {
   putAwayMode(policy: AwayModePolicy): Promise<Result<AwayModePolicy>>;
   resolveSources(request: SourceResolveRequest): Promise<Result<SourceResolveResponse>>;
 }
+export type ReviewProof = { pyramid: PyramidSummaryView; tour: CognitiveTourView };
+export type ReviewedRun = RunDetail & { reviewProof?: ReviewProof };
+export type ReviewInboxItem = InboxItem & { disposition?: "routine" | "escalation" };
+export type BlobBytes = { hash: Sha256; mediaType: "image/png"; bytes: ArrayBuffer };
+
 export interface FactoryClient extends Partial<WorkspaceClient> {
   readonly source: DataSource;
   operatorRequest?: import("../phase4/client.ts").OperatorRequest;
@@ -262,9 +273,9 @@ export interface FactoryClient extends Partial<WorkspaceClient> {
   /** The signed-in person */
   me(): Principal;
   listPeople(): Promise<Principal[]>;
-  listInbox(): Promise<InboxItem[]>;
+  listInbox(): Promise<ReviewInboxItem[]>;
   listRuns(): Promise<RunSummary[]>;
-  getRun(id: string): Promise<RunDetail | null>;
+  getRun(id: string): Promise<ReviewedRun | null>;
   /**
    * Run ledger entries, sorted by id, as GET /api/v0/ledger serves them. Wave 4: with `group`, only
    * the entries whose run's repository one of those directory groups owned when it finished.
@@ -293,6 +304,13 @@ export interface FactoryClient extends Partial<WorkspaceClient> {
   listWorkflows(): Promise<WorkflowsResponse>;
   /** One stored blob by `sha256:<hex>`; only blobs a run's events reference are served */
   getBlob(hash: string): Promise<Result<BlobText>>;
+  getBlobBytes(hash: Sha256, signal?: AbortSignal): Promise<Result<BlobBytes>>;
+  getFindingFeedback(runId: string): Promise<FindingFeedbackResponse>;
+  submitFindingFeedback(
+    runId: string,
+    req: FindingFeedbackRequest,
+  ): Promise<FindingFeedbackResponse>;
+  saveRepoRule(req: SaveRepoRuleRequest): Promise<SaveRepoRuleResponse>;
 
   // Phase 2: people, roles and nodes (ADR-0015, ADR-0013). Solo mode has none of them.
 

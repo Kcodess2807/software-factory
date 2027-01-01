@@ -73,6 +73,7 @@ import { isRecord, isRefusal, parseAction, parseWorkItem, SHA256 } from "./reque
 import { type ResourceRoutesOptions, resourceRoutes } from "./resource-routes.ts";
 import { restrictedBlobResponse } from "./restricted-access.ts";
 import { reviewPreviewRoutes } from "./review-preview-routes.ts";
+import { reviewProofRoutes } from "./review-proof-routes.ts";
 import { isEventId, type ReadModelSource } from "./source.ts";
 import { type SseOptions, sseHub } from "./sse.ts";
 import { type AuditExportHost, type SsoOptions, ssoRoutes } from "./sso-routes.ts";
@@ -708,6 +709,22 @@ export function createApp(options: AppOptions) {
     return c.json(body);
   });
 
+  const proofFor = reviewProofRoutes(app, options, {
+    error,
+    jsonBody,
+    blobs,
+    replica: Boolean(team?.replica),
+    readRights: async (c) =>
+      c.get("caller")?.via === "owner_session" && !sessions.valid(c.req.header("cookie") ?? "")
+        ? null
+        : readRights(c),
+    stillMay: async (c, action) => {
+      const caller = c.get("caller");
+      if (caller) return stillMay(c, caller, action);
+      return !options.readRights && !demo && !team?.replica;
+    },
+  });
+
   app.get(API_ROUTES.run, async (c) => {
     if (enforceReadRights && !(await readRights(c))) return denied(c, "unauthenticated");
     const id = c.req.param("id");
@@ -780,6 +797,11 @@ export function createApp(options: AppOptions) {
         body.run.workflow.name.startsWith("sre.") || ((await source.restrictedRun?.(id)) ?? true);
       if (classified && !rights.restricted) return error(c, 404, `unknown run: ${id}`);
       const provenance = await contextProvenance(events);
+      const artifact = body.run.artifact;
+      const proof =
+        rights.restricted || (artifact && (await source.restrictedBlob?.(artifact.hash)) === false)
+          ? await proofFor(body)
+          : {};
       if (!(await access.mayRead())) return denied(c, "unauthenticated");
       const finalRights = await readRights(c);
       if (!finalRights) return denied(c, "unauthenticated");
@@ -788,6 +810,7 @@ export function createApp(options: AppOptions) {
       return c.json({
         ...body,
         ...provenance,
+        ...proof,
         events,
         ...(body.artifacts || artifacts.length ? { artifacts } : {}),
         ...(body.transcripts || transcripts.length ? { transcripts } : {}),
@@ -797,6 +820,7 @@ export function createApp(options: AppOptions) {
     return c.json({
       ...body,
       ...(await contextProvenance(body.events)),
+      ...(await proofFor(body)),
       events: body.events.map(approverRunEvent),
     });
   });
@@ -1360,6 +1384,9 @@ export function createApp(options: AppOptions) {
     [API_ROUTES.estimate, "POST"],
     [API_ROUTES.workflows, "GET, HEAD"],
     [API_ROUTES.blob, "GET, HEAD"],
+    [API_ROUTES.blobRaw, "GET, HEAD"],
+    [API_ROUTES.findingFeedback, "GET, HEAD, POST"],
+    [API_ROUTES.configRules, "POST"],
   ];
   if (options.configStudio)
     allowed.push(

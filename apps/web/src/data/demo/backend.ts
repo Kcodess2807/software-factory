@@ -8,6 +8,7 @@
  * server's) and the fake server in the tests. It is not the engine: it does the least that makes
  * each action's effect visible, and refuses what the contract says a server refuses.
  */
+
 import type {
   ActionRefusal,
   ApprovalInboxItem,
@@ -34,7 +35,9 @@ import type {
 } from "@agentrail/contracts";
 import { MIN_REASON, webChannelRestriction, webDecisions } from "../../model/decisions.ts";
 import { REFUSAL_TEXT } from "../actions.ts";
+import type { ReviewProof } from "../client.ts";
 import { type DemoBlob, demoBlobs } from "./blobs.ts";
+import { inviteProof, inviteRun } from "./review-proof.ts";
 import {
   type AgentRun,
   BOT,
@@ -59,7 +62,10 @@ export type ActionOutcome =
 export type DemoBackend = {
   has(runId: string): boolean;
   runs(): RunSummary[];
-  detail(runId: string, viewer: Principal): RunDetailResponse | null;
+  detail(
+    runId: string,
+    viewer: Principal,
+  ): (RunDetailResponse & { reviewProof?: ReviewProof }) | null;
   inbox(viewer: Principal): InboxItem[];
   /** One person's action. `key` is the Idempotency-Key: the same key lands once. */
   act(runId: string, request: RunActionRequest, actor: Principal, key?: string): ActionOutcome;
@@ -799,6 +805,11 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
       return structuredClone({
         run: r.run,
         evidence: r.evidence,
+        ...(id === inviteRun &&
+          r.evidence[0] &&
+          r.evidence[0].approving[0]?.hash === r.run.artifact?.hash && {
+            reviewProof: inviteProof(r.evidence[0]),
+          }),
         events: r.events,
         workItem: r.workItem,
         artifacts: r.artifacts,
@@ -812,7 +823,22 @@ export function createDemoBackend(opts: DemoBackendOptions): DemoBackend {
         ...(r.transcripts ? { transcripts: r.transcripts } : {}),
       });
     },
-    inbox: (viewer) => structuredClone(inbox(viewer)),
+    inbox: (viewer) =>
+      structuredClone(
+        inbox(viewer).map((item) => ({
+          ...item,
+          disposition:
+            item.riskTier === "high" ||
+            item.kind === "inconclusive" ||
+            item.kind === "blocked" ||
+            item.kind === "override_request" ||
+            byId(item.run.id)?.evidence[0]?.gates.some(
+              (g) => g.kind === "llm_judge" && g.result === "fail",
+            )
+              ? ("escalation" as const)
+              : ("routine" as const),
+        })),
+      ),
     act(runId, request, actor, key) {
       const r = byId(runId);
       if (!r) return { ok: false, status: 404, error: `no run ${runId}` };

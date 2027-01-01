@@ -32,6 +32,8 @@ import type {
   DirectoryResponse,
   EstimateResponse,
   FactoryEvent,
+  FindingFeedbackRequest,
+  FindingFeedbackResponse,
   HealthResponse,
   InboxResponse,
   LedgerResponse,
@@ -48,11 +50,12 @@ import type {
   RunActionResponse,
   RunDetailResponse,
   RunsResponse,
+  SaveRepoRuleResponse,
   WorkflowsResponse,
   WorkItemCreated,
   WorkItemsResponse,
 } from "@agentrail/contracts";
-import { MOBILE_WORKSPACE_HEADER } from "@agentrail/contracts";
+import { isSha256, MOBILE_WORKSPACE_HEADER, parseCognitiveTour } from "@agentrail/contracts";
 import { API_PREFIX, API_ROUTES as ROUTES } from "@agentrail/contracts/api";
 import { accessMessage, isAccessError, viewerOf } from "../model/access.ts";
 import type { RunEvent } from "../model/events.ts";
@@ -74,6 +77,8 @@ import type {
   FactoryClient,
   LedgerQuery,
   Result,
+  ReviewedRun,
+  ReviewProof,
   RunAction,
   Unsubscribe,
   WorkspaceClient,
@@ -269,6 +274,86 @@ const isRunSummaryLike = (v: unknown): boolean =>
 
 const isRunsResponse = (v: unknown): v is RunsResponse =>
   Array.isArray(v) && v.every(isRunSummaryLike);
+function validProof(value: unknown, detail: RunDetailResponse): value is ReviewProof {
+  if (!isObject(value) || !isObject(value.pyramid)) return false;
+  const tour = parseCognitiveTour(value.tour);
+  const p = value.pyramid;
+  const change = detail.run.artifact;
+  const card = detail.evidence[0];
+  return (
+    !!tour &&
+    !!card &&
+    !!change &&
+    card.runId === detail.run.id &&
+    card.approving.some((b) => b.name === change.name && b.hash === change.hash) &&
+    tour.artifactHash === change.hash &&
+    tour.evidenceHash === card.evidenceHash &&
+    p.evidenceHash === tour.evidenceHash &&
+    (p.affected === null ||
+      (Array.isArray(p.affected) && p.affected.every((s) => typeof s === "string"))) &&
+    Array.isArray(p.rationale) &&
+    p.rationale.every(
+      (r) =>
+        isObject(r) &&
+        typeof r.text === "string" &&
+        (r.source === "policy" || r.source === "verifier" || r.source === "agent"),
+    ) &&
+    Array.isArray(p.facts) &&
+    p.facts.every(
+      (f) =>
+        isObject(f) &&
+        f.artifactHash === change.hash &&
+        f.evidenceHash === tour.evidenceHash &&
+        card.gates.some((g) => g.name === f.gate && g.artifactHash === change.hash) &&
+        ((f.kind === "tests" &&
+          [f.passed, f.skipped, f.failed, f.total].every(
+            (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0,
+          )) ||
+          (f.kind === "judge" &&
+            typeof f.attempt === "number" &&
+            f.attempt >= 1 &&
+            Number.isSafeInteger(f.attempt) &&
+            typeof f.outcome === "string" &&
+            ["pass", "veto", "inconclusive", "error"].includes(f.outcome)) ||
+          (f.kind === "agentrail_eval" &&
+            (f.score === null || (typeof f.score === "number" && f.score >= 0 && f.score <= 100)) &&
+            typeof f.target === "string" &&
+            (f.unit === "%" || f.unit === "/100") &&
+            ["deployed", "candidate", "local_replay"].includes(f.target))),
+    )
+  );
+}
+
+function feedbackSnapshot(
+  v: unknown,
+  runId: string,
+): v is Extract<FindingFeedbackResponse, { ok: true }> {
+  if (!isObject(v) || v.ok !== true || !Array.isArray(v.records) || !isObject(v.counts))
+    return false;
+  let useful = 0;
+  for (const r of v.records) {
+    if (
+      !isObject(r) ||
+      r.runId !== runId ||
+      typeof r.id !== "string" ||
+      !isObject(r.actor) ||
+      typeof r.actor.id !== "string" ||
+      typeof r.findingId !== "string" ||
+      !isSha256(r.artifactHash) ||
+      typeof r.at !== "string" ||
+      typeof r.reason !== "string" ||
+      !["false_positive", "duplicate", "not_actionable", "wrong_scope", "other"].includes(
+        r.reason,
+      ) ||
+      (r.note !== undefined && typeof r.note !== "string") ||
+      (r.value !== "useful" && r.value !== "not_useful")
+    )
+      return false;
+    if (r.value === "useful") useful++;
+  }
+  return v.counts.useful === useful && v.counts.not_useful === v.records.length - useful;
+}
+
 const isRunDetailResponse = (
   v: unknown,
 ): v is RunDetailResponse & Pick<RunDetail, "contextProvenance"> =>
@@ -680,6 +765,33 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       return failure(e);
     }
   }
+  async function feedback(
+    runId: string,
+    req?: FindingFeedbackRequest,
+  ): Promise<FindingFeedbackResponse> {
+    const res = await jsonRequest<unknown>(
+      withId(ROUTES.findingFeedback, runId),
+      req ? "POST" : "GET",
+      req,
+    );
+    if (!res.ok) return res;
+    if (
+      !feedbackSnapshot(res.value, runId) ||
+      (req &&
+        !res.value.records.some(
+          (r) =>
+            r.actor.id === me.id &&
+            r.findingId === req.findingId &&
+            r.artifactHash === req.artifactHash &&
+            r.value === req.value &&
+            r.reason === req.reason &&
+            r.note === req.note,
+        ))
+    )
+      return { ok: false, error: "Unexpected feedback response" };
+    return res.value;
+  }
+
   const teamHttp = createTeamHttp({
     fetch: fetchFn,
     url,
@@ -709,7 +821,12 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
         getSnapshot(fetchFn, url(ROUTES.inbox), isInboxResponse),
       );
       for (const i of items) learn([i.owner, ...(i.assignees ?? [])]);
-      return items.map(toInboxItem);
+      return items.map((item) => ({
+        ...toInboxItem(item),
+        ...(item.disposition === "routine" || item.disposition === "escalation"
+          ? { disposition: item.disposition }
+          : {}),
+      }));
     },
     async listRuns() {
       const runs = await snapshot(
@@ -719,14 +836,17 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
       for (const r of runs) learn(principalsOf(r));
       return runs.map(toRunSummary);
     },
-    async getRun(id): Promise<RunDetail | null> {
+    async getRun(id): Promise<ReviewedRun | null> {
       try {
         const res = await snapshot(
           withId(ROUTES.runEvents, id),
           getSnapshot(fetchFn, url(withId(ROUTES.run, id)), isRunDetailResponse),
         );
         learn(principalsOfDetail(res));
-        return toRunDetail(res, people);
+        const run: ReviewedRun = toRunDetail(res, people);
+        if ("reviewProof" in res && validProof(res.reviewProof, res))
+          run.reviewProof = res.reviewProof;
+        return run;
       } catch (e) {
         if (e instanceof ApiFailure && e.status === 404) return null;
         throw e;
@@ -843,6 +963,60 @@ export function createHttpClient(opts: HttpClientOptions): HttpClient {
     async listWorkflows() {
       if (!capabilities.workflows) return [];
       return getJson(fetchFn, url(ROUTES.workflows), isWorkflowsResponse);
+    },
+    async getBlobBytes(hash, signal) {
+      if (!isSha256(hash)) return { ok: false, error: "Invalid image digest" };
+      try {
+        const res = await fetchFn(url(withHash(ROUTES.blobRaw, hash)), {
+          cache: "no-store",
+          redirect: "error",
+          ...(signal && { signal }),
+        });
+        if (!res.ok)
+          return {
+            ok: false,
+            status: res.status,
+            error: errorText(await readJson(res).catch(() => undefined), res.status),
+          };
+        if (res.headers.get("content-type") !== "image/png")
+          return { ok: false, error: "PNG evidence required" };
+        const bytes = await res.arrayBuffer();
+        const signature = new Uint8Array(bytes, 0, Math.min(bytes.byteLength, 8));
+        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+        if (
+          signal?.aborted ||
+          `sha256:${Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("")}` !==
+            hash ||
+          ![137, 80, 78, 71, 13, 10, 26, 10].every((b, i) => signature[i] === b)
+        )
+          return { ok: false, error: "Invalid screenshot evidence" };
+        return { ok: true, value: { hash, mediaType: "image/png", bytes } };
+      } catch (e) {
+        return failure(e);
+      }
+    },
+    getFindingFeedback: (runId) => feedback(runId),
+    submitFindingFeedback: feedback,
+    async saveRepoRule(req): Promise<SaveRepoRuleResponse> {
+      const res = await jsonRequest<unknown>(ROUTES.configRules, "POST", req);
+      if (!res.ok) return res;
+      const v = res.value;
+      if (isObject(v) && v.ok === true) {
+        if (v.mode === "direct" && req.mode === "direct" && isSha256(v.digest))
+          return { ok: true, mode: "direct", digest: v.digest };
+        if (
+          v.mode === "pr" &&
+          isObject(v.proposal) &&
+          v.proposal.targetFile === req.targetFile &&
+          v.proposal.ruleText === req.ruleText.trim()
+        )
+          return {
+            ok: true,
+            mode: "pr",
+            proposal: { targetFile: req.targetFile, ruleText: req.ruleText.trim() },
+          };
+      }
+      return { ok: false, error: "Unexpected rule response" };
     },
     async getBlob(hash): Promise<Result<BlobText>> {
       if (!capabilities.blobs) return { ok: false, error: NOT_AVAILABLE };

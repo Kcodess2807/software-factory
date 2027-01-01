@@ -357,6 +357,8 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
   const workItems = new Map<string, WorkItem>(saved?.workItems);
   const artifacts = new Map<string, ArtifactManifest>(saved?.artifacts);
   let content = blobLedger();
+  // Indexed alongside the retention ledger, including after checkpoint restoration.
+  const reviewRefs = new Map<string, { runId: string; event: EventId }[]>();
   let folded = 0;
   const restrictedRuns = new Set(saved?.restrictedRuns);
   const restrictedWorkItems = new Set(saved?.restrictedWorkItems);
@@ -777,6 +779,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         if (p.trigger === "verify_only") run.verifyOnly = true;
         const c = card(run, p.artifactHash);
         delete c.outcome;
+        delete c.verifiedAt;
         c.tiers.clear();
         const plan = new Map((p.plan ?? []).map((g) => [g.gate, g]));
         for (const gate of p.gates) {
@@ -887,8 +890,26 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
   }
 
   function classifiedContent() {
-    for (; folded < history.log.length; folded++)
-      foldBlobEvent(content, history.log[folded]!, undefined, true);
+    for (; folded < history.log.length; folded++) {
+      const event = history.log[folded];
+      if (!event) continue;
+      foldBlobEvent(content, event, undefined, true);
+      const add = (hash: string, runId: string) => {
+        const refs = reviewRefs.get(hash) ?? [];
+        refs.push({ runId, event: event.id });
+        reviewRefs.set(hash, refs);
+      };
+      if (event.type === "gate.result_recorded") {
+        for (const ref of event.payload.evidence) add(ref.hash, event.payload.runId);
+      } else if (
+        event.type === "artifact.recorded" &&
+        event.typeVersion === 1 &&
+        event.payload.manifest.type !== RESUME_ARTIFACT_TYPE
+      ) {
+        const { hash, producedBy } = event.payload.manifest;
+        add(hash, producedBy.runId);
+      }
+    }
     return content;
   }
   function markRestrictedRun(id: string, workItemId?: string) {
@@ -1227,6 +1248,18 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         checking: c.outcome === undefined,
       });
     }
+    // Identifiers decorate the view only. Never change the gate rows hashed by the verifier.
+    for (const row of rows) {
+      row.findings?.forEach((finding, index) => {
+        finding.findingId ??= sha256Hex(
+          canonical([result.runId, c.hash, result.evidenceHash, row.name, index]),
+        );
+      });
+    }
+    const screenshots = rows.flatMap(
+      (row) => row.evidence?.filter((link) => link.kind === "screenshot") ?? [],
+    );
+    if (screenshots.length) result.attachments = screenshots;
     if (summary.riskTier) result.riskTier = summary.riskTier;
     if (c.verifiedAt) result.verifiedAt = c.verifiedAt;
     if (summary.isolation) result.verifier = { isolation: summary.isolation };
@@ -1413,6 +1446,22 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
         },
       });
     }
+    const escalated =
+      s.riskTier === "high" ||
+      s.status === "blocked" ||
+      [...(c?.rows.values() ?? [])].some(
+        (row) =>
+          row.result === "inconclusive" ||
+          (row.kind === "llm_judge" && (row.result === "fail" || row.metrics?.vetoed === 1)),
+      );
+    for (const item of items)
+      item.disposition =
+        escalated ||
+        item.kind === "blocked" ||
+        item.kind === "inconclusive" ||
+        item.kind === "override_request"
+          ? "escalation"
+          : "routine";
     return items;
   }
 
@@ -1437,6 +1486,7 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       for (const event of history.log) full.add(event);
       history = full;
       content = blobLedger();
+      reviewRefs.clear();
       folded = 0;
     },
     ledgerEntries(query: { from?: string; to?: string } = {}) {
@@ -1551,7 +1601,19 @@ export function createProjection(options: ProjectionOptions, saved?: ProjectionS
       if (!content.classification(key)) return undefined;
       // Only explicit download references are served. Operational blobs belong to the engine.
       if (!refEvent && !blobReferences.has(key)) return { state: "missing" } as const;
-      return content.read(key, { restricted, now: now(), ...(refEvent && { refEvent }) });
+      const at = now();
+      const state = content.read(key, { restricted, now: at, ...(refEvent && { refEvent }) });
+      if (refEvent || state.state !== "live") return state;
+      // A live reference in a different stream cannot revive a deleted run attachment.
+      const ref = reviewRefs
+        .get(hash)
+        ?.find(
+          ({ runId, event }) =>
+            runs.has(runId) &&
+            (restricted || !restrictedRuns.has(runId)) &&
+            content.read(key, { restricted, now: at, refEvent: event }).state === "live",
+        );
+      return ref ? { ...state, reviewRunId: ref.runId } : state;
     },
     restrictedRun: (id: string) => restrictedRuns.has(id),
     restrictedEvent,
