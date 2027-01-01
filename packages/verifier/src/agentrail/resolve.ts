@@ -23,7 +23,8 @@ async function linkedScenario(
     if (row.id !== plan.scenario_id || !row.workflowId || row.paused)
       throw new SimulationError("Select an active Agentrail scenario linked to a workflow.");
     await readyWorkflow(api, row.workflowId);
-    return row;
+    // Keep the stored prompt, rubric and persona inside this lookup.
+    return { id: row.id, workflowId: row.workflowId, agentModelIds: row.agentModelIds };
   }
   let workflowId: string;
   if ("workflow_id" in plan) {

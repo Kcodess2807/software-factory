@@ -1,5 +1,7 @@
+import { type EvalScorecardView, parseEvalScorecard } from "@agentrail/contracts";
 import type { GateOutcome } from "@agentrail/gates";
-import type { Verdict } from "./schemas.ts";
+import { SimulationError } from "./client.ts";
+import type { SimulationPlan, Verdict } from "./schemas.ts";
 
 const faults = new Map([
   ["product_bug", "Product error"],
@@ -66,4 +68,55 @@ export function summarize(v: Verdict, alternate: boolean): GateOutcome {
     result: "inconclusive",
     summary: "The verdict does not establish autonomous job completion.",
   };
+}
+
+// Accept only service measurements. Never infer a score from a verdict or mark
+// two runs comparable just because the repository requested a baseline.
+export function scorecardFor(
+  raw: unknown,
+  plan: SimulationPlan,
+  headSha: string | undefined,
+  traceUrl: string,
+): EvalScorecardView | undefined {
+  if (raw === undefined) {
+    if (plan.min_score !== undefined || plan.target === "candidate")
+      throw new SimulationError("Agentrail returned no evaluation scorecard.");
+    return undefined; // Older deployed executions only carry a categorical verdict.
+  }
+  if (!raw || typeof raw !== "object") throw new SimulationError("Invalid Agentrail scorecard.");
+  const data = raw as Record<string, unknown>;
+  const holdout = plan.holdout === true;
+  if (
+    (data.target !== undefined && data.target !== plan.target) ||
+    (data.headSha !== undefined && data.headSha !== headSha) ||
+    (data.holdout !== undefined && data.holdout !== holdout) ||
+    (data.provider !== undefined && data.provider !== "agentrail_cloud") ||
+    (data.baselineRef != null && data.baselineRef !== plan.baseline_ref)
+  )
+    throw new SimulationError("Agentrail scorecard does not match this evaluation.");
+  const behaviors = data.behaviors;
+  const card = parseEvalScorecard({
+    target: plan.target,
+    provider: "agentrail_cloud",
+    holdout,
+    ...(headSha && { headSha }),
+    ...(!holdout && { traceUrl }),
+    score: data.score,
+    unit: data.unit,
+    baseline: data.baseline ?? null,
+    baselineRef: data.baselineRef ?? null,
+    comparable: data.comparable ?? false,
+    delta: data.delta ?? null,
+    behaviors:
+      holdout && Array.isArray(behaviors)
+        ? behaviors.map((row) => ({ id: row?.id, label: null, status: row?.status }))
+        : behaviors,
+  });
+  if (!card) throw new SimulationError("Invalid Agentrail scorecard.");
+  if (!holdout) return card;
+  // Vendor identifiers may themselves be descriptive. Project only ordinal IDs.
+  return parseEvalScorecard({
+    ...card,
+    behaviors: card.behaviors.map((row, index) => ({ ...row, id: `behavior-${index + 1}` })),
+  });
 }

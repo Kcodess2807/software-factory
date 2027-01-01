@@ -2,16 +2,23 @@
  * The verify pipeline end to end against the fake GitHub and a local fixture repository, with the
  * real gate engine and the real (local-isolation) verifier. Docker runs in docker.test.ts.
  */
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
-import { type FactoryEvent, validate } from "@agentrail/contracts";
+import { once } from "node:events";
+import { readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import { type FactoryEvent, parseEvalScorecard, validate } from "@agentrail/contracts";
 import { digestOfSync } from "@agentrail/gates";
+import { EVAL_SCORECARD_LABEL } from "@agentrail/gates/evidence-summary";
 import { projectLedger } from "@agentrail/ledger";
+import { createPreviewIngress } from "@agentrail/sandbox/preview";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   baseConfigLoader,
+  createGatePassRunner,
   createPullRequestVerifier,
+  directoryBlobStore,
   evidenceRows,
   type FactoryConfig,
+  gitChangeSource,
   memoryEvidenceSink,
   memoryVerifyLog,
   type PullRequestVerifierDeps,
@@ -564,6 +571,7 @@ async function simulationFixture(
   lostResponses: number,
   evidence?: PullRequestVerifierDeps["evidence"],
   onFirstLaunch?: (dir: string) => Promise<void>,
+  candidate = false,
 ) {
   const workflowId = "10000000-0000-4000-8000-000000000001";
   const scenarioId = "20000000-0000-4000-8000-000000000002";
@@ -580,9 +588,9 @@ spec:
   gates:
     signup:
       kind: builtin.agentrail_simulation
-      enforcement: advisory
-      timeout: 1s
-      with: { target: deployed, scenario_id: ${scenarioId} }
+      enforcement: ${candidate ? "hard_mandatory" : "advisory"}
+      timeout: ${candidate ? "10s" : "1s"}
+      with: { target: ${candidate ? "candidate, preview_port: 3000, holdout: true" : "deployed"}, scenario_id: ${scenarioId} }
 `,
     }),
   );
@@ -590,6 +598,7 @@ spec:
   const keys: (string | null)[] = [];
   const interrupt = new AbortController();
   const launchDir = `${repo.dir}/.git/agentrail`;
+  let previewUrl: string | undefined;
   const { gh, log, verify, settings } = await setup([{ number: 7, base, head, labels: LABEL }], {
     ...(evidence && { evidence }),
     agentrail: {
@@ -610,11 +619,11 @@ spec:
               id: scenarioId,
               workflowId,
               kind: "named",
-              ask: "Sign up",
+              ask: candidate ? "private-prompt" : "Sign up",
               paused: false,
               persona: null,
               browser: true,
-              judgeInstructions: null,
+              judgeInstructions: candidate ? "private-rubric" : null,
               agentModelIds: [agentModelId],
             });
           case `/v1/workflows/${workflowId}`:
@@ -630,6 +639,18 @@ spec:
             keys.push(new Headers(init.headers).get("Idempotency-Key"));
             if (keys.length === 1) await onFirstLaunch?.(launchDir);
             if (keys.length <= lostResponses) throw new Error("lost launch response");
+            if (candidate) {
+              const body = JSON.parse(String(init.body));
+              if (body.headSha !== head || !body.holdout || body.target !== "candidate")
+                throw new Error("Missing candidate binding");
+              previewUrl = body.previewUrl;
+              const response = await fetch(body.previewUrl, {
+                headers: body.previewHeaders,
+                redirect: "error",
+              });
+              if (!response.ok || (await response.text()) !== "candidate")
+                throw new Error("Preview denied");
+            }
             return Response.json({ executions: [{ id, scenarioId, agentModelId }], skipped: [] });
           case `/v1/executions/${id}`:
             if (keys.length === 4 && !interrupt.signal.aborted) interrupt.abort();
@@ -637,6 +658,7 @@ spec:
               id,
               scenarioId,
               workflowId,
+              ...(candidate && { target: "candidate", headSha: head, previewUrl }),
               status: "finished",
               currentAttempt: 1,
               usage: { costUsd: "0.15" },
@@ -651,7 +673,28 @@ spec:
               runValidity: "valid",
               recordObservability: "complete",
               conclusion: { kind: "not_reached", tone: "negative" },
-              sections: [],
+              sections: candidate
+                ? [
+                    {
+                      kind: "first_error",
+                      state: "judged",
+                      items: [
+                        {
+                          faultClass: "product_bug",
+                          value: "HTTP 502 private-prompt private-rubric",
+                        },
+                      ],
+                    },
+                  ]
+                : [],
+              ...(candidate && {
+                scorecard: {
+                  score: 0,
+                  unit: "%",
+                  behaviors: [{ id: "private-prompt", label: "private-rubric", status: "fail" }],
+                  traceUrl: "https://example.com/private-prompt",
+                },
+              }),
             });
           default:
             throw new Error("Unexpected request");
@@ -1575,4 +1618,152 @@ describe("verify clearance reads only the pass's own record (#114 review)", () =
       await seed.gh.close();
     }
   }, 30_000);
+});
+
+async function listen(server: Server) {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("No bound preview port");
+  return new URL(`http://127.0.0.1:${address.port}`);
+}
+
+it("runs the exact PR head through authenticated ingress and keeps holdouts out of events, blobs and agent feedback", async () => {
+  const sink = memoryEvidenceSink();
+  const { gh, settings, log, target, launchDir } = await simulationFixture(
+    0,
+    sink,
+    undefined,
+    true,
+  );
+  const runId = await verifyRunIdFor("github.com", SLUG, 7);
+  const secret = "test-token-pipeline";
+  const app = createServer((req, res) =>
+    res.end(req.headers.authorization ? "credential leaked" : "candidate"),
+  );
+  const upstream = await listen(app);
+  const binding = { runId, headSha: target.headSha, port: 3000 };
+  const { server, token } = createPreviewIngress({ ...binding, secret, upstream, ttlMs: 60_000 });
+  try {
+    const url = (await listen(server)).origin;
+    const agentrail = {
+      ...settings.agentrail,
+      apiKey: "test-token-agentrail",
+      loopbackFixture: true as const,
+      preview: { secret, resolve: async () => ({ ...binding, url, token }) },
+    };
+    const verify = createPullRequestVerifier({ ...settings, agentrail });
+    const out = verified(await verify(target, { signal: signal() }));
+    expect(out.outcome).toBe("failed");
+    const row = evidenceRows(log.events, out.artifactHash, out.passId)[0];
+    expect(row).toMatchObject({
+      result: "fail",
+      enforcement: "hard_mandatory",
+      metrics: { score: 0 },
+    });
+    expect(row?.evidence?.some((link) => link.url)).toBe(false);
+    const card = row?.evidence?.find((link) => link.label === EVAL_SCORECARD_LABEL);
+    const decode = (bytes?: Uint8Array) => new TextDecoder().decode(bytes);
+    expect(parseEvalScorecard(JSON.parse(decode(sink.blobs.get(card?.hash ?? ""))))).toEqual({
+      target: "candidate",
+      provider: "agentrail_cloud",
+      holdout: true,
+      headSha: target.headSha,
+      score: 0,
+      unit: "%",
+      baseline: null,
+      baselineRef: null,
+      comparable: false,
+      delta: null,
+      behaviors: [{ id: "behavior-1", label: null, status: "fail" }],
+    });
+    const blobs = directoryBlobStore(`${repo.dir}/.git/feedback`);
+    const runner = createGatePassRunner({
+      agentrail,
+      blobs,
+      evaluators: [],
+      changes: gitChangeSource({ cloneUrl: () => repo.dir, cacheDir: `${repo.dir}/.git/cache` }),
+      plan: async () => ({
+        ok: true,
+        value: {
+          runners: {},
+          gates: {
+            signup: {
+              kind: "builtin.agentrail_simulation",
+              enforcement: "hard_mandatory",
+              with: {
+                target: "candidate",
+                holdout: true,
+                preview_port: 3000,
+                scenario_id: "20000000-0000-4000-8000-000000000002",
+              },
+            },
+          },
+        },
+      }),
+      runEvents: async () => [],
+      record: async () => ({ ok: true, value: undefined }),
+    });
+    const result = await runner.run(
+      {
+        runId,
+        passId: "worker-pass",
+        stage: { id: "verify", attempt: 1 },
+        gates: ["signup"],
+        change: {
+          name: "change",
+          type: "git/change",
+          hash: out.artifactHash,
+          git: {
+            repo: SLUG,
+            headSha: target.headSha,
+            baseSha: base,
+            baseRef: "main",
+            ref: "refs/heads/main",
+          },
+        },
+        workItem: {
+          id: "w_1",
+          title: "Verify",
+          repo: SLUG,
+          domain: "software",
+          source: { type: "github.issue_labeled", externalId: "7" },
+          requester: { kind: "user", id: "owner" },
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+      },
+      signal(),
+    );
+    if (!result.ok || !result.value.feedback) throw new Error(JSON.stringify(result));
+    expect(result.value.outcome).toBe("failed");
+    const feedback = decode((await blobs.get(result.value.feedback.hash))?.content);
+    expect(JSON.parse(feedback).failures[0]).toMatchObject({ gate: "signup", findings: [] });
+    const records = await Promise.all(
+      (await readdir(launchDir))
+        .filter((name) => name.endsWith(".json"))
+        .map((name) => readFile(`${launchDir}/${name}`, "utf8")),
+    );
+    expect(records.length).toBe(2);
+    const visible = JSON.stringify([
+      feedback,
+      result,
+      log.events,
+      records,
+      [...sink.blobs.values()].map(decode),
+    ]);
+    for (const hidden of [
+      token,
+      secret,
+      url,
+      "private-prompt",
+      "private-rubric",
+      "HTTP 502",
+      "app.agentrail.co/executions",
+    ])
+      expect(visible).not.toContain(hidden);
+  } finally {
+    server.close();
+    app.close();
+    await gh.close();
+  }
 });

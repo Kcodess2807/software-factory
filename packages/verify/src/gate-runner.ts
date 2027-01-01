@@ -43,7 +43,7 @@ import {
   runGatePass,
 } from "@agentrail/gates";
 import type { GitHubClient } from "@agentrail/github";
-import { type AgentrailAccess, createAgentrailEvaluator } from "@agentrail/verifier";
+import type { AgentrailAccess } from "@agentrail/verifier";
 import type {
   ArtifactPassRequest,
   BlobStore,
@@ -55,7 +55,7 @@ import type {
 import { blobEvidenceSink } from "./blobs.ts";
 import { buildEvidenceCard, conclusionOf, evidenceRows } from "./card.ts";
 import { completeCheck, createCheck, listChecks } from "./checks.ts";
-import { buildVerifier, type VerifierSettings } from "./evaluators.ts";
+import { buildVerifier, simulationEvaluator, type VerifierSettings } from "./evaluators.ts";
 import type { ChangeSource } from "./git-change.ts";
 import { runStateOf } from "./state.ts";
 
@@ -170,10 +170,7 @@ export function createGatePassRunner(deps: GatePassRunnerDeps): GatePassRunner {
         resolutions,
       },
       {
-        evaluators: [
-          ...evaluatorsFor(request.runId),
-          createAgentrailEvaluator(deps.agentrail ?? { apiKey: undefined }, request.passId),
-        ],
+        evaluators: [...evaluatorsFor(request.runId), simulationEvaluator(deps.agentrail, request)],
         verifier: buildVerifier({
           settings: deps.verifier ?? {},
           evidence,
@@ -287,10 +284,7 @@ export function createGatePassRunner(deps: GatePassRunnerDeps): GatePassRunner {
         resolutions,
       },
       {
-        evaluators: [
-          ...evaluatorsFor(request.runId),
-          createAgentrailEvaluator(deps.agentrail ?? { apiKey: undefined }, request.passId),
-        ],
+        evaluators: [...evaluatorsFor(request.runId), simulationEvaluator(deps.agentrail, request)],
         verifier: buildVerifier({
           settings: deps.verifier ?? {},
           evidence,

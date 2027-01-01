@@ -1,9 +1,16 @@
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseEvalScorecard } from "@agentrail/contracts";
+import { mintPreviewGrant } from "@agentrail/sandbox/preview";
 import { describe, expect, it } from "vitest";
 import { pollingBudgetMs, retryDelayMs } from "../src/agentrail/client.ts";
-import { createAgentrailEvaluator, SIMULATION_KIND, simulationPlan } from "../src/index.ts";
+import {
+  type AgentrailAccess,
+  createAgentrailEvaluator,
+  SIMULATION_KIND,
+  simulationPlan,
+} from "../src/index.ts";
 import { decode, evidenceRecorder, gateContext } from "./harness.ts";
 
 const workflowId = "10000000-0000-4000-8000-000000000001";
@@ -61,6 +68,7 @@ function fixture(
   options: Record<string, unknown> = saved,
   launchDir?: string,
   timedOut: string[] = [],
+  access?: Pick<AgentrailAccess, "preview" | "loopbackFixture">,
 ) {
   const { stored, evidence } = evidenceRecorder();
   const ctx = gateContext(
@@ -77,6 +85,7 @@ function fixture(
     {
       apiKey: "test-token-agentrail",
       pollMs: 0,
+      ...access,
       ...(launchDir && { launchDir }),
       async fetch(url, init) {
         calls.push({
@@ -94,6 +103,7 @@ function fixture(
     },
     "pass-1",
     timedOut.length ? new Map([[ctx.gate.name, { timedOut }]]) : undefined,
+    { runId: "run-1", headSha: ctx.change.head.sha },
   );
   return { calls, stored, ctx, run: () => evaluator.evaluate(ctx) };
 }
@@ -485,4 +495,272 @@ describe("Agentrail simulation gate", () => {
     ])
       expect(simulationPlan({ target: "deployed", ...bad }).ok).toBe(false);
   });
+});
+
+const candidate = { target: "candidate", preview_port: 3000, ...saved };
+const binding = { runId: "run-1", headSha: "c".repeat(40), port: 3000 };
+const secret = "test-token-preview";
+const previewUrl = "http://127.0.0.1:3210";
+const credentials = () => ({
+  ...binding,
+  url: previewUrl,
+  token: mintPreviewGrant({ ...binding, secret, ttlMs: 30_000 }),
+});
+const candidateExecution = {
+  ...execution,
+  target: "candidate",
+  previewUrl,
+  headSha: binding.headSha,
+};
+const scorecard = {
+  score: 87,
+  unit: "/100",
+  baseline: 82,
+  baselineRef: "main",
+  comparable: true,
+  delta: 5,
+  behaviors: [{ id: "signup", label: "Signup", status: "pass" }],
+};
+const candidatePlan = { ...candidate, baseline_ref: "main" };
+
+describe("candidate preview", () => {
+  it("keeps target, enforcement and holdout policy closed", () => {
+    for (const enforcement of ["hard_mandatory", "soft_mandatory", "shadow", "advisory"]) {
+      expect(simulationPlan({ ...candidate, holdout: true }, enforcement).ok).toBe(true);
+      expect(simulationPlan({ ...candidate, target: "deployed" }, enforcement).ok).toBe(
+        enforcement === "advisory" || enforcement === "shadow",
+      );
+    }
+    expect(simulationPlan(candidate, "other").ok).toBe(false);
+    for (const fields of [
+      { ask: job },
+      { judge_instructions: "private" },
+      { workflow_id: workflowId },
+      { job, surface: "api" },
+    ])
+      expect(simulationPlan({ ...candidate, holdout: true, ...fields }).ok).toBe(false);
+    for (const fields of [
+      { workflow_id: workflowId, ask: job },
+      { job, surface: "api" },
+    ])
+      expect(simulationPlan({ target: "candidate", holdout: true, ...fields }).ok).toBe(false);
+    for (const fields of [
+      { min_score: 101 },
+      { preview_port: 1 },
+      { baseline_ref: " " },
+      { previewUrl },
+    ])
+      expect(simulationPlan({ ...candidate, ...fields }).ok).toBe(false);
+  });
+
+  it("rejects absent, forged, expired and cross-run coordinates before any API request", async () => {
+    const grant = credentials();
+    const expired = mintPreviewGrant({ ...binding, secret, ttlMs: 1 });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    for (const row of [
+      undefined,
+      { ...grant, url: "" },
+      { ...grant, runId: "other" },
+      { ...grant, headSha: "d".repeat(40) },
+      { ...grant, port: 3001 },
+      { ...grant, token: `${grant.token}x` },
+      { ...grant, token: expired },
+    ]) {
+      const f = fixture([], candidate, undefined, [], {
+        loopbackFixture: true,
+        preview: { secret, resolve: async () => row },
+      });
+      expect((await f.run()).result).toBe("error");
+      expect(f.calls).toHaveLength(0);
+    }
+    const absent = fixture([], candidate);
+    expect((await absent.run()).result).toBe("error");
+    expect(absent.calls).toHaveLength(0);
+  });
+
+  it("blocks non-public origins even with a fetch override", async () => {
+    for (const url of [
+      previewUrl,
+      "https://[::1]",
+      "https://localhost.",
+      "https://x.localhost",
+      "https://127.1",
+      "https://2130706433",
+      "https://169.254.169.254",
+      "https://10.0.0.1",
+      "https://172.31.255.255",
+      "https://192.168.0.1",
+      "https://100.100.100.200",
+      "https://[fd00::1]",
+      "https://[fe80::1]",
+      "https://[::ffff:7f00:1]",
+      "https://metadata.google.internal",
+      "https://example.com/?token=secret",
+      "https://user@example.com",
+      "http://example.com",
+    ]) {
+      const f = fixture([], candidate, undefined, [], {
+        preview: { secret, resolve: async () => ({ ...credentials(), url }) },
+      });
+      expect((await f.run()).result).toBe("error");
+      expect(f.calls, url).toHaveLength(0);
+    }
+  });
+
+  it("launches only the bound candidate and applies the minimum to actual scores", async () => {
+    for (const min_score of [87, 88]) {
+      const grant = credentials();
+      const f = fixture(
+        [workspace, scenario, workflow, launch, candidateExecution, { ...verdict, scorecard }],
+        { ...candidatePlan, min_score },
+        undefined,
+        [],
+        { loopbackFixture: true, preview: { secret, resolve: async () => grant } },
+      );
+      f.ctx.gate.spec.enforcement = "hard_mandatory";
+      const result = await f.run();
+      expect(result.result).toBe(min_score === 87 ? "pass" : "fail");
+      expect(result.metrics).toMatchObject({ score: 87, baseline: 82, delta: 5 });
+      expect(f.calls[3]?.body).toMatchObject({
+        target: "candidate",
+        headSha: binding.headSha,
+        previewUrl,
+        baselineRef: "main",
+        previewHeaders: { Authorization: `Bearer ${grant.token}` },
+      });
+      expect(f.calls[3]?.headers.get("Authorization")).toBe("Bearer test-token-agentrail");
+      const card = parseEvalScorecard(JSON.parse(decode(f.stored[1]?.content ?? "")));
+      expect(card).toMatchObject({
+        ...scorecard,
+        headSha: binding.headSha,
+        target: "candidate",
+        traceUrl: `https://app.agentrail.co/executions/${id}?attempt=2`,
+      });
+      expect(JSON.stringify([f.stored, result])).not.toContain(grant.token);
+    }
+  });
+
+  it("fails closed on missing candidate acknowledgement, stale head, invalid score or delta", async () => {
+    const opts = {
+      loopbackFixture: true as const,
+      preview: { secret, resolve: async () => credentials() },
+    };
+    for (const row of [
+      execution,
+      { ...candidateExecution, headSha: "a".repeat(40) },
+      { ...candidateExecution, previewUrl: "https://example.com" },
+    ]) {
+      const f = fixture(
+        [workspace, scenario, workflow, launch, row],
+        candidatePlan,
+        undefined,
+        [],
+        opts,
+      );
+      expect((await f.run()).result).toBe("error");
+      expect(f.calls).toHaveLength(5);
+    }
+    for (const invalid of [
+      undefined,
+      { ...scorecard, score: 101 },
+      { ...scorecard, delta: 6 },
+      { ...scorecard, baselineRef: "other" },
+    ]) {
+      const f = fixture(
+        [
+          workspace,
+          scenario,
+          workflow,
+          launch,
+          candidateExecution,
+          { ...verdict, scorecard: invalid },
+        ],
+        candidatePlan,
+        undefined,
+        [],
+        opts,
+      );
+      expect((await f.run()).result).toBe("error");
+    }
+  });
+});
+
+it("never resumes a paid launch using a substituted preview or a replacement grant", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sf-candidate-launch-"));
+  const grant = credentials();
+  const options = (row: typeof grant) => ({
+    loopbackFixture: true as const,
+    preview: { secret, resolve: async () => row },
+  });
+  try {
+    const first = fixture(
+      [workspace, scenario, workflow, launch, new Error("offline")],
+      candidatePlan,
+      dir,
+      [],
+      options(grant),
+    );
+    expect((await first.run()).result).toBe("error");
+    for (const changed of [
+      { ...grant, url: "http://127.0.0.1:3211" },
+      { ...grant, token: mintPreviewGrant({ ...binding, secret, ttlMs: 60_000 }) },
+    ]) {
+      const next = fixture([], candidatePlan, dir, [], options(changed));
+      expect((await next.run()).summary).toContain("different preview");
+      expect(next.calls).toHaveLength(0);
+    }
+    const resumed = fixture(
+      [candidateExecution, { ...verdict, scorecard }],
+      candidatePlan,
+      dir,
+      [],
+      options(grant),
+    );
+    expect((await resumed.run()).result).toBe("pass");
+    expect(resumed.calls.every((call) => !call.body)).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("does not accept a pass when its scorecard blob cannot be stored", async () => {
+  const f = fixture(
+    [workspace, scenario, workflow, launch, candidateExecution, { ...verdict, scorecard }],
+    candidatePlan,
+    undefined,
+    [],
+    { loopbackFixture: true, preview: { secret, resolve: async () => credentials() } },
+  );
+  const evidence = f.ctx.evidence;
+  f.ctx.evidence = {
+    async put(input) {
+      if (f.stored.length) throw new Error("test-token-blob");
+      return evidence.put(input);
+    },
+  };
+  const result = await f.run();
+  expect(result.result).toBe("error");
+  expect(result.evidence).toHaveLength(1);
+  expect(JSON.stringify(result)).not.toContain("test-token-blob");
+});
+
+it("records deployed scores and hides private traces for holdouts", async () => {
+  const f = fixture([...savedSteps, { ...verdict, scorecard }], {
+    ...saved,
+    holdout: true,
+    baseline_ref: "main",
+  });
+  const result = await f.run();
+  expect(result.result).toBe("pass");
+  expect(result.detail).toBeUndefined();
+  expect(result.evidence?.some((row) => row.url)).toBe(false);
+  const card = parseEvalScorecard(JSON.parse(decode(f.stored[1]?.content ?? "")));
+  expect(card).toMatchObject({
+    holdout: true,
+    target: "deployed",
+    score: 87,
+    delta: 5,
+    behaviors: [{ id: "behavior-1", label: null, status: "pass" }],
+  });
+  expect(JSON.stringify(f.stored)).not.toContain("Signup");
 });

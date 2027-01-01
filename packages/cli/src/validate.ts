@@ -165,7 +165,7 @@ function check(ws: Workspace, seams: Seams): ValidationReport {
     const checkSimulation = (gate: unknown, path: string[]) => {
       if (!isRec(gate) || gate.kind !== SIMULATION_KIND) return;
       const parsed = simulationPlan(gate.with, gate.enforcement);
-      if (!parsed.ok) r.error(e, "schema", parsed.error, [...path, "with"]);
+      if (!parsed.ok) r.error(e, "schema", parsed.error, [...path, parsed.field]);
     };
     if (kind === "Gate" && isRec(e.data)) checkSimulation(e.data.spec, ["spec"]);
     const gates = kind === "WorkflowTemplate" ? effective.get(e)?.spec.gates : undefined;

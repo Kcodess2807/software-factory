@@ -6,9 +6,18 @@ import type {
   GateSummary,
 } from "@agentrail/contracts";
 
+export const EVAL_SCORECARD_LABEL = "Agentrail evaluation scorecard";
+export const HOLDOUT_REPORT_PREFIX = "Agentrail holdout execution ";
+
 /** Only a canonical Agentrail report label can identify an execution in the pass log. */
 export function agentrailExecutionId(ref: EvidenceLink): string | undefined {
   if (ref.kind !== "report" || !ref.label) return undefined;
+  if (ref.label.startsWith(HOLDOUT_REPORT_PREFIX)) {
+    const id = ref.label.slice(HOLDOUT_REPORT_PREFIX.length);
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)
+      ? id
+      : undefined;
+  }
   return /^https:\/\/app\.agentrail\.co\/executions\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\?attempt=[1-9]\d*)?$/.exec(
     ref.label,
   )?.[1];
@@ -18,7 +27,10 @@ export function agentrailExecutionId(ref: EvidenceLink): string | undefined {
 // execution reports. Never turn arbitrary gate output into a clickable URL.
 export function evidenceLinks(kind: GateRow["kind"], refs: EvidenceLink[]): EvidenceLink[] {
   if (kind !== "builtin.agentrail_simulation") return refs;
-  return refs.map((ref) => {
+  return refs.map(({ url: _url, ...ref }) => {
+    // Keep scorecards addressable by hash. A holdout ID supports crash recovery only.
+    if (ref.label === EVAL_SCORECARD_LABEL || ref.label?.startsWith(HOLDOUT_REPORT_PREFIX))
+      return ref;
     if (!ref.label || !agentrailExecutionId(ref)) return ref;
     return { ...ref, url: ref.label, label: "View execution in Agentrail" };
   });

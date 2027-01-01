@@ -1,11 +1,111 @@
 import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync, readlinkSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createServer, request } from "node:http";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { isGitSha } from "@agentrail/contracts";
 import { SandboxError } from "./index.ts";
 import { capture } from "./transport.ts";
+
+export type PreviewBinding = { runId: string; headSha: string; port: number };
+type PreviewKey = PreviewBinding & { secret: string | Uint8Array };
+
+function validBinding(key: PreviewKey) {
+  return (
+    typeof key.runId === "string" &&
+    key.runId.trim() !== "" &&
+    isGitSha(key.headSha) &&
+    Number.isInteger(key.port) &&
+    key.port >= 1024 &&
+    key.port <= 65535 &&
+    (typeof key.secret === "string" || key.secret instanceof Uint8Array) &&
+    key.secret.length > 0
+  );
+}
+
+// Only the expiry travels in clear text. Length-delimited JSON fields prevent ambiguous
+// bindings, and the version separates these MACs from other uses of the coordinator key.
+function signature(key: PreviewKey, expiresAt: number) {
+  return createHmac("sha256", key.secret)
+    .update(JSON.stringify(["preview-v1", key.runId, key.headSha, key.port, expiresAt]))
+    .digest("base64url");
+}
+
+export function mintPreviewGrant(key: PreviewKey & { ttlMs: number }): string {
+  const expiresAt = Date.now() + key.ttlMs;
+  if (
+    !validBinding(key) ||
+    !Number.isSafeInteger(key.ttlMs) ||
+    key.ttlMs <= 0 ||
+    !Number.isSafeInteger(expiresAt)
+  )
+    throw new SandboxError("invalid", "Invalid preview grant binding or lifetime");
+  return `${expiresAt}.${signature(key, expiresAt)}`;
+}
+
+export function verifyPreviewGrant(
+  token: string,
+  expected: PreviewKey & { now?: number },
+): boolean {
+  if (typeof token !== "string") return false;
+  const match = /^([1-9][0-9]{0,15})\.([A-Za-z0-9_-]{43})$/.exec(token);
+  if (!match?.[2] || !validBinding(expected)) return false;
+  const expiresAt = Number(match[1]);
+  return (
+    Number.isSafeInteger(expiresAt) &&
+    expiresAt > (expected.now ?? Date.now()) &&
+    timingSafeEqual(Buffer.from(match[2]), Buffer.from(signature(expected, expiresAt)))
+  );
+}
+
+// The Docker relay is a private byte transport (pinned socket or published loopback).
+// Terminate HTTP auth here, outside the workload, before opening that transport.
+export function createPreviewIngress(options: PreviewKey & { ttlMs: number; upstream: URL }) {
+  const { upstream, runId, headSha, port, secret } = options;
+  const binding = { runId, headSha, port, secret };
+  const token = mintPreviewGrant(options);
+  const expiresAt = Number(token.split(".")[0]);
+  const destination =
+    upstream.protocol === "unix:" && upstream.pathname.startsWith("/")
+      ? { socketPath: upstream.pathname }
+      : upstream.protocol === "http:" && upstream.hostname === "127.0.0.1" && upstream.port
+        ? { hostname: upstream.hostname, port: Number(upstream.port) }
+        : undefined;
+  if (!destination) throw new SandboxError("invalid", "Expected a private sandbox relay");
+  const server = createServer((req, res) => {
+    const auth = req.headers.authorization;
+    const bearer = /^Bearer ([^ ]+)$/i.exec(auth ?? "")?.[1];
+    if (!bearer || Date.now() >= expiresAt || !verifyPreviewGrant(bearer, binding)) {
+      if (!auth) res.setHeader("WWW-Authenticate", "Bearer");
+      res.writeHead(auth ? 403 : 401).end();
+      return;
+    }
+    if (!req.url?.startsWith("/")) {
+      res.writeHead(400).end();
+      return;
+    }
+    const headers = { ...req.headers };
+    delete headers.authorization;
+    delete headers["proxy-authorization"];
+    delete headers.connection;
+    delete headers.upgrade;
+    const app = request({ ...destination, method: req.method, path: req.url, headers }, (reply) => {
+      res.writeHead(reply.statusCode ?? 502, reply.headers);
+      reply.on("error", () => res.destroy());
+      reply.pipe(res);
+    });
+    app.on("error", () => {
+      if (!res.headersSent) res.writeHead(502).end();
+      else res.destroy();
+    });
+    req.on("error", () => app.destroy());
+    res.on("close", () => app.destroy());
+    req.pipe(app);
+  });
+  return { server, token, runId, headSha, port };
+}
 
 export const previewMount = "/preview";
 export const defaultPreviewGatewayImage =

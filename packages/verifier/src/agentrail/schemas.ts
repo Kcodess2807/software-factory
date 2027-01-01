@@ -19,7 +19,11 @@ const object = (properties: Record<string, unknown>) => ({
 
 // One approved job and one model per gate. Only the coordinator chooses the API origin.
 export type SimulationPlan = {
-  target: "deployed";
+  target: "deployed" | "candidate";
+  holdout?: boolean;
+  preview_port?: number;
+  baseline_ref?: string;
+  min_score?: number;
   agent_model_id?: string;
   allow_alternate_route?: boolean;
 } & (
@@ -35,7 +39,15 @@ export type SimulationPlan = {
     }
 );
 
-const common = { target: { const: "deployed" }, agent_model_id: id, allow_alternate_route: bool };
+const common = {
+  target: { enum: ["candidate", "deployed"] },
+  agent_model_id: id,
+  allow_alternate_route: bool,
+  holdout: { const: false },
+  preview_port: { type: "integer", minimum: 1024, maximum: 65535 },
+  baseline_ref: { type: "string", pattern: "\\S" },
+  min_score: { type: "number", minimum: 0, maximum: 100 },
+};
 const prompt = { ask: text(4000), judge_instructions: text(4000) };
 const mode = (properties: object, ...required: string[]) => ({
   type: "object",
@@ -45,7 +57,7 @@ const mode = (properties: object, ...required: string[]) => ({
 });
 const checkPlan = ajv.compile<SimulationPlan>({
   oneOf: [
-    mode({ scenario_id: id }, "scenario_id"),
+    mode({ scenario_id: id, holdout: bool }, "scenario_id"),
     mode({ workflow_id: id, ...prompt }, "workflow_id", "ask"),
     mode(
       {
@@ -77,19 +89,25 @@ const checkPlan = ajv.compile<SimulationPlan>({
   ],
 });
 export function simulationPlan(input: unknown, enforcement: unknown = "advisory") {
-  if (enforcement !== "advisory" && enforcement !== "shadow")
+  if (!checkPlan(input))
     return {
       ok: false as const,
+      field: "with",
       error:
-        "A deployed Agentrail simulation requires advisory or shadow enforcement. Use a candidate check for mandatory verification.",
+        "Agentrail needs target: deployed or candidate and either scenario_id, workflow_id with ask, or job with surface. Holdouts require scenario_id alone. Check UUIDs, field names and lengths.",
     };
-  return checkPlan(input)
-    ? { ok: true as const, plan: input }
-    : {
+  if (enforcement !== "advisory" && enforcement !== "shadow") {
+    if (input.target === "deployed")
+      return {
         ok: false as const,
+        field: "enforcement",
         error:
-          "Agentrail needs target: deployed and either scenario_id, workflow_id with ask, or job with surface. Check UUIDs, field names and lengths.",
+          "A deployed Agentrail simulation requires advisory or shadow enforcement. Use a candidate check for mandatory verification.",
       };
+    if (enforcement !== "soft_mandatory" && enforcement !== "hard_mandatory")
+      return { ok: false as const, field: "enforcement", error: "Invalid Agentrail enforcement." };
+  }
+  return { ok: true as const, plan: input };
 }
 
 // Validate just the fields consumed from the Customer API. Allow additive response fields.
@@ -157,14 +175,18 @@ export const scenarios = ajv.compile<{ items: Scenario[]; nextCursor: string | n
 export type LaunchRecord = {
   key: string;
   passId: string;
-  target: { workflowId: string; scenarioId: string; agentModelId: string };
+  target: { workflowId: string; scenarioId: string; agentModelId: string; previewDigest?: string };
   id: string | null;
 };
 export const launchRecord = ajv.compile<LaunchRecord>(
   object({
     key: string,
     passId: string,
-    target: object({ workflowId: id, scenarioId: id, agentModelId: id }),
+    target: {
+      ...object({ workflowId: id, scenarioId: id, agentModelId: id }),
+      properties: { workflowId: id, scenarioId: id, agentModelId: id, previewDigest: string },
+      additionalProperties: false,
+    },
     id: nullable(id),
   }),
 );
@@ -180,6 +202,9 @@ export const launch = ajv.compile<{
 export const execution = ajv.compile<{
   id: string;
   status: string;
+  target?: unknown;
+  headSha?: unknown;
+  previewUrl?: unknown;
   scenarioId: string | null;
   workflowId: string | null;
   currentAttempt: number | null;
@@ -195,6 +220,7 @@ export const execution = ajv.compile<{
   }),
 );
 export type Verdict = {
+  scorecard?: unknown;
   attempt: number | null;
   state: string;
   judgingStatus: string | null;

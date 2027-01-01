@@ -38,7 +38,9 @@ import {
 } from "@agentrail/judge";
 import { createDockerProvider } from "@agentrail/sandbox/docker";
 import {
+  type AgentrailAccess,
   citationsResolveEvaluator,
+  createAgentrailEvaluator,
   createCommandEvaluator,
   createFailToPassEvaluator,
   createPerfEvaluator,
@@ -50,6 +52,7 @@ import {
   runbookDryRunEvaluator,
   secretScanEvaluator,
 } from "@agentrail/verifier";
+import type { ArtifactPassRequest, GatePassRequest } from "@agentrail/workflow";
 import type { GitAuth } from "./git-tree.ts";
 import { localRunner } from "./runner-setup.ts";
 
@@ -247,5 +250,17 @@ export function buildVerifier(input: {
           }),
         }
       : {}),
+  });
+}
+
+// Agent-authored changes carry a Git binding independent of the verifier's checkout.
+// Keep credentials in the external evaluator, never in the serializable Change or gate spec.
+export function simulationEvaluator(
+  access: AgentrailAccess | undefined,
+  request: GatePassRequest | ArtifactPassRequest,
+) {
+  return createAgentrailEvaluator(access ?? { apiKey: undefined }, request.passId, undefined, {
+    runId: request.runId,
+    headSha: request.change?.git.headSha ?? "",
   });
 }
