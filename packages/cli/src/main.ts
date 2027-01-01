@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import cliPackage from "../package.json" with { type: "json" };
 import { applyCommand } from "./apply.ts";
-import { parseArgs, USAGE } from "./args.ts";
+import { BENCH_USAGE, parseArgs, USAGE } from "./args.ts";
 import { baselineCommand } from "./baseline.ts";
 import { CHANGE_GROUP_USAGE } from "./change-group.ts";
 import { completionScript } from "./completion.ts";
@@ -54,6 +54,8 @@ export function run(argv: readonly string[], io: Io): Outcome {
   switch (parsed.command) {
     case "help":
       return { code: 0, stdout: USAGE, stderr: "" };
+    case "bench-help":
+      return { code: 0, stdout: BENCH_USAGE, stderr: "" };
     case "daemon-help":
       return { code: 0, stdout: DAEMON_USAGE, stderr: "" };
     case "relay-help":
@@ -131,6 +133,7 @@ export function run(argv: readonly string[], io: Io): Outcome {
     case "plan":
     case "explain":
     case "simulate":
+    case "bench":
     case "replay":
     case "findings":
     case "team":
@@ -282,6 +285,8 @@ export async function runAsync(argv: readonly string[], io: AsyncIo): Promise<Ou
       return { code: await baselineCommand(parsed.args, rt), stdout, stderr };
     case "simulate":
       return { code: await simulateCommand(parsed.args, rt), stdout, stderr };
+    case "bench":
+      return (await import("./bench.ts")).benchCommand(parsed.args, io);
     case "replay": {
       const openStore = io.openStore;
       if (!openStore)

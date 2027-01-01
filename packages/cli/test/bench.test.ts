@@ -1,0 +1,240 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { API_VERSION, type BenchmarkSuite, TEAM_API_ROUTES } from "@agentrail/contracts";
+import { send } from "@agentrail/net";
+import { afterEach, expect, it } from "vitest";
+import { benchmarkKey } from "../src/bench.ts";
+import { runAsync } from "../src/main.ts";
+import { runPhase4Command } from "../src/phase4/index.ts";
+import { OWNER_SOCKET_HEADERS, postOwner } from "../src/team-client.ts";
+import { earnedAutonomy } from "../src/up-agents.ts";
+import { checkout, OWNER, workflowYaml } from "./wave4/support.ts";
+
+const benchCase = { id: "fix", title: "Repair a typo", expected_gates: { tests: "pass" } } as const;
+const suite: BenchmarkSuite = {
+  apiVersion: API_VERSION,
+  kind: "BenchmarkSuite",
+  metadata: { name: "trial" },
+  spec: {
+    workflow: "dev.issue-to-pr",
+    repetitions: 2,
+    variants: [{ id: "quick" }, { id: "slow" }],
+    cases: [benchCase],
+  },
+};
+const measurements = suite.spec.variants.flatMap((variant, i) =>
+  [0, 1].map((repetition) => ({
+    key: benchmarkKey({ suite, variant, benchCase, repetition }),
+    response: { gateResults: { tests: i ? "fail" : "pass" }, costUsd: i + 0.5, latencyMs: i + 10 },
+  })),
+);
+const dirs: string[] = [];
+function fixture(recordings: unknown = measurements) {
+  const cwd = mkdtempSync(join(tmpdir(), "sf-bench-"));
+  dirs.push(cwd);
+  const dir = join(cwd, ".factory", "benchmarks");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "suite.yaml"), JSON.stringify(suite));
+  writeFileSync(join(dir, "suite.cassettes.json"), JSON.stringify(recordings));
+  return { cwd, env: {} };
+}
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+it("runs all repetitions offline and prints only the non-dominated variants", async () => {
+  const io = fixture();
+  const result = await runAsync(["bench"], io);
+  expect(result.stderr).toBe("");
+  expect(result.code).toBe(0);
+  expect(result.stdout).toContain("Pareto frontier");
+  expect(result.stdout).toMatch(/quick +100\.00% +0\.5000 +10/);
+  expect(result.stdout).not.toContain("slow");
+  expect(result.stdout).toContain("Recommended variant (best value)  quick");
+  const json = await runAsync(
+    ["bench", ".", "--suite", ".factory/benchmarks/suite.yaml", "--mode", "replay", "--json"],
+    io,
+  );
+  expect(JSON.parse(json.stdout)).toMatchObject({
+    mode: "replay",
+    repetitions: 2,
+    frontiers: { costVsQuality: ["quick"], latencyVsQuality: ["quick"] },
+    recommendations: { bestValue: "quick" },
+  });
+});
+
+it("rejects missing, duplicate, stale and malformed recordings without falling back to live", async () => {
+  for (const data of [
+    measurements.slice(1),
+    [...measurements, ...measurements],
+    measurements.map((r) => ({ ...r, response: { ...r.response, costUsd: -1 } })),
+  ]) {
+    expect((await runAsync(["bench"], fixture(data))).code).toBe(1);
+  }
+  const io = fixture();
+  writeFileSync(
+    join(io.cwd, ".factory/benchmarks/suite.yaml"),
+    JSON.stringify({ ...suite, spec: { ...suite.spec, workflow: "other.workflow" } }),
+  );
+  expect((await runAsync(["bench"], io)).stderr).toContain("Missing cassette");
+  expect((await runAsync(["bench", "--mode", "live"], io)).stderr).toContain("FACTORY_BENCH_URL");
+  expect((await runAsync(["bench", "--mode", "other"], io)).code).toBe(2);
+  expect((await runAsync(["bench", "--help"], io)).stdout).toContain("--mode replay|live");
+});
+
+it("runs live against a loopback executor without transmitting answer labels", async () => {
+  const inputs: string[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    inputs.push(body);
+    res.end(JSON.stringify(measurements[0]?.response));
+  });
+  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+  try {
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw Error("Missing loopback port");
+    const result = await runAsync(["bench", "--mode", "live", "--json"], {
+      ...fixture([]),
+      env: { FACTORY_BENCH_URL: `http://127.0.0.1:${addr.port}` },
+    });
+    expect(result.stderr).toBe("");
+    expect(JSON.parse(result.stdout).executionMode).toBe("live");
+    expect(inputs).toHaveLength(4);
+    expect(inputs.join("")).not.toContain("expected_gates");
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((done) => server.close(() => done()));
+  }
+});
+
+it("serves ledger scopes over the owner socket, checks evidence, and persists revocation across startup", async () => {
+  const workflow =
+    workflowYaml() +
+    `    - {id: review, kind: approval, policy: human}
+    - {id: merge, kind: effect, input: change, effector: github.merge_pull_request}
+  approvals:
+    human: {binds_to: change, approvers: {static: ["user:reviewer"]}}
+  autonomy:
+    scope: {tiers: [low], classes: [docs]}
+    mode: auto
+    promote_when: {min_runs: 1, human_agreement: ">=1", reverts_14d: 0}
+    demote_on: [revert, incident, failed_audit, policy_tightening, audit_backlog]
+    audit_sample: 1
+`;
+  const repo = await checkout({ short: true, files: { "workflows/acme.yaml": workflow } });
+  const socketPath = join(repo.stateDir, "owner.sock");
+  async function call(
+    path: string,
+    body?: unknown,
+    method: "GET" | "PUT" | "POST" = body ? "POST" : "GET",
+  ) {
+    const result = await send({
+      socketPath,
+      method,
+      path,
+      headers: { ...OWNER_SOCKET_HEADERS, "content-type": "application/json" },
+      timeoutMs: 10000,
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    if (!result.ok) throw Error(result.error.message);
+    const text = new TextDecoder().decode(result.value.body);
+    expect(result.value.status, text).toBe(200);
+    return JSON.parse(text);
+  }
+  async function autonomy(...args: string[]) {
+    let output = "";
+    const code = await runPhase4Command(["autonomy", ...args, "--json"], {
+      request: async (path, body) => ({ status: 200, body: await call(path, body) }),
+      out: (line) => {
+        output += line;
+      },
+      err: (message) => {
+        throw Error(message);
+      },
+    });
+    expect(code, output).toBe(0);
+    return JSON.parse(output);
+  }
+  try {
+    const first = await repo.start({ team: true });
+    const config = first.agents?.factory.get("acme.triage");
+    if (!config) throw Error("Missing triage workflow");
+    expect(() =>
+      earnedAutonomy(
+        [{ ...config, pin: { ...config.pin, name: "meta.improve" } }],
+        { tenantId: "local", teamId: "local" },
+        {},
+      ),
+    ).toThrow(/CODEOWNERS/);
+    expect(
+      await postOwner(socketPath, TEAM_API_ROUTES.users, {
+        kind: "initialize",
+        id: "tester.owner",
+        github: { kind: "github", login: OWNER, id: 4242 },
+      }),
+    ).toMatchObject({ ok: true, value: { status: 202 } });
+    const floor = {
+      min_runs: 1,
+      human_agreement: { comparator: ">=", value: 1 },
+      reverts_14d: 0,
+      false_positives: 0,
+      high_findings: 0,
+      audit_sample: 1,
+      audit_backlog_max_age: "7d",
+      audit_backlog_max_count: 10,
+      demote_on: ["revert", "incident", "failed_audit", "policy_tightening", "audit_backlog"],
+    };
+    const policy = await call(
+      TEAM_API_ROUTES.teamPolicy,
+      {
+        expect: 0,
+        policy: {
+          apiVersion: API_VERSION,
+          kind: "TeamPolicy",
+          spec: { floors: { autonomy: floor } },
+        },
+      },
+      "PUT",
+    );
+    await first.close();
+    const second = await repo.start({ team: true });
+    const status = await autonomy("status");
+    const scope = status.scopes.find((s: { workflow: string }) => s.workflow === "acme.triage");
+    expect(scope).toMatchObject({ action: "github.merge_pull_request", riskTier: "low" });
+    const state = await autonomy("eligibility", scope.key);
+    expect(state.fence.policyDigest).toBe(policy.digest);
+    expect(state.promotion).toMatchObject({
+      canEnableShadow: true,
+      canPromoteToAuto: false,
+      cohort: { eligibleRuns: 0 },
+    });
+    await autonomy("promote", scope.key, "shadow");
+    const shadow = await autonomy("status", scope.key);
+    expect(shadow.fence.mode).toBe("shadow");
+    await autonomy("demote", scope.key, "operator review");
+    expect((await autonomy("status", scope.key)).fence.mode).toBe("approve");
+    await autonomy("kill", scope.key, "0", "review");
+    await second.close();
+    const file = join(repo.checkout, ".factory/workflows/acme.yaml");
+    writeFileSync(file, workflow.replace("min_runs: 1", "min_runs: 2"));
+    const changed = await repo.start({ team: true });
+    const next = (await autonomy("status")).scopes.find(
+      (s: { workflow: string }) => s.workflow === "acme.triage",
+    );
+    expect(next.key).not.toBe(scope.key);
+    expect((await autonomy("status", next.key)).workflowSwitchActive).toBe(true);
+    await autonomy("resume", next.key, "1", "reviewed");
+    await changed.close();
+    writeFileSync(file, workflow);
+    await repo.start({ team: true });
+    expect(await autonomy("status", scope.key)).toMatchObject({
+      workflowSwitchActive: false,
+      fence: { mode: "approve", teamSwitchGen: 2 },
+    });
+  } finally {
+    await repo.dispose();
+  }
+}, 30000);

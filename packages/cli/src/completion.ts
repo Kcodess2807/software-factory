@@ -30,6 +30,7 @@ export const COMPLETION_COMMANDS: readonly CompletionCommand[] = [
   { name: "pack", description: "Install, list or verify config packs" },
 
   // Verify changes
+  { name: "bench", description: "Compare benchmark variants" },
   { name: "baseline", description: "Run the command gates once on a commit" },
   { name: "gate", description: "Verify a pull request or a local diff" },
   { name: "ledger", description: "Import ledger entries" },
