@@ -39,7 +39,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
-type Gate = { result: string; enforcement?: string; summary?: string };
+type Gate = { result: string; enforcement?: string; summary?: string; fingerprint?: string };
 /** A run's log, written one change and one gate pass at a time. */
 function log(repo = "acme/tools") {
   const events: FactoryEvent[] = [];
@@ -88,6 +88,7 @@ function log(repo = "acme/tools") {
         enforcement,
         result: gate.result,
         ...(gate.summary && { summary: gate.summary }),
+        ...(gate.fingerprint && { fingerprint: gate.fingerprint }),
         cached: false,
         evidence: [],
       });
@@ -184,6 +185,15 @@ describe("gate results as a forge status", () => {
       ["failed", soft, waive("hash-1"), "passed"],
       ["failed", soft, waive("hash-0"), "failed"],
       ["failed", { result: "fail" }, waive("hash-1"), "failed"],
+      // A waiver never covers a timeout. A policy's own message that reads like one is an ordinary
+      // failure: its fingerprint says so.
+      ["failed", { ...soft, summary: "Timed out after 30s" }, waive("hash-1"), "failed"],
+      [
+        "failed",
+        { ...soft, summary: "Timed out after 30s", fingerprint: "f".repeat(32) },
+        waive("hash-1"),
+        "passed",
+      ],
       ["inconclusive", { result: "inconclusive" }, resolve("pass"), "passed"],
       ["inconclusive", { result: "inconclusive" }, resolve("fail"), "failed"],
       // A person's "pass" settles an inconclusive result, not a later failure.

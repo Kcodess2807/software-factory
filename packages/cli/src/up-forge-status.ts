@@ -41,7 +41,11 @@ function clearedByPeople(
 ): boolean {
   const waived = new Set<string>();
   const resolved = new Map<string, "pass" | "fail">();
+  // The rows drop the fingerprint, which tells a real timeout from a failure that reads like one.
+  const fingerprints = new Map<string, string>();
   for (const { type, payload } of events) {
+    if (type === "gate.result_recorded" && payload.artifactHash === artifactHash)
+      fingerprints.set(payload.gate, payload.fingerprint ?? "");
     if (type === "gate.waived" && payload.artifactHash === artifactHash) waived.add(payload.gate);
     if (type === "gate.inconclusive_resolved" && payload.artifactHash === artifactHash)
       resolved.set(payload.gate, payload.resolution);
@@ -58,7 +62,11 @@ function clearedByPeople(
           waived.has(r.name) &&
           r.result !== undefined &&
           r.result !== "error" &&
-          !timedOutFailure(r.name, r.kind, { ...r, result: r.result })),
+          !timedOutFailure(r.name, r.kind, {
+            ...r,
+            result: r.result,
+            fingerprint: fingerprints.get(r.name) ?? "",
+          })),
     )
   );
 }
