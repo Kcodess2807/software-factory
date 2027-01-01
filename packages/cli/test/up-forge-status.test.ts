@@ -39,7 +39,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
-type Gate = { result: string; enforcement?: string };
+type Gate = { result: string; enforcement?: string; summary?: string };
 /** A run's log, written one change and one gate pass at a time. */
 function log(repo = "acme/tools") {
   const events: FactoryEvent[] = [];
@@ -87,6 +87,7 @@ function log(repo = "acme/tools") {
         kind: "command",
         enforcement,
         result: gate.result,
+        ...(gate.summary && { summary: gate.summary }),
         cached: false,
         evidence: [],
       });
@@ -197,6 +198,27 @@ describe("gate results as a forge status", () => {
       expect(
         q.sent.map((s) => s.state),
         `${outcome} ${JSON.stringify(decision)}`,
+      ).toEqual([state]);
+    }
+  });
+
+  it("doesn't let an earlier waiver cover a later error or timeout, as the gate engine doesn't", async () => {
+    const enforcement = "soft_mandatory";
+    for (const [outcome, gate, state] of [
+      ["error", { result: "error", enforcement }, "failed"],
+      ["failed", { result: "fail", enforcement, summary: "Timed out after 30s" }, "failed"],
+      ["satisfied", { result: "fail", enforcement, summary: "1 test failed" }, "passed"],
+    ] as const) {
+      const run = log();
+      run.change(1);
+      run.pass(1, "failed", { result: "fail", enforcement });
+      run.record("gate.waived", { artifactHash: "hash-1", gate: "tests", reason: "known flake" });
+      run.pass(1, outcome, gate);
+      const q = queue(run.events, async () => "s_1");
+      await q.open().publish(RUN, { pull, workItem }, signal());
+      expect(
+        q.sent.map((s) => s.state),
+        JSON.stringify(gate),
       ).toEqual([state]);
     }
   });

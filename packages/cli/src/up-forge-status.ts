@@ -8,7 +8,7 @@
  */
 import type { FactoryEvent } from "@agentrail/contracts";
 import { ForgeHttpError, type ForgeStatus, type ForgeStatusPublisher } from "@agentrail/forges";
-import { isMandatory } from "@agentrail/gates";
+import { isMandatory, timedOutFailure } from "@agentrail/gates";
 import {
   type AgentCheckPublisher,
   agentRunFacts,
@@ -32,6 +32,7 @@ const STATUS: Record<CheckConclusion, Pick<ForgeStatus, "state"> & { description
 /**
  * Whether every mandatory gate passed or was cleared by a person since. The engine then goes on to
  * open the pull request without another pass, so the recorded outcome alone would stay failed.
+ * As in the gate engine, an earlier waiver doesn't cover a later error or timeout.
  */
 function clearedByPeople(
   events: readonly FactoryEvent[],
@@ -52,8 +53,12 @@ function clearedByPeople(
       (r) =>
         r.result === "pass" ||
         r.result === "waived" ||
-        (r.enforcement === "soft_mandatory" && r.state === "done" && waived.has(r.name)) ||
-        (r.result === "inconclusive" && resolved.get(r.name) === "pass"),
+        (r.result === "inconclusive" && resolved.get(r.name) === "pass") ||
+        (r.enforcement === "soft_mandatory" &&
+          waived.has(r.name) &&
+          r.result !== undefined &&
+          r.result !== "error" &&
+          !timedOutFailure(r.name, r.kind, { ...r, result: r.result })),
     )
   );
 }
