@@ -78,13 +78,14 @@ describe("runner and stage policy", () => {
       expect(runner({ db: { ...db, ...bad } }).ok, JSON.stringify(bad)).toBe(false);
   });
 
-  it("only accepts the two existing permission modes as shared access defaults", () => {
+  it("uses the existing permissions field for stage access defaults", () => {
     const modes: StageAccessMode[] = ["read_only", "workspace_write"];
-    for (const stageAccess of [...modes, "admin", false]) {
-      expect(validateRef("common.schema.json#/$defs/Defaults", { stageAccess }).ok).toBe(
-        modes.some((mode) => mode === stageAccess),
-      );
+    for (const permissions of modes) {
+      expect(validateRef("common.schema.json#/$defs/Defaults", { permissions }).ok).toBe(true);
     }
+    expect(validateRef("common.schema.json#/$defs/Defaults", { permissions: "admin" }).ok).toBe(
+      false,
+    );
   });
 });
 

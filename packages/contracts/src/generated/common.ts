@@ -96,8 +96,6 @@ export type Defaults = {
   harness?: Harness;
   model?: ModelSelector;
   router?: RouterRef;
-  /** Stage access policy for the workspace. */
-  stageAccess?: Permissions;
 };
 
 export type Labels = { [key: string]: string };

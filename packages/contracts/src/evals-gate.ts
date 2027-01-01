@@ -97,7 +97,7 @@ function scorecard(value: unknown): value is EvalScorecardView {
       baseline === null ||
       typeof delta !== "number" ||
       !Number.isFinite(delta) ||
-      Math.round(delta * 100) !== Math.round((value.score - baseline) * 100))
+      Math.abs(delta - (value.score - baseline)) > 0.01 + 1e-9)
   )
     return false;
   return (

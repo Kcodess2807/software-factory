@@ -106,6 +106,14 @@ describe("parseEvalScorecard", () => {
     }
   });
 
+  it("allows negative half-cent rounding within one hundredth of the actual delta", () => {
+    const comparison = { ...card, score: 80.125, baseline: 80.25 };
+    expect(parseEvalScorecard({ ...comparison, delta: -0.13 })).toBeDefined();
+    expect(parseEvalScorecard({ ...comparison, delta: -0.135 })).toBeDefined();
+    expect(parseEvalScorecard({ ...comparison, delta: -0.136 })).toBeUndefined();
+    expect(parseEvalScorecard({ ...comparison, delta: 5 })).toBeUndefined();
+  });
+
   it("requires closed data, finite scores, coherent comparisons and unique behavior IDs", () => {
     for (const bad of [
       { target: "unknown" },

@@ -140,10 +140,6 @@
         },
         "router": {
           "$ref": "#/$defs/RouterRef"
-        },
-        "stageAccess": {
-          "description": "Stage access policy for the workspace.",
-          "$ref": "#/$defs/Permissions"
         }
       }
     },
