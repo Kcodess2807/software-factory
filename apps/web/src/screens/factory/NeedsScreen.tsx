@@ -1,16 +1,17 @@
 /** Needs you: everything that waits for a person, and the review of the one that is open. */
 import type { InboxItem, RunDetailResponse } from "@agentrail/contracts";
 import { useNavigate, useSearch } from "@tanstack/react-router";
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { FindingsReportRow } from "../../components/agent/FindingsReport.tsx";
+import { AdaptiveNeedsView, type Density } from "../../components/factory/AdaptiveNeedsView.tsx";
 import { rowsIn } from "../../components/factory/ApprovalHashDrawer.tsx";
-import {
-  ApprovalHashDrawer,
-  type ApprovalHashDrawerProps,
-} from "../../components/factory/index.tsx";
+import type { ApprovalHashDrawerProps } from "../../components/factory/index.tsx";
+import { keyOf, useKept } from "../../components/factory/ThreadWorkspace.tsx";
+import type { FactoryClient } from "../../data/client.ts";
 import { useFindingsReports, useNow } from "../../data/react.tsx";
 import { newestReport } from "../../model/findings.ts";
 import { useFactoryData, useLoaded, watchRun } from "./data.tsx";
+import { aboutReviewed, useProof } from "./RunScreen.tsx";
 import { useAway, useReviewProps } from "./review.tsx";
 
 type Tab = ApprovalHashDrawerProps["tab"];
@@ -28,8 +29,29 @@ export function approvalFor(item: InboxItem, detail: RunDetailResponse) {
 const tabOf = (item: InboxItem): Tab =>
   rowsIn("blocked", [item]).length > 0 ? "blocked" : "approvals";
 
+/**
+ * The server's word on each row, out of the same answer the rows came in. The demo's rows leave it
+ * out, so its client is asked. Null: nobody said anything, and then every row is shown.
+ */
+function useDispositions(client: FactoryClient, rows: readonly InboxItem[]) {
+  const demo = client.source === "fixtures";
+  const asked = useLoaded(`dispositions:${demo ? rows.map((r) => r.id).join() : ""}`, () =>
+    demo ? client.listInbox() : Promise.resolve([]),
+  );
+  return useMemo(() => {
+    const said = (demo ? (asked.data ?? []) : rows).flatMap((r) =>
+      r.disposition === "routine" || r.disposition === "escalation"
+        ? [[r.id, r.disposition] as const]
+        : [],
+    );
+    return said.length > 0 ? new Map(said) : null;
+  }, [demo, asked.data, rows]);
+}
+
+const START: Density = "L4";
+
 export function NeedsScreen() {
-  const { inbox, client, reads, state, reload } = useFactoryData();
+  const { inbox, client, reads, state, scope, reload } = useFactoryData();
   const navigate = useNavigate({ from: "/inbox" });
   const { item: itemId, run, tab: asked } = useSearch({ from: "/inbox" });
   const linked = itemId
@@ -57,6 +79,24 @@ export function NeedsScreen() {
   const away = useAway();
   const approval = linked && detail ? approvalFor(linked, detail) : null;
   const review = useReviewProps(detail, approval, both, reloadAll);
+  const { reviewed } = review;
+  const about = useMemo(
+    () => (reviewed && approval ? aboutReviewed(reviewed, approval) : null),
+    [reviewed, approval],
+  );
+  const proof = useProof({
+    detail,
+    about,
+    approval,
+    reviewed,
+    state: both,
+    place: "drawer",
+    tourOpen: true,
+    onOpenArtifact: review.onViewArtifact,
+    onReload: review.onReload,
+  });
+  const dispositions = useDispositions(client, inbox);
+  const [density, setDensity] = useKept<Density>(keyOf("density", scope.repo), START);
   const tab = asked ?? (linked ? tabOf(linked) : "approvals");
 
   // A link to a run becomes a link to the row it led to, so that it stays when the list changes
@@ -67,16 +107,23 @@ export function NeedsScreen() {
 
   return (
     <>
-      <ApprovalHashDrawer
-        {...review}
-        variant="inbox"
-        tab={tab}
-        selectedId={linked?.id ?? itemId ?? null}
-        away={away.away}
-        {...(away.onAway ? { onAway: away.onAway } : {})}
-        onSelect={(id) => void navigate({ search: { item: id, tab } })}
-        onTab={(next) => void navigate({ search: { tab: next } })}
-        onClose={() => void navigate({ search: { tab } })}
+      <AdaptiveNeedsView
+        density={density}
+        dispositions={dispositions}
+        onDensity={(next) => setDensity(() => next)}
+        drawer={{
+          ...review,
+          parts: proof.parts,
+          onReload: proof.reload,
+          variant: "inbox",
+          tab,
+          selectedId: linked?.id ?? itemId ?? null,
+          away: away.away,
+          ...(away.onAway ? { onAway: away.onAway } : {}),
+          onSelect: (id) => void navigate({ search: { item: id, tab } }),
+          onTab: (next) => void navigate({ search: { tab: next } }),
+          onClose: () => void navigate({ search: { tab } }),
+        }}
       />
       <Findings />
     </>

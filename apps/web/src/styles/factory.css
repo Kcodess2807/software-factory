@@ -2570,6 +2570,487 @@ button.sf-tw__grip {
   }
 }
 
+/* ---------- Review proof: summary, tour, screenshots, scorecards, levels ---------- */
+
+/* Each part follows the room it has itself, so a narrow drawer on a wide screen stacks too */
+.sf-rp {
+  container: sf-rp / inline-size;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.sf-rp:is(.sf-rp-sum, .sf-rp-tour, .sf-rp-shot) {
+  padding: 16px;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius-lg);
+  background: var(--sf-surface);
+}
+.sf-rp [hidden] {
+  display: none;
+}
+.sf-rp-sum__head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px 12px;
+}
+.sf-rp-sum__line {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+}
+.sf-rp-sum__line svg {
+  display: block;
+  margin-top: 2px;
+}
+.sf-rp-sum__verdict {
+  overflow-wrap: anywhere;
+}
+.sf-rp-sum__facts,
+.sf-rp-eval__metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.sf-rp-sum__facts > div,
+.sf-rp-eval__metrics > div {
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px;
+  border-radius: var(--sf-radius);
+  background: var(--sf-tray);
+}
+.sf-rp-sum__facts dt,
+.sf-rp-eval__metrics dt {
+  color: var(--sf-muted);
+}
+.sf-rp-sum__facts dd,
+.sf-rp-eval__metrics dd {
+  font: 400 12.5px / 20px var(--sf-mono);
+}
+.sf-rp-sum__facts .sf-link {
+  padding: 0;
+  font: inherit;
+}
+.sf-rp-eval__metrics dd[data-big] {
+  font: 600 22px / 28px var(--sf-display);
+}
+.sf-rp-sum__more {
+  justify-self: start;
+}
+.sf-rp-sum__why {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--sf-border);
+}
+.sf-rp-sum__why > section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+.sf-rp-tour__body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.sf-rp-tour__stops {
+  display: grid;
+  gap: 4px;
+  padding: 0;
+  list-style: none;
+}
+.sf-rp-tour__stops > li {
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr);
+  gap: 16px;
+}
+.sf-rp-tour__stop {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+  min-height: 48px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--sf-radius);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.sf-rp-tour__stop > span:nth-child(2) {
+  display: grid;
+  min-width: 0;
+}
+.sf-rp-tour__stop:hover {
+  background: var(--sf-tray);
+}
+.sf-rp-tour__stop[aria-current] {
+  background: var(--sf-selected-bg);
+  box-shadow: inset 3px 0 0 var(--sf-accent);
+}
+.sf-rp-tour__n {
+  color: var(--sf-muted);
+  font: 400 12.5px / 20px var(--sf-mono);
+  text-align: end;
+}
+.sf-rp-tour__done {
+  display: inline-flex;
+  padding: 4px;
+  border-radius: var(--sf-radius-sm);
+  background: var(--sf-pass-bg);
+  color: var(--sf-pass-fg);
+}
+.sf-rp-tour__detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  justify-items: start;
+  gap: 8px;
+  padding: 6px 0;
+}
+.sf-rp-tour__detail a {
+  color: var(--sf-ink);
+  overflow-wrap: anywhere;
+}
+.sf-rp-tour__steps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+/* The lines a stop led to */
+.sf-pd__hunk {
+  scroll-margin-top: calc(var(--sf-under-header) + 12px);
+}
+.sf-pd__hunk[data-tour] {
+  outline: 2px solid var(--sf-focus);
+  outline-offset: -2px;
+}
+.sf-rp-shot__figures {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.sf-rp-shot__figures[data-pair] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.sf-rp-shot__figure {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 8px;
+  margin: 0;
+}
+.sf-rp-shot__figure figcaption {
+  display: grid;
+  justify-items: start;
+  font: 400 12.5px / 20px var(--sf-mono);
+}
+.sf-rp-shot__well {
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 8px;
+  width: 100%;
+  height: 280px;
+  padding: 8px;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius);
+  background: var(--sf-tray);
+  color: inherit;
+  text-align: center;
+}
+button.sf-rp-shot__well {
+  cursor: zoom-in;
+}
+.sf-rp-shot__well img {
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: 262px;
+  object-fit: contain;
+}
+.sf-rp-shot__zoom {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.sf-rp-shot__pan {
+  height: min(62dvh, 720px);
+  overflow: auto;
+  border: 1px solid var(--sf-border);
+  background: var(--sf-tray);
+}
+.sf-rp-shot__pan img {
+  display: block;
+  max-width: none;
+  margin: 0 auto;
+}
+.sf-rp-shot__pan[data-fit] img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.sf-rp-eval__table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.sf-rp-eval__table caption {
+  padding-bottom: 6px;
+  color: var(--sf-muted);
+  text-align: start;
+}
+.sf-rp-eval__table :is(th, td) {
+  padding: 6px 0;
+  border-top: 1px solid var(--sf-border);
+  font-weight: 400;
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.sf-rp-eval__table thead th {
+  color: var(--sf-muted);
+}
+.sf-rp-eval__table :is(td, thead th:last-child) {
+  width: 128px;
+}
+.sf-rp-eval__history {
+  display: grid;
+  gap: 10px;
+  padding: 0;
+  list-style: none;
+}
+.sf-rp-eval__history > li {
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  gap: 4px 12px;
+}
+.sf-rp-eval__history time {
+  color: var(--sf-muted);
+  font: 400 12.5px / 20px var(--sf-mono);
+}
+.sf-rp-eval__configured {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--sf-radius);
+  background: var(--sf-tray);
+  overflow-wrap: anywhere;
+}
+/* One choice out of a few. The browser's own radio stays visible, so color never says it alone. */
+.sf-rp-choice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.sf-rp-choice legend {
+  padding: 0 0 6px;
+  font: 600 13px / 20px var(--sf-display);
+}
+.sf-rp-choice label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 12px;
+  border: 1px solid var(--sf-border);
+  border-radius: var(--sf-radius);
+  background: var(--sf-surface);
+  cursor: pointer;
+}
+.sf-rp-choice label[data-checked] {
+  border-color: var(--sf-primary);
+  background: var(--sf-selected-bg);
+}
+.sf-rp-choice label:focus-within {
+  outline: 2px solid var(--sf-focus);
+  outline-offset: 2px;
+}
+.sf-rp-choice label:has(input:disabled) {
+  color: var(--sf-muted);
+  cursor: not-allowed;
+}
+.sf-rp-choice input {
+  flex: none;
+  margin: 0;
+  outline: none;
+  accent-color: var(--sf-primary);
+}
+.sf-rp-needs__levels > p {
+  flex: 1 1 100%;
+}
+.sf-rp-files,
+.sf-rp-find,
+.sf-rp-find__form,
+.sf-rp-find__rule {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 8px;
+}
+.sf-rp-find [hidden] {
+  display: none;
+}
+.sf-rp-spec {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.sf-rp-finds {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  margin: 6px 0 0;
+  padding: 0 0 0 12px;
+  border-left: 2px solid var(--sf-border);
+  list-style: none;
+}
+.sf-rp-finds > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.sf-rp-find__form {
+  justify-self: stretch;
+  padding: 12px;
+  border-radius: var(--sf-radius);
+  background: var(--sf-tray);
+}
+.sf-rp-find__form > .ui-ta {
+  width: 100%;
+}
+.sf-rp-find__rule blockquote {
+  margin: 0;
+  padding: 6px 12px;
+  border-left: 2px solid var(--sf-border-strong);
+  overflow-wrap: anywhere;
+}
+
+@container sf-rp (max-width: 639px) {
+  .sf-rp-tour__stops > li {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .sf-rp-tour__detail {
+    padding: 4px 8px 8px 44px;
+  }
+}
+@container sf-rp (max-width: 599px) {
+  .sf-rp-shot__figures[data-pair] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container sf-rp (max-width: 479px) {
+  .sf-rp-sum__head,
+  .sf-rp-sum__facts,
+  .sf-rp-eval__metrics {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sf-rp-sum__facts > div {
+    grid-template-columns: 110px minmax(0, 1fr);
+    align-items: center;
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+  .sf-rp-sum__facts dd {
+    grid-column: 2;
+  }
+  .sf-rp-eval__history > li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .sf-rp-tour__stop {
+    grid-template-columns: 24px minmax(0, 1fr) auto;
+  }
+  .sf-rp-tour__detail {
+    padding-left: 8px;
+  }
+  .sf-rp-tour__steps > .ui-button {
+    flex: 1 1 0;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .sf-rp:is(.sf-rp-sum, .sf-rp-tour, .sf-rp-shot) {
+    padding: 12px;
+  }
+  .sf-rp-shot__well {
+    height: 220px;
+  }
+  .sf-rp-shot__well img {
+    max-height: 202px;
+  }
+}
+
+@media (max-width: 640px) {
+  .sf-rp-needs__levels label {
+    flex: 1 1 0;
+    min-height: 44px;
+    padding: 4px 8px;
+  }
+  .sf-rp-needs__levels label > span > span {
+    display: none;
+  }
+  .sf-rp-sum__more {
+    justify-self: stretch;
+  }
+  .sf-rp-find__form label {
+    flex: 1 1 100%;
+    min-height: 44px;
+  }
+  .sf-rp-shot__well {
+    height: min(220px, 45dvh);
+  }
+  .ui-dlg.sf-rp-shot__box {
+    padding: 0;
+  }
+  .ui-dlg.sf-rp-shot__box .ui-dlg__panel {
+    width: 100%;
+    height: 100%;
+    max-height: 100%;
+    margin: 0;
+    padding-bottom: env(safe-area-inset-bottom);
+    border-radius: 0;
+  }
+  .ui-dlg.sf-rp-shot__box .ui-dlg__card {
+    flex: 1;
+    min-height: 0;
+  }
+  .sf-rp-shot__zoom .ui-button {
+    min-height: 44px;
+  }
+}
+
+@media (pointer: coarse) {
+  .sf-rp :is(.sf-link, a),
+  .sf-rp-choice label {
+    min-height: 44px;
+  }
+}
+
+@media (forced-colors: active) {
+  .sf-rp-choice label[data-checked],
+  .sf-rp-tour__stop[aria-current] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
 /* ---------- Setup, prompts and usage ---------- */
 
 .sf-yc__setup {

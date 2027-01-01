@@ -17,7 +17,7 @@ import type {
   Sha256,
   WorktreeGitStatusView,
 } from "@agentrail/contracts";
-import { useContext, useEffect, useId, useState } from "react";
+import { useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { Result } from "../../data/client.ts";
 import { clock, minutes, plural } from "../../lib/format.ts";
 import { safeHref } from "../../model/links.ts";
@@ -29,6 +29,12 @@ import { CodeBlock } from "../ui/code-block.tsx";
 import { Dialog } from "../ui/dialog.tsx";
 import { EmptyState } from "../ui/empty-state.tsx";
 import { TextArea } from "../ui/text-area.tsx";
+import {
+  type EvalRead,
+  EvalScorecardPanel,
+  judgeHistory,
+  readScorecard,
+} from "./EvalScorecardPanel.tsx";
 import type { Act, Revision, ViewState } from "./FactoryShell.tsx";
 import {
   filesOf,
@@ -40,6 +46,13 @@ import {
   VersionLock,
   versionProblem,
 } from "./PatchDiffPane.tsx";
+import {
+  disclosureOf,
+  EVAL_KIND,
+  executionHref,
+  type Fact,
+  isScorecardLink,
+} from "./ReviewProof.ts";
 import {
   holdReason,
   Icon,
@@ -92,7 +105,18 @@ export interface Props {
   onSetup: (tool: "gitleaks", from: Revision) => void;
   onReview: (approvalId: string) => void;
   onReload: () => void;
+  /** The stored scorecards of this version's evaluations, by the check's name, as they were read */
+  evals?: EvalReads;
+  /** What the server's summary says about these checks */
+  facts?: readonly Fact[];
+  /** A check a link asks for. It opens and takes the focus once for each new `at`. */
+  focus?: { gate: string; at: string } | null;
 }
+export type EvalReads = {
+  loading: boolean;
+  error: string | null;
+  byGate: ReadonlyMap<string, EvalRead>;
+};
 
 /* ------------------------------------------------------------------ what a check proves */
 
@@ -562,10 +586,65 @@ const toneOf = (row: GateRow, v: Verdict): Tone =>
       ? "neutral"
       : GATE_TONE[v.state];
 
-function GateDetails({ row }: { row: GateRow }) {
+const NO_READ: EvalRead = { scorecard: null, scenarioId: null };
+
+function GateDetails({ row, props }: { row: GateRow; props: Props }) {
   const metrics = Object.entries(row.metrics ?? {});
+  const evaluation = row.kind === EVAL_KIND;
+  const facts = props.facts ?? [];
+  const inline = "scorecard" in row ? readScorecard(JSON.stringify(row.scorecard)) : null;
+  const read =
+    props.evals?.byGate.get(row.name) ?? (inline ? { ...NO_READ, scorecard: inline } : NO_READ);
+  const holdout = disclosureOf(row, facts, read.scorecard);
+  const events = props.detail.events;
+  const history = useMemo(
+    () => (row.kind === "llm_judge" ? judgeHistory(events, row.name) : []),
+    [events, row.kind, row.name],
+  );
+  const fact = facts.find((f) => f.kind === "agentrail_eval" && f.gate === row.name);
+  const attached = evaluation && row.evidence?.some(isScorecardLink);
+  const panel = (evaluation || row.kind === "llm_judge") && (
+    <EvalScorecardPanel
+      surface="gates"
+      gate={row.name}
+      state={
+        attached && props.evals?.loading
+          ? { kind: "loading" }
+          : attached && props.evals?.error
+            ? { kind: "error", message: props.evals.error }
+            : row.artifactHash !== props.revision.hash
+              ? {
+                  kind: "stale",
+                  reason: "This result is for another version.",
+                  replacement: props.revision.hash,
+                }
+              : { kind: "active" }
+      }
+      row={row}
+      headSha={props.revision.headSha}
+      read={read}
+      fact={fact?.kind === "agentrail_eval" ? fact : null}
+      holdout={holdout}
+      history={history}
+      onReload={props.onReload}
+    />
+  );
+  // Nothing of a holdout's own text is put on the page, and neither is text that might be one's
+  if (holdout !== "open")
+    return (
+      <div className="sf-gc__details">
+        {row.waiver && <p>Waived: {row.waiver.reason}</p>}
+        {panel}
+        {holdout === "unknown" && (
+          <p className="sf-muted">
+            The record doesn't say whether this is a holdout, so its details aren't shown.
+          </p>
+        )}
+      </div>
+    );
   return (
     <div className="sf-gc__details">
+      {panel}
       {row.waiver && (
         <p>
           Waived by {row.waiver.by.displayName ?? row.waiver.by.id} on{" "}
@@ -590,13 +669,6 @@ function GateDetails({ row }: { row: GateRow }) {
       )}
       {row.detail && <CodeBlock code={row.detail} filename="Output" maxHeight={280} />}
       {row.reproduce && <CodeBlock code={row.reproduce} language="bash" filename="Reproduce" />}
-      {row.judge && (
-        <p>
-          Judged by {row.judge.model}
-          {row.judge.confidence !== undefined &&
-            `, confidence ${Math.round(row.judge.confidence * 100)}%`}
-        </p>
-      )}
       {metrics.length > 0 && (
         <dl className="sf-tw__facts">
           {metrics.map(([name, value]) => (
@@ -610,12 +682,12 @@ function GateDetails({ row }: { row: GateRow }) {
       {row.evidence && row.evidence.length > 0 ? (
         <ul className="sf-fv__plain" aria-label="Evidence">
           {row.evidence.map((e) => {
-            const href = safeHref(e.url);
+            const href = evaluation ? executionHref(e.url) : safeHref(e.url);
             const label = e.label ?? e.kind.replaceAll("_", " ");
             return (
               <li key={e.hash}>
                 {href ? (
-                  <a href={href} target="_blank" rel="noreferrer">
+                  <a href={href} target="_blank" rel="noopener noreferrer">
                     {label}
                   </a>
                 ) : (
@@ -634,6 +706,7 @@ function GateDetails({ row }: { row: GateRow }) {
 }
 
 function GateItem({
+  props,
   row,
   verdict,
   open,
@@ -642,6 +715,7 @@ function GateItem({
   onOpen,
   onSetup,
 }: {
+  props: Props;
   row: GateRow;
   verdict: Verdict;
   open: boolean;
@@ -653,11 +727,21 @@ function GateItem({
   onSetup: () => void;
 }) {
   const id = useId();
+  const name = useRef<HTMLButtonElement>(null);
+  const asked = props.focus?.gate === row.name ? props.focus.at : null;
+  useEffect(() => {
+    if (asked !== null) name.current?.focus();
+  }, [asked]);
+  const text =
+    disclosureOf(row, props.facts, props.evals?.byGate.get(row.name)?.scorecard) === "open"
+      ? row.summary
+      : null;
   return (
     <li className="sf-gc__gate" data-state={verdict.state}>
       <Status tone={toneOf(row, verdict)}>{GATE_WORD[verdict.state]}</Status>
       <div className="sf-gc__about">
         <button
+          ref={name}
           type="button"
           className="sf-gc__name"
           aria-expanded={open}
@@ -668,7 +752,7 @@ function GateItem({
         </button>
         <p>
           {verdict.text}
-          {row.summary && `. ${row.summary}`}
+          {text && `. ${text}`}
         </p>
         <p className="sf-muted">
           {[
@@ -701,7 +785,7 @@ function GateItem({
         </p>
       )}
       <div id={`${id}-details`} hidden={!open} className="sf-gc__more">
-        {open && <GateDetails row={row} />}
+        {open && <GateDetails row={row} props={props} />}
       </div>
     </li>
   );
@@ -712,6 +796,12 @@ function Gates({ props, card, hold }: { props: Props; card: EvidenceCard | null;
   const { runId, hash } = revision;
   // Kept, so coming back from Setup finds the check that was open
   const [open, setOpen] = useKept(keyOf("gate", runId), "");
+  const asked = props.focus ?? null;
+  const at = asked?.at ?? null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: each link opens its check once
+  useEffect(() => {
+    if (asked) setOpen(() => asked.gate);
+  }, [at]);
   const { send, busy, blocked, outcome, arrived, lost } = useSend(
     props.onAct,
     runId,
@@ -725,7 +815,8 @@ function Gates({ props, card, hold }: { props: Props; card: EvidenceCard | null;
     );
   const mayRun = props.canRerun && !hold && !state.pending && !blocked && !busy;
   const rows = card?.gates ?? [];
-  const judged = (r: GateRow) => r.kind === "external_check" || r.kind === "llm_judge";
+  const judged = (r: GateRow) =>
+    r.kind === "external_check" || r.kind === "llm_judge" || r.kind === EVAL_KIND;
   const list = (mine: readonly GateRow[], label: string, none: string) =>
     mine.length === 0 ? (
       <p className="sf-muted">{none}</p>
@@ -736,6 +827,7 @@ function Gates({ props, card, hold }: { props: Props; card: EvidenceCard | null;
           return (
             <GateItem
               key={row.name}
+              props={props}
               row={row}
               verdict={verdict}
               open={open === row.name}
