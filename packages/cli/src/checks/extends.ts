@@ -9,6 +9,7 @@
 import {
   builtinTemplates,
   type Effective,
+  type ExtendsEntry,
   type ExtendsRef,
   findBaseIn,
   isListOp,
@@ -77,10 +78,20 @@ export function extendsBuiltin(ws: Workspace, entry: DocEntry): boolean {
   return base !== undefined && isBuiltin(base);
 }
 
+/** The templates that `stages` spawn, in loop bodies too. */
+function spawned(stages: unknown): unknown[] {
+  if (!Array.isArray(stages)) return [];
+  return stages.filter(isRec).flatMap((s) => {
+    if (s.kind === "loop") return spawned(s.body);
+    return s.kind === "spawn" ? [s.template] : [];
+  });
+}
+
 /**
- * Whether compiling `documents` needs the built-in templates: a workflow extends one, or an intake
- * source names one. A reference resolves as `compile` resolves it: to that version, or to the
- * highest when it gives none, among these workflows and the built-ins they don't shadow.
+ * Whether compiling `documents` needs the built-in templates: a workflow extends one or, with its
+ * own `extends:` applied, spawns one, or an intake source names one. A reference resolves as
+ * `compile` resolves it: to that version, or to the highest when it gives none, among these
+ * workflows and the built-ins they don't shadow.
  */
 export function needsBuiltins(documents: readonly { data: unknown }[]): boolean {
   const ofKind = (kind: string) =>
@@ -100,8 +111,13 @@ export function needsBuiltins(documents: readonly { data: unknown }[]): boolean 
   const spec = ofKind("Factory")[0]?.spec;
   const intake = isRec(spec) ? spec.intake : undefined;
   const sources = isRec(intake) && Array.isArray(intake.sources) ? intake.sources : [];
+  // Problems in the merge are `compile`'s to report.
+  const effective = resolveExtendsIn<ExtendsEntry>(all, () => {});
   return (
-    own.some((e) => builtin(e.data.extends)) || sources.some((s) => isRec(s) && builtin(s.workflow))
+    own.some(
+      (e) =>
+        builtin(e.data.extends) || spawned(effective.get(e)?.spec.stages).some((t) => builtin(t)),
+    ) || sources.some((s) => isRec(s) && builtin(s.workflow))
   );
 }
 

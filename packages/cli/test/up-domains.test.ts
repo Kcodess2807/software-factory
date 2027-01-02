@@ -1038,6 +1038,14 @@ describe("factory up --agents --forge with the workflow factory init writes (#54
     }
   }, 30_000);
 
+  /** Why `factory up --forge gitlab` refuses `repo`, or "" when it starts. */
+  const refusal = (repo: string) =>
+    load(repo, gitlab).then(
+      () => "",
+      (e: Error) => e.message,
+    );
+  const BUILTIN_REFUSED = /builtin:dev\.issue-to-pr@1 .*github\.open_pull_request isn't installed/;
+
   it("still compiles a built-in that a workflow extends", async () => {
     const ws = await initialised(FORGES[0].effectors);
     try {
@@ -1048,11 +1056,13 @@ describe("factory up --agents --forge with the workflow factory init writes (#54
           kind: "WorkflowTemplate",
           metadata: { name: "team.issue-to-pr", version: 1 },
           extends: "dev.issue-to-pr@1",
+          spec: {},
         }),
       );
-      await expect(load(ws.repo, gitlab)).rejects.toThrow(
-        /builtin:dev\.issue-to-pr@1 .*github\.open_pull_request isn't installed/,
-      );
+      const error = await refusal(ws.repo);
+      expect(error).toMatch(BUILTIN_REFUSED);
+      // The overlay itself resolved: it inherits the built-in's stage.
+      expect(error).toMatch(/team\.yaml .*github\.open_pull_request isn't installed/);
     } finally {
       await ws.close();
     }
@@ -1095,6 +1105,107 @@ describe("factory up --agents --forge with the workflow factory init writes (#54
     }, 30_000);
   }
 
+  /** Adds workflows to `repo`, each its own file. */
+  async function addWorkflows(repo: string, docs: Record<string, Record<string, unknown>>) {
+    for (const [name, doc] of Object.entries(docs))
+      await writeFile(
+        join(repo, `.factory/workflows/${name}.yaml`),
+        stringify({
+          apiVersion: "factory/v1beta1",
+          kind: "WorkflowTemplate",
+          metadata: { name, version: 1 },
+          ...doc,
+        }),
+      );
+  }
+  const spawn = (template: string) => ({ id: "next", kind: "spawn", template });
+  const SPAWNS: Record<string, (template: string) => Record<string, Record<string, unknown>>> = {
+    "a stage": (template) => ({ "team.next": { spec: { stages: [spawn(template)] } } }),
+    "a loop body": (template) => ({
+      "team.next": {
+        spec: {
+          stages: [
+            {
+              id: "again",
+              kind: "loop",
+              until: "true",
+              max_iterations: 1,
+              total_budget: { max_cost_usd: 1, max_duration: "1h" },
+              body: [spawn(template)],
+            },
+          ],
+        },
+      },
+    }),
+    "an overlay's new stage": (template) => ({
+      "team.base": {
+        spec: { stages: [{ ...spawn("dev.issue-to-pr@2"), id: "first" }] },
+      },
+      "team.next": { extends: "team.base@1", spec: { stages: [spawn(template)] } },
+    }),
+    "an overlay's patch": (template) => ({
+      "team.base": { spec: { stages: [spawn("dev.issue-to-pr@2")] } },
+      "team.next": { extends: "team.base@1", spec: { stages: [{ id: "next", template }] } },
+    }),
+  };
+
+  for (const [where, docs] of Object.entries(SPAWNS)) {
+    it(`compiles the built-in that ${where} spawns`, async () => {
+      const ws = await initialised(FORGES[0].effectors);
+      try {
+        await addWorkflows(ws.repo, docs("dev.issue-to-pr@1"));
+        const error = await refusal(ws.repo);
+        expect(error).toMatch(BUILTIN_REFUSED);
+        // The template was found, and only the built-in is at fault.
+        expect(error).not.toContain("isn't a workflow of this factory");
+        expect(error).not.toContain(".factory/workflows/");
+      } finally {
+        await ws.close();
+      }
+    }, 30_000);
+
+    it(`starts when ${where} spawns the repository's own version`, async () => {
+      const ws = await initialised(FORGES[0].effectors);
+      try {
+        await addWorkflows(ws.repo, docs("dev.issue-to-pr@2"));
+        const { config } = await load(ws.repo, gitlab);
+        expect(config.builtins).toBe(false);
+      } finally {
+        await ws.close();
+      }
+    }, 30_000);
+  }
+
+  it("still reports a spawned workflow that nothing defines", async () => {
+    const ws = await initialised(FORGES[0].effectors);
+    try {
+      await addWorkflows(ws.repo, { "team.next": { spec: { stages: [spawn("team.missing@1")] } } });
+      const error = await refusal(ws.repo);
+      expect(error).toContain("spawns team.missing@1, which isn't a workflow of this factory");
+      expect(error).not.toContain("builtin:");
+    } finally {
+      await ws.close();
+    }
+  }, 30_000);
+
+  it("starts when a stage spawns the repository's own version 1", async () => {
+    const ws = await initialised(FORGES[0].effectors);
+    try {
+      const file = join(ws.repo, WORKFLOW);
+      const doc = parse(await readFile(file, "utf8"));
+      doc.metadata.version = 1;
+      await writeFile(file, stringify(doc));
+      await addWorkflows(ws.repo, {
+        "team.next": { spec: { stages: [spawn("dev.issue-to-pr@1")] } },
+      });
+      const { config } = await load(ws.repo, gitlab);
+      expect(config.builtins).toBe(false);
+      expect(config.factory.get("team.next", 1)).toBeDefined();
+    } finally {
+      await ws.close();
+    }
+  }, 30_000);
+
   it("starts with an intake source pinned to the repository's own version 1", async () => {
     const ws = await initialised(FORGES[0].effectors);
     try {
@@ -1125,6 +1236,7 @@ describe("factory up --agents --forge with the workflow factory init writes (#54
           kind: "WorkflowTemplate",
           metadata: { name: "team.issue-to-pr", version: 1 },
           extends: "dev.issue-to-pr@1",
+          spec: {},
         }),
       );
       const { config } = await load(ws.repo, gitlab);
